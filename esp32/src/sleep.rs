@@ -37,6 +37,39 @@ impl SocBus {
         self.timer_wake();
     }
 
+    /// ULP WAKE hook (ulp.rs): called from a ULP slice when the guest executes
+    /// END/wakeup. Wakes deep sleep only when the ULP source is enabled in
+    /// WAKEUP_ENA (bit 9 of the cause bitmap: guest 0x38 = internal 0x34,
+    /// field shift 11; soc/rtc.h:593 RTC_ULP_TRIG_EN) and
+    /// RTC_CNTL_ULP_CP_WAKEUP_FORCE_EN (STATE0 0x18 bit 21, rtc_cntl_reg.h:289,
+    /// set by rtc_cntl_ll_ulp_wakeup_enable) is on. WAKE with FORCE_EN clear
+    /// takes the ulp.rs MIN_SLP_VAL latch and lands in ulp_wake_when_ready.
+    pub(crate) fn ulp_wake(&mut self) {
+        if !self.deep_sleep {
+            return;
+        }
+        let rtc = &self.periph.rtc.0;
+        if rtc.ram.read(0x34) & (1 << (11 + 9)) == 0 || rtc.ram.read(0x18) & (1 << 21) == 0 {
+            return;
+        }
+        self.wake(1 << 9);
+    }
+
+    /// FORCE_EN-clear WAKE whose MIN_SLP_VAL window has elapsed (ulp.rs
+    /// ulp_wake_op/ulp_tick latch): same WAKEUP_ENA + deep-sleep gates as
+    /// ulp_wake, without the FORCE_EN requirement. Minimal additive seam
+    /// for the classic ULP delayed wake; ulp_wake above is unchanged.
+    pub(crate) fn ulp_wake_when_ready(&mut self) {
+        if !self.deep_sleep {
+            return;
+        }
+        let rtc = &self.periph.rtc.0;
+        if rtc.ram.read(0x34) & (1 << (11 + 9)) == 0 {
+            return;
+        }
+        self.wake(1 << 9);
+    }
+
     /// Called only on entry and from the tick while asleep. RTC_TIMER_TRIG_EN is bit 3 of the cause:
     /// ESP-IDF v5.5.4 esp_hw_support/port/esp32/include/soc/rtc.h:587.
     pub(crate) fn timer_wake(&mut self) {

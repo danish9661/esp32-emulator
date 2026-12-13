@@ -132,7 +132,7 @@ fn etm_routing_disabled_and_unmodelled() {
     }
     Device::write(&mut e, 0x04, 1);                          // enable ch0 only -> modelled, quiet
     assert_eq!(e.warned, 0);
-    let run = |e: &mut Etm, g: &mut Gpio, evt: u8| {
+    let run = |e: &mut Etm, g: &mut Gpio, evt: u16| {
         let (tasks, n) = e.take_tasks(evt);
         for &tid in &tasks[..n] {
             match e.decode_task(tid) {

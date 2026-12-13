@@ -7,13 +7,25 @@ pub struct ChipPins {
     pub input_select: u32,
     /// OUT_SEL and OUT_INV, excluding output-enable control bits.
     pub output_mask: u32,
+    /// Offset of GPIO0's IO_MUX pad word in the shared pad storage: 4 on the chips whose
+    /// pads start at +0x4 (C3/C6/S3, io_mux_reg.h GPIO0 pad), 0 on the C5 (its GPIO0 pad is
+    /// PERIPHS_IO_MUX_U_PAD_XTAL_32K_P at +0x0, IDF v5.5.4 esp32c5 io_mux_reg.h:155).
+    pub mux_base: u32,
 }
 impl ChipPins {
-    pub const C3: Self = Self { valid: (1 << 22) - 1, input_select: 0x40, output_mask: 0x1ff };
-    pub const C6: Self = Self { valid: (1 << 31) - 1, input_select: 0x80, output_mask: 0x1ff };
-    pub const S3: Self = Self { valid: ((1u64 << 49) - 1) & !(15 << 22), input_select: 0x80, output_mask: 0x3ff };
+    pub const C3: Self = Self { valid: (1 << 22) - 1, input_select: 0x40, output_mask: 0x1ff, mux_base: 4 };
+    pub const C6: Self = Self { valid: (1 << 31) - 1, input_select: 0x80, output_mask: 0x1ff, mux_base: 4 };
+    /// ESP32-C5 (IDF v5.5.4): 29 pins (`SOC_GPIO_PIN_COUNT` 29, valid mask `(1<<29)-1`,
+    /// `SOC_GPIO_IN_RANGE_MAX` 28 — soc/esp32c5/include/soc/soc_caps.h:209,225,228);
+    /// `input_select` is `GPIO_SIGn_IN_SEL` bit 8 (FUNCn_IN_SEL bits 6:0, IN_INV_SEL bit 7 —
+    /// soc/esp32c5/register/soc/gpio_reg.h:2799,2808,2818); `output_mask` covers OUT_SEL
+    /// bits 8:0 plus OUT_INV_SEL bit 9 (gpio_reg.h:6157,6161), so `output_mask + 1` is
+    /// OE_SEL bit 10 (:6175) and the software signal is 256, the OUT_SEL reset default
+    /// (:6142), not the C6's 128.
+    pub const C5: Self = Self { valid: (1 << 29) - 1, input_select: 0x100, output_mask: 0x3ff, mux_base: 0 };
+    pub const S3: Self = Self { valid: ((1u64 << 49) - 1) & !(15 << 22), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };
     /// Classic ESP32 routes read the linear, S3-numbered pad copy kept by its GPIO adapter.
-    pub const ESP32: Self = Self { valid: ((1u64 << 40) - 1) & !((1 << 20) | (1 << 24) | (15 << 28)), input_select: 0x80, output_mask: 0x3ff };
+    pub const ESP32: Self = Self { valid: ((1u64 << 40) - 1) & !((1 << 20) | (1 << 24) | (15 << 28)), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };
     pub fn routes<'a>(&'a self, gpio: &'a Gpio, mux: &'a RegRam) -> PinRoutes<'a> { PinRoutes { chip: self, gpio, mux } }
 }
 
@@ -39,7 +51,7 @@ impl PinRoutes<'_> {
         enabled.then(|| (self.gpio.out & (1u64 << pin) != 0) ^ (route & (signal * 2) != 0))
     }
     pub fn valid_pin(&self, pin: usize) -> bool { pin < 64 && self.chip.valid & (1u64 << pin) != 0 }
-    fn mux(&self, pin: usize) -> u32 { self.mux.read(4 + 4 * pin as u32) }
+    fn mux(&self, pin: usize) -> u32 { self.mux.read(self.chip.mux_base + 4 * pin as u32) }
     pub fn function(&self, pin: usize, function: u32) -> bool { self.valid_pin(pin) && self.mux(pin) & (7 << 12) == function << 12 }
     pub fn input_function(&self, pin: usize, function: u32) -> bool { self.function(pin, function) && self.mux(pin) & (1 << 9) != 0 }
     /// Matrix input selection and FUN_IE, independent of the output function.
@@ -118,5 +130,66 @@ impl PinRoutes<'_> {
             }
         }
         pins
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The mux word for a pin lives at `mux_base + 4*pin` in the shared `RegRam` model (see
+    // `PinRoutes::mux`; 4 on the +0x4-pad chips, 0 on the C5); function 1 (GPIO) is
+    // MCU_SEL bits 14:12, FUN_IE is bit 9.
+
+    #[test]
+    fn c5_entry_matches_the_header_widths() {
+        assert_eq!(ChipPins::C5.valid, (1 << 29) - 1, "SOC_GPIO_PIN_COUNT 29 (soc_caps.h:209,225)");
+        assert_eq!(ChipPins::C5.input_select, 0x100, "SIGn_IN_SEL bit 8 (gpio_reg.h:2818)");
+        assert_eq!(ChipPins::C5.output_mask, 0x3ff, "OUT_SEL 8:0 + OUT_INV 9 (gpio_reg.h:6157,6161)");
+        assert_eq!(ChipPins::C5.mux_base, 0, "GPIO0 pad at IO_MUX +0x0 (io_mux_reg.h:155)");
+        let (gpio, mux) = (Gpio::new(), RegRam::new());
+        let routes = ChipPins::C5.routes(&gpio, &mux);
+        assert!(routes.valid_pin(28), "GPIO28 is the last pin (SOC_GPIO_IN_RANGE_MAX, soc_caps.h:228)");
+        assert!(!routes.valid_pin(29) && !routes.valid_pin(30), "C6/clone pins 29-30 do not exist on the C5");
+    }
+
+    #[test]
+    fn c5_input_pin_reads_bit8_enable_and_bits6_0_pin() {
+        let mut gpio = Gpio::new();
+        let mut mux = RegRam::new();
+        mux.write(4 * 5, (1 << 12) | (1 << 9));   // GPIO5 pad at IO_MUX +0x14: function 1, FUN_IE
+        // Signal 64 is RMT_SIG_IN0 on the C5 (soc/esp32c5/include/soc/gpio_sig_map.h:116).
+        gpio.func_in_sel[64] = 0x100 | 5;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).input_pin(64), Some(5));
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).matrix_input(64), Some(5));
+        gpio.func_in_sel[64] = 0x80 | 5;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).input_pin(64), None, "the C6-shaped bit-7 enable is not a C5 matrix route");
+        gpio.func_in_sel[64] = 0x180 | 5;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).input_pin(64), None, "IN_INV_SEL (bit 7) set: inverted inputs are unsupported, as on the other chips");
+        gpio.func_in_sel[64] = 0x100 | 29;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).input_pin(64), None, "pin 29 is outside the C5 range");
+    }
+
+    #[test]
+    fn c5_output_routing_uses_9bit_out_sel_and_the_256_software_signal() {
+        let mut gpio = Gpio::new();
+        let mut mux = RegRam::new();
+        mux.write(4 * 5, (1 << 12) | (1 << 9));
+        // Signal 64 is RMT_SIG_OUT0 on the C5 (gpio_sig_map.h:117).
+        gpio.func_out_sel[5] = 64;
+        assert!(ChipPins::C5.routes(&gpio, &mux).matrix_output(5, 64));
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).output_pins(64).collect::<Vec<_>>(), vec![5]);
+        // The software (GPIO latch) signal is the OUT_SEL reset default 256
+        // (gpio_reg.h:6142; SIG_GPIO_OUT_IDX 256, gpio_sig_map.h:248), not the C6's 128.
+        gpio.func_out_sel[5] = 256;
+        gpio.enable |= 1 << 5;
+        gpio.out |= 1 << 5;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).software_output(5), Some(true));
+        gpio.out &= !(1 << 5);
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).software_output(5), Some(false));
+        gpio.func_out_sel[5] = 256 | (1 << 9);
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).software_output(5), Some(true), "OUT_INV_SEL (bit 9) inverts the latch level");
+        gpio.func_out_sel[5] = 128;
+        assert_eq!(ChipPins::C5.routes(&gpio, &mux).software_output(5), None, "128 is a peripheral signal on the C5, not the software signal");
     }
 }

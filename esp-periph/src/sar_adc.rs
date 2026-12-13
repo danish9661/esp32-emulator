@@ -1,5 +1,17 @@
 //! S3/C3/C6 default-eFuse voltage transfer curves and C3/C6 APB SAR one-shot controller.
+//! Also the C3/C6/S3 DIGI continuous (DMA-pattern) controller: pattern-table conversions
+//! paced by TIMER_TARGET land in the data-status registers and a fixed FIFO the GDMA ADC
+//! trigger drains via `digi_next`. Offsets/bits for C3/C6 are the layout of IDF v5.5.4
+//! components/soc/esp32c3/register/soc/apb_saradc_reg.h (C6 uses the same offsets for every
+//! register used here: esp32c6 apb_saradc_reg.h Ctrl 0x0:17, PATT_TAB1/2 0x18/0x1c:201/213,
+//! DATA 0x2c/0x30:352/364, DMA_CONF 0x50:670). The S3 layout differs (esp32s3 file of the
+//! same name: CTRL 0x0:15 -- SAR1_PATT_LEN [18:15]:65, SAR2_PATT_LEN [22:19]:59,
+//! SAR1_PATT_P_CLEAR bit23:53, SAR2 bit24:47; SAR1_PATT_TAB1-4 0x18/0x1c/0x20/0x24:197-221,
+//! SAR2_PATT_TAB1-4 0x28/0x2c/0x30/0x34:229-253; ADC1_DATA_STATUS 0x40:331, ADC2 0x78:615;
+//! INT_ENA/RAW/ST/CLR 0x5c/0x60/0x64/0x68:411/449/487/525; DMA_CONF 0x6c:563) -- see the
+//! offset helpers on `SarAdc`.
 use crate::{AnalogInputs, Device, RegRam, WriteEffect};
+use emu_core::ClockDomain;
 
 /// SENS START rising edge and hardware-owned DONE/DATA. The caller supplies the
 /// DATA value retained while START is low and the complete conversion result
@@ -87,51 +99,364 @@ pub struct SarAdc {
     pub analog: AnalogInputs,
     pub now_cycles: u64,
     c6: bool,
+    s3: bool,
     ram: RegRam,
     raw: u32,
+    // DIGI continuous state; zero work while idle (tick is clock-gated by `digi_on`).
+    patt_idx: u8,
+    patt_idx2: u8,
+    alter_unit: u8,
+    meas: u32,
+    eof_count: u32,
+    acc: u64,
+    fifo: [u32; 16],
+    fifo_head: usize,
+    fifo_len: u8,
+    digi_done: bool,
+    digi_overflow: bool,
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
-        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, ram: RegRam::new(), raw: 0 }
+        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, ram: RegRam::new(), raw: 0,
+               patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false }
+    }
+    /// The S3 APB SARADC: separate pattern tables and data-status registers per unit and
+    /// no ONETIME_SAMPLE register (one-shot runs through RTC SENS on that chip).
+    pub fn new_s3(cpu_hz: u64) -> Self { Self { s3: true, ..Self::new(false, cpu_hz) } }
+    // Layout offsets (see the module doc for the header lines). The S3 differs from C3/C6 in
+    // the pattern tables (per unit), the data-status registers (not contiguous), the
+    // interrupt block and DMA_CONF; CTRL/CTRL2 fields and the INT/DMA_CONF bit layouts match.
+    fn dma_conf_off(&self) -> u32 { if self.s3 { 0x6c } else { 0x50 } }
+    fn data_off(&self, unit: u32) -> u32 { if self.s3 { if unit == 0 { 0x40 } else { 0x78 } } else { 0x2c + 4 * unit } }
+    fn int_ena_off(&self) -> u32 { if self.s3 { 0x5c } else { 0x40 } }
+    fn int_raw_off(&self) -> u32 { if self.s3 { 0x60 } else { 0x44 } }
+    fn int_st_off(&self) -> u32 { if self.s3 { 0x64 } else { 0x48 } }
+    fn int_clr_off(&self) -> u32 { if self.s3 { 0x68 } else { 0x4c } }
+    fn patt_tab_off(&self, unit: u32, idx: usize) -> u32 {
+        if self.s3 { (if unit == 0 { 0x18 } else { 0x28 }) + 4 * (idx / 4) as u32 } else { 0x18 + 4 * (idx / 4) as u32 }
+    }
+    fn patt_len(&self, ctrl: u32, unit: u32) -> usize {
+        if self.s3 { (((ctrl >> (15 + 4 * unit)) & 0xf) + 1) as usize } else { (((ctrl >> 15) & 7) + 1) as usize }
+    }
+    fn calibration(&self, unit: u32) -> Calibration {
+        if self.s3 { if unit == 0 { Calibration::S3Adc1 } else { Calibration::S3Adc2 } }
+        else if self.c6 { Calibration::C6 } else { Calibration::C3 }
+    }
+    /// ADC pad for a (unit, channel), as the one-shot path maps it. S3: ADC1 ch n is GPIO
+    /// n+1, ADC2 ch n is GPIO n+11 (soc/esp32s3 adc_periph.c channel map).
+    fn adc_pin(&self, unit: u32, ch: u32) -> Option<u8> {
+        if self.s3 {
+            return match (unit, ch) { (0, 0..=9) => Some((ch + 1) as u8), (1, 0..=9) => Some((ch + 11) as u8), _ => None };
+        }
+        match (self.c6, (unit << 3) | ch) {
+            (true, 0..=6) | (false, 0..=4) => Some(((unit << 3) | ch) as u8),
+            (false, 8) => Some(5),
+            _ => None,
+        }
+    }
+    /// DIGI work enable: CTRL.START (esp32c3 apb_saradc_reg.h:51-53, bit1) or
+    /// CTRL2.TIMER_EN (ibid.:65-67, bit24; the C3 continuous timer trigger).
+    fn digi_on(&self) -> bool { self.ram.read(0x00) & 2 != 0 || self.ram.read(0x04) & (1 << 24) != 0 }
+    fn digi_stop(&mut self) { self.acc = 0; self.digi_done = false; self.digi_overflow = false; }
+    fn fifo_clear(&mut self) { self.fifo_head = 0; self.fifo_len = 0; }
+    /// Next DIGI DMA word (type2 packing), or None when the FIFO is empty. The GDMA ADC
+    /// trigger (peripheral-select 8, `GDMA_TRIG_PERIPH_ADC0`) drains this FIFO on the C3/C6
+    /// buses (`adc_dma_step`); the S3 bus hook is not wired (see esp32s3 mount note).
+    pub fn digi_next(&mut self) -> Option<u32> {
+        if self.fifo_len == 0 { return None; }
+        let v = self.fifo[self.fifo_head];
+        self.fifo_head = (self.fifo_head + 1) & 15;
+        self.fifo_len -= 1;
+        Some(v)
+    }
+    pub fn digi_fifo_len(&self) -> u32 { u32::from(self.fifo_len) }
+    /// Sticky: a conversion was dropped (FIFO full, or shed by the per-tick cap).
+    /// Cleared by stop, PATT_P_CLEAR, or DMA_CONF.RESET_FSM.
+    pub fn digi_overflow(&self) -> bool { self.digi_overflow }
+    /// EOF frame complete (EOF_NUM conversions) or MAX_MEAS_NUM limit reached.
+    pub fn digi_conv_done(&self) -> bool { self.digi_done }
+    /// One pattern step: decode item `patt_idx` (6 bits, packed from bit23 down;
+    /// IDF v5.5.4 hal/esp32c3 adc_ll.h adc_ll_digi_set_pattern_table:
+    /// atten=item&3, channel=(item>>2)&7, unit=(item>>5)&1), convert through the
+    /// same analog seam as one-shot, pack type2 (data12 | ch:3<<13 | unit<<16;
+    /// hal adc_types.h:196-202 esp32c3 branch) into the unit's data-status register
+    /// (esp32c3 apb_saradc_reg.h:270 ADC1_DATA 0x2c) and the FIFO. Guest values are
+    /// masked, never indexed unchecked; an unmapped pad yields raw 0.
+    fn digi_convert_once(&mut self) {
+        if self.s3 { self.digi_convert_s3(); return; }
+        let ctrl = self.ram.read(0x00);
+        let len = self.patt_len(ctrl, 0); // SAR_PATT_LEN [17:15] (esp32c3 reg.h:33-38)
+        if u32::from(self.patt_idx) as usize >= len { self.patt_idx = 0; }
+        let idx = self.patt_idx as usize;
+        let tab = self.ram.read(self.patt_tab_off(0, idx)); // PATT_TAB1/2 (reg.h:152/160)
+        let item = (tab >> (18 - 6 * (idx & 3))) & 0x3f;
+        let (atten, ch, unit) = (item & 3, (item >> 2) & 7, (item >> 5) & 1);
+        self.patt_idx = ((idx + 1) % len) as u8;
+        self.digi_emit(unit, atten, ch);
+    }
+    /// S3 pattern step: the per-unit tables have no unit bit (hal/esp32s3 adc_ll.h:267-282
+    /// routes each item to its unit's table; items are atten2|channel4). WORK_MODE [4:3]
+    /// (reg.h:89) and SAR_SEL bit5 (:83) select the unit(s): 0 = only SAR_SEL's unit,
+    /// 1 = both units convert in the step, otherwise (2 = ALTER_UNIT) the units turn.
+    fn digi_convert_s3(&mut self) {
+        let ctrl = self.ram.read(0x00);
+        match (ctrl >> 3) & 3 {
+            1 => { self.digi_convert_s3_unit(0); if self.digi_on() { self.digi_convert_s3_unit(1); } }
+            0 => self.digi_convert_s3_unit((ctrl >> 5) & 1),
+            _ => { let unit = u32::from(self.alter_unit & 1); self.alter_unit ^= 1; self.digi_convert_s3_unit(unit); }
+        }
+    }
+    fn digi_convert_s3_unit(&mut self, unit: u32) {
+        let len = self.patt_len(self.ram.read(0x00), unit);
+        let idx = {
+            let p = if unit == 0 { &mut self.patt_idx } else { &mut self.patt_idx2 };
+            if u32::from(*p) as usize >= len { *p = 0; }
+            let i = u32::from(*p) as usize;
+            *p = ((i + 1) % len) as u8;
+            i
+        };
+        let tab = self.ram.read(self.patt_tab_off(unit, idx));
+        let item = (tab >> (18 - 6 * (idx & 3))) & 0x3f;
+        self.digi_emit(unit, item & 3, (item >> 2) & 0xf);
+    }
+    /// One conversion of (unit, atten, ch): convert through the same analog seam as
+    /// one-shot, pack type2 (data12 | ch<<13 | unit<<16 on every layout -- the S3 type2
+    /// channel field is 4 bits wide, hal adc_types.h esp32s3 branch) into the unit's
+    /// data-status register and the FIFO, then the EOF_NUM / MAX_MEAS_NUM bookkeeping.
+    fn digi_emit(&mut self, unit: u32, atten: u32, ch: u32) {
+        let cal = self.calibration(unit);
+        let raw = self.adc_pin(unit, ch).map_or(0, |pin| {
+            self.analog.convert(pin, self.now_cycles, |v| voltage_code(v, atten, cal))
+        }) & 0xfff;
+        let packed = raw | (ch << 13) | (unit << 16);
+        self.ram.write(self.data_off(unit), packed);
+        self.raw |= 1 << (31 - unit); // ADCn_DONE raw (esp32c3 reg.h:384-386 esp. bit31)
+        if self.fifo_len < 16 {
+            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = packed;
+            self.fifo_len += 1;
+        } else { self.digi_overflow = true; }
+        self.meas = self.meas.wrapping_add(1);
+        self.eof_count = self.eof_count.wrapping_add(1);
+        let dma = self.ram.read(self.dma_conf_off()); // DMA_CONF (esp32c3 reg.h:497; S3 0x6c:563)
+        let eof_num = dma & 0xffff;    // APB_ADC_EOF_NUM [15:0] (reg.h:510-515)
+        if eof_num != 0 && self.eof_count >= eof_num { self.eof_count = 0; self.digi_done = true; }
+        let ctrl2 = self.ram.read(0x04);
+        let max_meas = (ctrl2 >> 1) & 0xff; // MAX_MEAS_NUM [8:1] (reg.h:89-94)
+        if ctrl2 & 1 != 0 && max_meas != 0 && self.meas >= max_meas {
+            // MEAS_NUM_LIMIT (reg.h:95-100): conversions stop, done raises.
+            self.ram.write(0x04, ctrl2 & !(1 << 24));
+            self.digi_done = true;
+            self.acc = 0;
+        }
+        // APB_ADC_TRANS (dma bit31, esp32c3 reg.h:498-503) is DMA intent only here:
+        // the FIFO above is its queue until the GDMA ADC trigger drains it.
     }
 }
 impl Device for SarAdc {
-    fn read(&mut self, off: u32) -> u32 {
-        match off {
-            0x44 => self.raw,
-            0x48 => self.raw & self.ram.read(0x40),
-            0x4c => 0,
-            _ => self.ram.read(off),
+    /// APB ticks only while DIGI runs, so an idle ADC costs the dispatcher's clock
+    /// check and nothing else (no deadline: conversions land on ordinary flushes).
+    fn clock(&self) -> Option<ClockDomain> { if self.digi_on() { Some(ClockDomain::Apb) } else { None } }
+    fn tick(&mut self, ticks: u64) {
+        if !self.digi_on() { return; }
+        self.acc = self.acc.saturating_add(ticks);
+        // TIMER_TARGET [23:12] (esp32c3 reg.h:71-76), clamped to >=1 APB tick.
+        let interval = (((self.ram.read(0x04) >> 12) & 0xfff).max(1)) as u64;
+        let mut n = 0u32;
+        while self.acc >= interval && n < 64 && self.digi_on() {
+            self.acc -= interval;
+            self.digi_convert_once();
+            n += 1;
         }
+        if self.acc >= interval { self.acc = 0; self.digi_overflow = true; } // shed backlog, never spin
+    }
+    fn irq_sources(&self) -> u64 { u64::from(self.raw & self.ram.read(self.int_ena_off()) != 0) }
+    fn read(&mut self, off: u32) -> u32 {
+        if off == self.int_raw_off() { self.raw }
+        else if off == self.int_st_off() { self.raw & self.ram.read(self.int_ena_off()) }
+        else if off == self.int_clr_off() { 0 }
+        else { self.ram.read(off) }
     }
     fn write(&mut self, off: u32, value: u32) -> WriteEffect {
-        match off {
-            0x20 => {
-                let old = self.ram.read(off);
-                self.ram.write(off, value);
-                if value & !old & (1 << 29) != 0 {
-                    let channel = (value >> 25) & 15;
-                    let unit = channel >> 3;
-                    let pin = match (self.c6, channel) {
-                        (true, 0..=6) | (false, 0..=4) => Some(channel as u8),
-                        (false, 8) => Some(5),
-                        _ => None,
-                    };
-                    if let Some(pin) = pin.filter(|_| value & (1 << (31 - unit)) != 0) {
-                        let calibration = if self.c6 { Calibration::C6 } else { Calibration::C3 };
-                        let raw = self.analog.convert(pin, self.now_cycles, |v| {
-                            voltage_code(v, (value >> 23) & 3, calibration)
-                        });
-                        self.ram.write(0x2c + 4 * unit, raw);
-                        self.raw |= 1 << (31 - unit);
-                    }
+        // ONETIME_SAMPLE exists only on C3/C6 (on the S3, 0x20 is SAR1_PATT_TAB3).
+        if off == 0x20 && !self.s3 {
+            let old = self.ram.read(off);
+            self.ram.write(off, value);
+            if value & !old & (1 << 29) != 0 {
+                let channel = (value >> 25) & 15;
+                let unit = channel >> 3;
+                if let Some(pin) = self.adc_pin(unit, channel & 7).filter(|_| value & (1 << (31 - unit)) != 0) {
+                    let calibration = self.calibration(unit);
+                    let raw = self.analog.convert(pin, self.now_cycles, |v| {
+                        voltage_code(v, (value >> 23) & 3, calibration)
+                    });
+                    self.ram.write(self.data_off(unit), raw);
+                    self.raw |= 1 << (31 - unit);
                 }
             }
-            0x4c => self.raw &= !value,
-            0x2c | 0x30 | 0x44 | 0x48 => {}
+            return WriteEffect::NONE;
+        }
+        match off {
+            // DIGI CTRL (0x00): SAR_PATT_P_CLEAR rising (esp32c3 reg.h:27-32; S3 SAR1 bit23
+            // and SAR2 bit24) restarts the pattern; START falling is a stop (done/overflow clear).
+            0x00 => {
+                let old = self.ram.read(0x00);
+                let was = self.digi_on();
+                self.ram.write(0x00, value);
+                let clear = value & !old & (1 << 23) != 0 || (self.s3 && value & !old & (1 << 24) != 0);
+                if clear {
+                    self.patt_idx = 0; self.patt_idx2 = 0; self.meas = 0; self.eof_count = 0;
+                    self.fifo_clear(); self.digi_done = false; self.digi_overflow = false;
+                }
+                if was && !self.digi_on() { self.digi_stop(); }
+            }
+            // DIGI CTRL2 (0x04): TIMER_EN falling is a stop (clears done/overflow).
+            0x04 => {
+                let was = self.digi_on();
+                self.ram.write(0x04, value);
+                if was && !self.digi_on() { self.digi_stop(); }
+            }
+            // DMA_CONF: APB_ADC_RESET_FSM (esp32c3 reg.h:504-508) drops queued words.
+            x if x == self.dma_conf_off() => {
+                self.ram.write(off, value);
+                if value & (1 << 30) != 0 { self.fifo_clear(); self.digi_overflow = false; self.eof_count = 0; self.patt_idx = 0; self.patt_idx2 = 0; }
+            }
+            // INT_CLR: clears raw done bits and conv_done.
+            x if x == self.int_clr_off() => {
+                self.raw &= !value;
+                if value & 0xc000_0000 != 0 { self.digi_done = false; }
+            }
+            x if x == self.data_off(0) || x == self.data_off(1) || x == self.int_raw_off() || x == self.int_st_off() => {}
             _ => self.ram.write(off, value),
         }
         WriteEffect::NONE
+    }
+}
+
+#[cfg(test)]
+mod digi_tests {
+    use super::*;
+    fn digi() -> SarAdc {
+        let mut a = SarAdc::new(false, 160_000_000);
+        a.analog.set_raw(0, 0x800);
+        a.analog.set_raw(1, 0x400);
+        // item0: atten3 ch0 unit0 -> 3<<18; item1: atten2 ch1 unit0 -> 6<<12 (6-bit packing)
+        a.write(0x18, (3 << 18) | (6 << 12));
+        a.write(0x00, 1 << 15); // SAR_PATT_LEN=1 -> 2 items
+        a.write(0x50, (1 << 31) | 2); // APB_ADC_TRANS | EOF_NUM=2
+        a.write(0x04, (1 << 24) | (2 << 12)); // TIMER_EN | TIMER_TARGET=2
+        a
+    }
+    #[test]
+    fn pattern_conversions_land_in_data_reg_fifo_and_raise_done() {
+        let mut a = digi();
+        assert_eq!(a.clock(), Some(ClockDomain::Apb));
+        a.tick(2);
+        assert_eq!(a.read(0x2c), 0x800, "data-status ADC1 holds packed type2 word");
+        assert!(!a.digi_conv_done());
+        a.tick(2);
+        assert_eq!(a.read(0x2c), 0x400 | (1 << 13), "second pattern item: ch1");
+        assert!(a.digi_conv_done(), "EOF_NUM=2 reached");
+        assert_ne!(a.read(0x44) & (1 << 31), 0, "ADC1_DONE raw bit31");
+        assert_eq!(a.digi_next(), Some(0x800));
+        assert_eq!(a.digi_next(), Some(0x400 | (1 << 13)));
+        assert_eq!(a.digi_next(), None);
+        a.write(0x4c, 1 << 31); // INT_CLR ADC1_DONE
+        assert!(!a.digi_conv_done());
+        assert_eq!(a.read(0x44), 0);
+    }
+    #[test]
+    fn overflow_stop_and_meas_limit_clear_and_halt() {
+        let mut a = digi();
+        a.write(0x50, (1 << 31) | 0x3fff); // large EOF: no done interference
+        a.tick(2 * 20);
+        assert_eq!(a.digi_fifo_len(), 16);
+        assert!(a.digi_overflow(), "conversions past FIFO capacity drop sticky");
+        a.tick(2);
+        assert_eq!(a.digi_fifo_len(), 16);
+        a.write(0x04, 2 << 12); // TIMER_EN=0: stop
+        assert!(!a.digi_overflow() && !a.digi_conv_done(), "stop clears done/overflow");
+        assert_eq!(a.clock(), None);
+        a.tick(100);
+        assert_eq!(a.digi_fifo_len(), 16, "no conversions while stopped");
+        // meas-limit: max 3, then TIMER_EN self-clears and conversions halt
+        let mut b = digi();
+        b.write(0x50, (1 << 31) | 0x3fff);
+        b.write(0x04, (1 << 24) | (2 << 12) | (3 << 1) | 1);
+        b.tick(2 * 10);
+        assert!(b.digi_conv_done());
+        assert_eq!(b.read(0x04) & (1 << 24), 0, "TIMER_EN cleared at limit");
+        assert_eq!(b.digi_fifo_len(), 3);
+    }
+    #[test]
+    fn garbage_pattern_and_clear_never_panic_and_restart() {
+        let mut a = SarAdc::new(false, 160_000_000);
+        a.analog.set_raw(0, 0x123);
+        a.write(0x00, 7 << 15); // len 8, all-zero items; plus garbage elsewhere later
+        a.write(0x18, 0xffff_ffff);
+        a.write(0x1c, 0xffff_ffff);
+        a.write(0x04, (1 << 24) | (1 << 12) | (255 << 1) | 1);
+        a.write(0x50, 0xffff_ffff);
+        a.tick(4);
+        assert_eq!(a.digi_fifo_len(), 4);
+        a.write(0x00, (7 << 15) | (1 << 23)); // PATT_P_CLEAR rising
+        assert_eq!(a.digi_fifo_len(), 0);
+        a.tick(1);
+        assert_eq!(a.digi_fifo_len(), 1);
+        // pattern pointer restarted: first item again (item0 of 0xffffffff in 6-bit
+        // packing = 0x3f: atten3 ch7 unit1 -> global 15, unmapped -> raw 0, packed ch/unit)
+        assert_eq!(a.digi_next(), Some((7 << 13) | (1 << 16)));
+    }
+    /// S3 layout (esp32s3 apb_saradc_reg.h): SAR1_PATT_TAB1 at 0x18, ADC1 data at 0x40,
+    /// INT_RAW/ST/CLR at 0x60/0x64/0x68, DMA_CONF at 0x6c. WORK_MODE=0 + SAR_SEL=0 runs
+    /// only ADC1; its ch0/ch1 are GPIO1/GPIO2.
+    #[test]
+    fn s3_pattern_conversions_land_at_s3_offsets_and_raise_done() {
+        let mut a = SarAdc::new_s3(240_000_000);
+        a.analog.set_raw(1, 0x800); // ADC1 ch0 = GPIO1
+        a.analog.set_raw(2, 0x400); // ADC1 ch1 = GPIO2
+        a.write(0x18, (3 << 18) | (6 << 12)); // items: atten3 ch0, atten2 ch1 (6-bit packing, no unit bit)
+        a.write(0x00, 1 << 15); // SAR1_PATT_LEN=1 -> 2 items; WORK_MODE=0, SAR_SEL=0
+        a.write(0x6c, (1 << 31) | 2); // DMA_CONF: APB_ADC_TRANS | EOF_NUM=2
+        a.write(0x5c, 1 << 31); // INT_ENA ADC1_DONE
+        a.write(0x04, (1 << 24) | (2 << 12)); // TIMER_EN | TIMER_TARGET=2
+        a.tick(2);
+        assert_eq!(a.read(0x40), 0x800, "ADC1_DATA_STATUS at S3 0x40");
+        assert!(!a.digi_conv_done());
+        a.tick(2);
+        assert_eq!(a.read(0x40), 0x400 | (1 << 13), "ch1 packs into the 4-bit type2 channel field");
+        assert!(a.digi_conv_done(), "EOF_NUM=2 reached");
+        assert_ne!(a.read(0x60) & (1 << 31), 0, "INT_RAW at S3 0x60");
+        assert_ne!(a.read(0x64) & (1 << 31), 0, "INT_ST at S3 0x64 masked by INT_ENA 0x5c");
+        assert_eq!(a.irq_sources(), 1, "the mounted source asserts");
+        assert_eq!(a.digi_next(), Some(0x800));
+        assert_eq!(a.digi_next(), Some(0x400 | (1 << 13)));
+        assert_eq!(a.digi_next(), None);
+        a.write(0x68, 1 << 31); // INT_CLR at S3 0x68
+        assert!(!a.digi_conv_done());
+        assert_eq!(a.read(0x60), 0);
+        assert_eq!(a.irq_sources(), 0);
+    }
+    /// S3 ALTER_UNIT (WORK_MODE=2): the units turn, each walking its own table
+    /// (SAR2_PATT_TAB1 0x28) into its own data register (ADC2 at 0x78, GPIO11 for ch0).
+    #[test]
+    fn s3_alter_unit_turns_between_the_s3_tables() {
+        let mut a = SarAdc::new_s3(240_000_000);
+        a.analog.set_raw(1, 0x800);  // ADC1 ch0
+        a.analog.set_raw(11, 0x600); // ADC2 ch0 = GPIO11
+        a.write(0x18, 3 << 18);      // SAR1 item0: atten3 ch0
+        a.write(0x28, 3 << 18);      // SAR2 item0: atten3 ch0
+        a.write(0x00, 2 << 3);       // WORK_MODE=2 (ALTER); both PATT_LEN fields 0 -> 1 item each
+        a.write(0x6c, (1 << 31) | 0x3fff);
+        a.write(0x04, (1 << 24) | (2 << 12));
+        a.tick(2);
+        assert_eq!(a.read(0x40), 0x800, "ADC1 first");
+        assert_eq!(a.read(0x78), 0, "ADC2 untouched");
+        a.tick(2);
+        assert_eq!(a.read(0x78), 0x600 | (1 << 16), "ADC2 second, unit bit set, at S3 0x78");
+        a.tick(2);
+        assert_eq!(a.digi_next(), Some(0x800));
+        assert_eq!(a.digi_next(), Some(0x600 | (1 << 16)));
+        assert_eq!(a.digi_next(), Some(0x800), "the turn comes back to ADC1");
     }
 }
 

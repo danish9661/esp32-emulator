@@ -192,7 +192,7 @@ impl Cpu {
 
 #[cfg(test)]
 mod tests {
-    use super::Cpu;
+    use super::{step, Cpu};
 
     #[test]
     fn lx6_dfp_context_registers_round_trip() {
@@ -201,6 +201,26 @@ mod tests {
             assert_eq!(cpu.write_ur(register, value), Some(()));
             assert_eq!(cpu.read_ur(register), Some(value));
         }
+    }
+
+    /// COPROC0 FPU: add.s/mul.s on exact binary fractions (1.5, 2.25). Encodings per
+    /// decode.rs (op0=0, op1=10, op2=0 add / 2 mul; word24 = ft<<4 | fr<<12 | fs<<8 | op1<<16).
+    #[test]
+    fn fpu_add_and_mul_s_exact() {
+        // ps=0 as the pie.rs step tests leave it (default PS would preempt the step).
+        let mut cpu = Cpu { ps: 0, pc: 0, ..Cpu::default() };
+        assert_ne!(cpu.cpenable & 1, 0, "coprocessor 0 enabled by default (state.rs)");
+        cpu.fr[0] = 1.5f32.to_bits();
+        cpu.fr[1] = 2.25f32.to_bits();
+        let mut ram = crate::FlatRam::new(0, 4096);
+        let word = |fr: u32, fs: u32, ft: u32, op2: u32| (ft << 4) | (fs << 8) | (fr << 12) | (10 << 16) | (op2 << 20);
+        ram.mem[0..3].copy_from_slice(&word(2, 0, 1, 0).to_le_bytes()[..3]);
+        step(&mut cpu, &mut ram).unwrap();
+        assert_eq!(cpu.fr[2], 3.75f32.to_bits(), "add.s f2, f0, f1");
+        cpu.pc = 3; // fresh PC: direct RAM writes do not bump the fetch-cache version
+        ram.mem[3..6].copy_from_slice(&word(2, 0, 1, 2).to_le_bytes()[..3]);
+        step(&mut cpu, &mut ram).unwrap();
+        assert_eq!(cpu.fr[2], 3.375f32.to_bits(), "mul.s f2, f0, f1");
     }
 }
 

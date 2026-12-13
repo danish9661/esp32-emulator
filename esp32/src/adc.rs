@@ -32,6 +32,79 @@ const PADS: [(u8, u32, u32); 18] = [
     (14, 0xac, 19),
     (27, 0xb0, 19),
 ];
+/// RTC_GPIO_IN register offset in the RTC_IO block (IDF v5.5.4
+/// soc/esp32/register/soc/rtc_io_reg.h:83-89: RTC_GPIO_IN_NEXT [31:14], RO,
+/// "GPIO0~17 input value").
+pub(crate) const RTC_GPIO_IN_OFF: u32 = 0x24;
+/// RTC_GPIO_OUT (+0x00 RW) / RTC_GPIO_ENABLE (+0x0c RW), fields [31:14] =
+/// channels 0..17 (rtc_io_reg.h:11-17,35-41); +0x04/+0x08 and +0x10/+0x14 are
+/// their W1TS/W1TC mirrors (:19-33,43-57), which the ll setters use
+/// (hal/esp32 rtc_io_ll.h:74-101 `rtcio_ll_output_enable`/`rtcio_ll_set_level`).
+pub(crate) const RTC_GPIO_OUT_OFF: u32 = 0x00;
+pub(crate) const RTC_GPIO_OUT_W1TS_OFF: u32 = 0x04;
+pub(crate) const RTC_GPIO_OUT_W1TC_OFF: u32 = 0x08;
+pub(crate) const RTC_GPIO_ENABLE_OFF: u32 = 0x0c;
+pub(crate) const RTC_GPIO_ENABLE_W1TS_OFF: u32 = 0x10;
+pub(crate) const RTC_GPIO_ENABLE_W1TC_OFF: u32 = 0x14;
+/// Shared [31:14] channel field of OUT/ENABLE/STATUS/IN (rtc_io_reg.h:14,38,62,86).
+const RTC_GPIO_FIELD: u32 = 0x3fff_c000;
+/// PIN0..17 config registers start here, 4 bytes per channel (rtc_io_reg.h:91,
+/// PIN0 at +0x28; PIN17 at +0x6c, :448). INT_TYPE [9:7]: 0 disable, 1 rising,
+/// 2 falling, 3 any edge, 4 low level, 5 high level (:98-104); PAD_DRIVER bit 2:
+/// 0 normal output, 1 open drain (:105-110).
+const RTC_GPIO_PIN_OFF: u32 = 0x28;
+// RTC_GPIO_STATUS (+0x18 RW, +0x1c W1TS, +0x20 W1TC, rtc_io_reg.h:59-81) edge
+// latching is BLOCKED, storage readback intentionally unchanged: the INT_TYPE
+// encoding above is sourced, but no latch semantics are — hal/esp32
+// rtc_io_ll.h has no STATUS_INT getter/setter or latch/clear behavior (its
+// only INT_TYPE use is wakeup_enable, asserting LOW/HIGH level types for
+// light-sleep wakeup), and esp_driver_gpio rtc_io.c / test_rtcio.c never
+// reference RTC_GPIO_STATUS. Whether level types latch or read
+// combinationally, and how direct/W1TC writes interact with hardware-latched
+// bits, is unsourced; implementing it would fabricate semantics. Host pin
+// changes also funnel through ClassicGpio::set_input (periph.rs), which has
+// no rtc_io access, so MMIO-side latching alone would miss host edges.
+
+/// Live RTC_GPIO_IN_NEXT value for a ClassicGpio input bitmask: bit 14+channel
+/// for each RTC-IO channel whose pad reads high, no input-enable or mux gate
+/// (hal/esp32 rtc_io_ll.h:130-133 `rtcio_ll_get_level` reads `in` unconditionally).
+/// Channel order is PADS above (rtc_io_desc[0..17],
+/// soc/esp32/rtc_io_periph.c:54-73). Shared by the ULP RD_REG path (ulp.rs) and
+/// the main-CPU MMIO read (periph.rs `pre_access`, which syncs this into the
+/// rtc_io storage word before dispatch).
+///
+/// RTC output readback: an ENABLED channel (RTC_GPIO_ENABLE bit) reads its
+/// RTC_GPIO_OUT level, not the host seam — silicon INPUT_OUTPUT mode reads the
+/// driven level back (esp_driver_gpio test_apps/gpio/main/test_rtcio.c:40-58
+/// asserts `rtc_gpio_get_level == set_level` after `rtc_gpio_set_level`).
+/// Precedence model choice (no drive-strength model exists in the engine): the
+/// RTC push-pull drive wins over the idealized host `set_input` seam, mirroring
+/// the digital path's `ClassicGpio::pad_level` (driven output beats external
+/// input, periph.rs). Open drain (PINx PAD_DRIVER=1) only pulls low: OUT=1
+/// releases the pad, so the external level reads back (the OD test's pullup is
+/// RTC_IO pad state this engine does not model, as in `pull_level`).
+pub(crate) fn rtc_gpio_in_value(input: u64, rtc_io: &RegRam) -> u32 {
+    let out = rtc_io.read(RTC_GPIO_OUT_OFF) & RTC_GPIO_FIELD;
+    let enable = rtc_io.read(RTC_GPIO_ENABLE_OFF) & RTC_GPIO_FIELD;
+    let mut v = 0u32;
+    for (chan, &(pin, _, _)) in PADS.iter().enumerate() {
+        let bit = 14 + chan as u32;
+        let external = input & (1u64 << pin) != 0;
+        let level = if enable & (1 << bit) == 0 {
+            external
+        } else if out & (1 << bit) != 0 {
+            // Driven high, unless open drain releases the pad to the outside.
+            let open_drain = rtc_io.read(RTC_GPIO_PIN_OFF + 4 * chan as u32) & (1 << 2) != 0;
+            !open_drain || external
+        } else {
+            false // driven low (push-pull, or open-drain pulling down)
+        };
+        if level {
+            v |= 1 << bit;
+        }
+    }
+    v
+}
 /// SENS registers, mounted through the chip's `device_set!` table so MMIO probes and
 /// `log_all` tracing see them.
 impl Device for ClassicAdc {
@@ -55,6 +128,10 @@ pub struct ClassicAdc {
     pub now_cycles: u64,
     touched: [bool; 10],
     pub(crate) touch_timer: bool,
+    /// Host temperature seam (`set_temperature_celsius`): None preserves the 0x50 boot stub.
+    temperature_celsius: Option<f32>,
+    /// Host Hall seam (`set_hall_input`): field in millitesla, drives ADC1 ch0/ch3 differentially.
+    hall_millitesla: Option<f32>,
 }
 
 impl Default for ClassicAdc {
@@ -81,6 +158,8 @@ impl ClassicAdc {
             now_cycles: 0,
             touched: [false; 10],
             touch_timer: false,
+            temperature_celsius: None,
+            hall_millitesla: None,
         }
     }
 
@@ -92,12 +171,64 @@ impl ClassicAdc {
         true
     }
 
+    /// Host temperature input in °C, mirroring `set_touch_input`'s seam shape (bool = accepted).
+    /// Non-finite input is refused (previous value kept); finite input clamps to -40..=125 °C.
+    /// Transfer is inferred (header disclaimer): TSENS_OUT raw8 = 128 + 2·(T−25), clamped
+    /// 0..=255, anchored on the existing stub's raw 0x80 at room temperature. It surfaces in
+    /// SENS_SAR_SLAVE_ADDR3_REG (+0x44): TSENS_RDY_OUT bit 30 + TSENS_OUT [29:22]
+    /// (ESP-IDF v5.5.4 soc/esp32/register/soc/sens_reg.h:351-356; control SAR_TSENS_CTRL +0x4c).
+    pub fn set_temperature_celsius(&mut self, celsius: f32) -> bool {
+        if !celsius.is_finite() { return false; }
+        self.temperature_celsius = Some(celsius.clamp(-40.0, 125.0));
+        true
+    }
+
+    /// Host Hall input in millitesla (signed, clamped to ±10 mT; non-finite refused), same
+    /// seam shape as `set_touch_input`. Silicon reads the element differentially on ADC1
+    /// channels 0 and 3 (GPIO36/GPIO39, IDF `hall_sensor_read`); the inferred transfer feeds
+    /// those channels 1.65 V ± 50 mV/mT through the normal `convert` path, so guest code
+    /// taking ch0 − ch3 sees signed counts that flip with the field.
+    pub fn set_hall_input(&mut self, millitesla: f32) -> bool {
+        if !millitesla.is_finite() { return false; }
+        self.hall_millitesla = Some(millitesla.clamp(-10.0, 10.0));
+        true
+    }
+
+    fn temp_raw(&self) -> Option<u32> {
+        self.temperature_celsius.map(|t| (128.0 + (t - 25.0) * 2.0).round().clamp(0.0, 255.0) as u32)
+    }
+
+    fn hall_volts(&self, channel: usize) -> Option<f32> {
+        let dv = self.hall_millitesla? * 0.050;
+        match channel { 0 => Some(1.65 + dv), 3 => Some(1.65 - dv), _ => None }
+    }
+
     pub(crate) fn ext0_pad(&self) -> Option<u8> {
         // IDF v5.5.4 rtc_io_reg.h:1895-1901; rtc_io_periph.c maps RTC IO
         // indices (not digital GPIO numbers). Require the selected pad's RTC mux.
         let index = (self.rtc_io.read(0xbc) >> 27) as usize;
         let &(pin, off, mux) = PADS.get(index)?;
         (self.rtc_io.read(off) & (1 << mux) != 0).then_some(pin)
+    }
+
+    /// RTC_IO storage write with OUT/ENABLE W1TS/W1TC folding into the RW
+    /// registers (rtc_io_reg.h:19-33,43-57; the ll setters write only the
+    /// W1x mirrors, rtc_io_ll.h:74-101). The written word itself is stored too,
+    /// preserving the existing plain-storage readback of every RTC_IO offset.
+    /// Used by the MMIO intercept (periph.rs `write32`) and the ULP WR_REG path
+    /// (ulp.rs `ulp_reg_write`, sel 1) so both fold identically.
+    pub(crate) fn rtc_io_write(&mut self, off: u32, v: u32) {
+        self.rtc_io.write(off, v);
+        let (rw, set) = match off {
+            RTC_GPIO_OUT_W1TS_OFF => (RTC_GPIO_OUT_OFF, true),
+            RTC_GPIO_OUT_W1TC_OFF => (RTC_GPIO_OUT_OFF, false),
+            RTC_GPIO_ENABLE_W1TS_OFF => (RTC_GPIO_ENABLE_OFF, true),
+            RTC_GPIO_ENABLE_W1TC_OFF => (RTC_GPIO_ENABLE_OFF, false),
+            _ => return,
+        };
+        let cur = self.rtc_io.read(rw);
+        let next = if set { cur | (v & RTC_GPIO_FIELD) } else { cur & !(v & RTC_GPIO_FIELD) };
+        self.rtc_io.write(rw, next);
     }
 
     pub fn rtc_pad_mask(&self) -> u64 {
@@ -129,6 +260,11 @@ impl ClassicAdc {
         match off {
             // Preserve the existing boot temperature-ready stub.
             0x50 => (self.sens.read(off) & !0x1ff) | 0x180,
+            // SAR_SLAVE_ADDR3: TSENS_RDY_OUT bit30 + TSENS_OUT [29:22] from the temperature
+            // seam (sens_reg.h:351-356). Unset, the register RAM reads back untouched.
+            0x44 if let Some(raw) = self.temp_raw() => {
+                (self.sens.read(off) & !0x7fc0_0000) | (1 << 30) | (raw << 22)
+            }
             _ => self.sens.read(off),
         }
     }
@@ -182,11 +318,17 @@ impl ClassicAdc {
             ];
             let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
             let slope = 1100 * scales[unit][attenuation] / 4096;
-            raw = self.analog.convert(pins[channel], self.now_cycles, |volts| {
-            let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
-                .saturating_sub(offsets[unit][attenuation]);
-            ((mv * 65536 + slope / 2) / slope).min(4095)
-            }) >> (12 - width);
+            let code = |volts: f32| {
+                let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
+                    .saturating_sub(offsets[unit][attenuation]);
+                ((mv * 65536 + slope / 2) / slope).min(4095)
+            };
+            // Hall seam: ADC1 ch0/ch3 take the differential element voltage instead of the pads.
+            let hall = if unit == 0 { self.hall_volts(channel) } else { None };
+            raw = match hall {
+                Some(v) => self.analog.convert(pins[channel], self.now_cycles, |_| code(v)),
+                None => self.analog.convert(pins[channel], self.now_cycles, code),
+            } >> (12 - width);
             if control & (1 << (28 + unit)) == 0 {
                 raw ^= (1 << width) - 1;
             }
@@ -352,5 +494,38 @@ mod tests {
         adc.write_sens(0x8c, 1 << 8);
         assert_eq!(adc.read_sens(0x80), 300 << 16);
         assert!(!adc.set_touch_input(34, true));
+    }
+
+    /// Temperature seam -> TSENS_OUT band at +0x44 (ready+raw); Hall seam -> signed
+    /// ch0-ch3 differential through the ADC1 convert path. Transfers are inferred
+    /// (see seam docs); signs/bands are the contract, not silicon calibration.
+    #[test]
+    fn temperature_and_hall_seams_feed_their_read_paths() {
+        let mut adc = ClassicAdc::new();
+        assert_eq!(adc.read_sens(0x50) & 0x1ff, 0x180, "boot stub preserved before any seam");
+        assert_eq!(adc.read_sens(0x44) & 0x7fc0_0000, 0, "TSENS bits read register RAM while unset");
+        assert!(adc.set_temperature_celsius(25.0));
+        let tsens = adc.read_sens(0x44);
+        assert_ne!(tsens & (1 << 30), 0, "TSENS_RDY_OUT set");
+        assert_eq!((tsens >> 22) & 0xff, 128, "25 C anchors on the stub raw");
+        assert!(adc.set_temperature_celsius(75.0));
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 228);
+        assert!(adc.set_temperature_celsius(-25.0));
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 28);
+        assert!(!adc.set_temperature_celsius(f32::NAN), "non-finite refused");
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 28, "refusal keeps the previous value");
+        assert!(adc.set_temperature_celsius(1000.0), "finite clamps to 125 C");
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 255);
+        // Hall: ADC1 ch0/ch3 at max attenuation, non-inverted (same setup as sample() tests).
+        adc.write_sens(0, 1 << 28);
+        adc.write_sens(0x34, 3 | (3 << 6));
+        let diff = |adc: &mut ClassicAdc| sample(adc, 0, 0) as i32 - sample(adc, 0, 3) as i32;
+        assert!(adc.set_hall_input(2.0));
+        assert!(diff(&mut adc) > 50, "+2 mT gives positive signed counts");
+        assert!(adc.set_hall_input(-2.0));
+        assert!(diff(&mut adc) < -50, "-2 mT flips the sign");
+        assert!(adc.set_hall_input(0.0));
+        assert_eq!(diff(&mut adc), 0, "zero field centers both channels");
+        assert!(!adc.set_hall_input(f32::INFINITY));
     }
 }

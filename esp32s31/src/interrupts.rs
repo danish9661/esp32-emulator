@@ -31,6 +31,17 @@ pub const PPA_SOURCE: usize = 102; // IDF master interrupts.h: ETS_PPA_INTR_SOUR
 /// ETS_DMA2D_IN_CH0_INTR_SOURCE; IN ch1-2, then OUT ch0-3 follow.
 pub const DMA2D_IN_SOURCE: usize = 105;
 pub const I2C0_SOURCE: usize = 23;
+/// ETS_SDIO_HOST_INTR_SOURCE (IDF v6.1 interrupts.h:22, enum index 3).
+pub const SDMMC_SOURCE: usize = 3;
+/// ETS_SBD_INTR_SOURCE (interrupts.h:117, enum index 98), the EMAC source aliased as
+/// `ETS_ETH_MAC_INTR_SOURCE` (interrupts.h:196-197).
+pub const EMAC_SOURCE: usize = 98;
+/// ETS_TWAI0_INTR_SOURCE = 18, ETS_TWAI1_INTR_SOURCE = 20 (IDF v6.1 interrupts.h; the
+/// adjacent timer-overflow sources 19/21 are not modelled).
+pub const TWAI0_SOURCE: usize = 18;
+pub const TWAI1_SOURCE: usize = 20;
+/// ETS_HP_PARLIO_TX_INTR_SOURCE = 118 (IDF v6.1 interrupts.h; RX 117 unmodelled).
+pub const PARLIO_TX_SOURCE: usize = 118;
 /// ETS_LEDC0_INTR_SOURCE (interrupt_core0_reg.h LEDC0_INTR_MAP at 0x7c); LEDC1 follows.
 pub const LEDC0_SOURCE: usize = 31;
 /// IDF master interrupts.h: ETS_I2S0_INTR_SOURCE 6, ETS_I2S1_INTR_SOURCE 7.
@@ -40,6 +51,17 @@ pub const AHB_DMA_IN_SOURCE: usize = 36;
 /// ETS_GPIO_INTR0_SOURCE; lines 1-3 follow.
 pub const GPIO_SOURCE: usize = 61; // ETS_I2C0_INTR_SOURCE; ETS_I2C1_INTR_SOURCE follows.
 pub const EFUSE_SOURCE: usize = 152; // interrupt_core0_reg.h: LP_EFUSE_INTR_MAP at 0x260.
+/// ETS_LP_ADC_INTR_SOURCE (v6.1 interrupts.h enum index 143 + 1, like every
+/// source here: UART0 enum 8 -> 9). DAC 145, TOUCH 149, TSENS 150 follow suit.
+pub const LP_ADC_SOURCE: usize = 144;
+/// ETS_LP_AHB_PDMA_IN_CH0_INTR_SOURCE (interrupts.h:183, enum 163 + 1); IN ch1,
+/// then OUT ch0-1 follow (sources 165-167).
+pub const LP_DMA_IN_SOURCE: usize = 164;
+pub const LP_DAC_SOURCE: usize = 145;
+pub const LP_TOUCH_SOURCE: usize = 149;
+pub const LP_TSENS_SOURCE: usize = 150;
+/// ETS_LCD_CAM_INTR_SOURCE (v6.1 interrupts.h:32, enum index 13; `periph::LCD_CAM`).
+pub const LCD_CAM_SOURCE: usize = 13;
 pub(crate) const SOURCE_COUNT: usize = 169;
 const SOURCES: usize = SOURCE_COUNT;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -54,21 +76,48 @@ pub struct Irqs { pub uart: bool, pub wdt: bool, pub efuse: bool, pub usb: bool,
     pub dma2d: u8, pub ppa: bool,
     /// ETS_MODEM_WIFI_MAC_INTR_SOURCE (`wifi.rs`)
     pub wifi_mac: bool,
+    /// ETS_MODEM_ZB_MAC_INTR_SOURCE (`radio.rs`)
+    pub zb_mac: bool,
     /// AHB-GDMA, as `esp_periph::gdma::Gdma` numbers it: bits 0-4 OUT ch0-4, 5-9 IN ch0-4
     pub ahb_dma: u64,
+    /// LP-AHB-GDMA, same numbering (only ch0-1 exist; sources 164-167).
+    pub lp_dma: u64,
     pub i2s: [bool; 2],
     /// LEDC0, LEDC1 (`ledc.rs`)
-    pub ledc: [bool; 2] }
+    pub ledc: [bool; 2],
+    /// LP analog (`analog_sensors.rs`): SARADC, DAC, touch, TSENS.
+    pub adc: bool, pub dac: bool, pub touch: bool, pub tsens: bool,
+    /// PCNT0, PCNT1 (`counters.rs`)
+    pub pcnt: [bool; 2],
+    /// MCPWM0-3 (`counters.rs`)
+    pub mcpwm: [bool; 4],
+    /// RMT (`counters.rs`)
+    pub rmt: bool,
+    /// TWAI FD0, FD1 controller interrupts (sources 18, 20)
+    pub twai: [bool; 2],
+    /// PARLIO TX EOF (source 118)
+    pub parlio_tx: bool,
+    /// SD/MMC host (source 3, `sdmmc.rs`)
+    pub sdmmc: bool,
+    /// Gigabit Ethernet MAC (source 98, `eth.rs`)
+    pub emac: bool,
+    /// LCD_CAM INT_ENA&RAW (source 13, `lcdcam.rs`: VSYNC/DONE/CAM_VSYNC/HS +
+    /// UNDERRUN/CAM_OVERFLOW)
+    pub lcdcam: bool }
 impl Irqs {
     // Fixed S31 interrupts.h: TIMERGRP0_T0/T1/WDT 25..27, TIMERGRP1_T0/T1/WDT 28..30,SYSTIMER_TARGET0..2 sources33..35,LP_ANAPERI143.
-    pub(crate) fn sources(self) -> [(usize, bool); 61] { [(UART0_SOURCE, self.uart), (AES_SOURCE, self.aes), (SHA_SOURCE, self.sha), (RTC_WDT_SOURCE, self.wdt), (EFUSE_SOURCE, self.efuse), (USB_SERIAL_SOURCE, self.usb), (MONITOR_SOURCE, self.monitor), (CACHE_SOURCE, self.cache), (27, self.mwdt[0]), (30, self.mwdt[1]), (25, self.timers & 1 != 0), (26, self.timers >> 1 & 1 != 0), (28, self.timers >> 2 & 1 != 0), (29, self.timers >> 3 & 1 != 0), (33, self.systimer[0]), (34, self.systimer[1]), (35, self.systimer[2]), (112, self.psram), (143, self.brownout), (65, self.from_cpu[0]), (66, self.from_cpu[1]), (67, self.from_cpu[2]), (68, self.from_cpu[3]), (USB_OTG_SOURCE, self.usb_otg), (SPI2_SOURCE, self.spi2), (SPI2_SOURCE + 1, self.spi3), (I2C0_SOURCE, self.i2c[0]), (I2C0_SOURCE + 1, self.i2c[1]), (GPIO_SOURCE, self.gpio[0]), (GPIO_SOURCE + 1, self.gpio[1]), (GPIO_SOURCE + 2, self.gpio[2]), (GPIO_SOURCE + 3, self.gpio[3]),
+    pub(crate) fn sources(self) -> [(usize, bool); 83] { [(UART0_SOURCE, self.uart), (AES_SOURCE, self.aes), (SHA_SOURCE, self.sha), (RTC_WDT_SOURCE, self.wdt), (EFUSE_SOURCE, self.efuse), (USB_SERIAL_SOURCE, self.usb), (MONITOR_SOURCE, self.monitor), (CACHE_SOURCE, self.cache), (27, self.mwdt[0]), (30, self.mwdt[1]), (25, self.timers & 1 != 0), (26, self.timers >> 1 & 1 != 0), (28, self.timers >> 2 & 1 != 0), (29, self.timers >> 3 & 1 != 0), (33, self.systimer[0]), (34, self.systimer[1]), (35, self.systimer[2]), (112, self.psram), (143, self.brownout), (65, self.from_cpu[0]), (66, self.from_cpu[1]), (67, self.from_cpu[2]), (68, self.from_cpu[3]), (USB_OTG_SOURCE, self.usb_otg), (SPI2_SOURCE, self.spi2), (SPI2_SOURCE + 1, self.spi3), (I2C0_SOURCE, self.i2c[0]), (I2C0_SOURCE + 1, self.i2c[1]), (TWAI0_SOURCE, self.twai[0]), (TWAI1_SOURCE, self.twai[1]), (GPIO_SOURCE, self.gpio[0]), (GPIO_SOURCE + 1, self.gpio[1]), (GPIO_SOURCE + 2, self.gpio[2]), (GPIO_SOURCE + 3, self.gpio[3]),
         (AXI_DMA_IN_SOURCE, self.axi_dma >> 5 & 1 != 0), (AXI_DMA_IN_SOURCE + 1, self.axi_dma >> 6 & 1 != 0), (AXI_DMA_IN_SOURCE + 2, self.axi_dma >> 7 & 1 != 0),
         (AXI_DMA_IN_SOURCE + 3, self.axi_dma & 1 != 0), (AXI_DMA_IN_SOURCE + 4, self.axi_dma >> 1 & 1 != 0), (AXI_DMA_IN_SOURCE + 5, self.axi_dma >> 2 & 1 != 0),
         (PPA_SOURCE, self.ppa), (DMA2D_IN_SOURCE, self.dma2d & 1 != 0), (DMA2D_IN_SOURCE + 1, self.dma2d >> 1 & 1 != 0), (DMA2D_IN_SOURCE + 2, self.dma2d >> 2 & 1 != 0),
         (DMA2D_IN_SOURCE + 3, self.dma2d >> 3 & 1 != 0), (DMA2D_IN_SOURCE + 4, self.dma2d >> 4 & 1 != 0), (DMA2D_IN_SOURCE + 5, self.dma2d >> 5 & 1 != 0), (DMA2D_IN_SOURCE + 6, self.dma2d >> 6 & 1 != 0), (crate::wifi::MAC_SOURCE, self.wifi_mac),
         (I2S0_SOURCE, self.i2s[0]), (I2S0_SOURCE + 1, self.i2s[1]), (LEDC0_SOURCE, self.ledc[0]), (LEDC0_SOURCE + 1, self.ledc[1]),
         (AHB_DMA_IN_SOURCE, self.ahb_dma >> 5 & 1 != 0), (AHB_DMA_IN_SOURCE + 1, self.ahb_dma >> 6 & 1 != 0), (AHB_DMA_IN_SOURCE + 2, self.ahb_dma >> 7 & 1 != 0), (AHB_DMA_IN_SOURCE + 3, self.ahb_dma >> 8 & 1 != 0), (AHB_DMA_IN_SOURCE + 4, self.ahb_dma >> 9 & 1 != 0),
-        (AHB_DMA_IN_SOURCE + 5, self.ahb_dma & 1 != 0), (AHB_DMA_IN_SOURCE + 6, self.ahb_dma >> 1 & 1 != 0), (AHB_DMA_IN_SOURCE + 7, self.ahb_dma >> 2 & 1 != 0), (AHB_DMA_IN_SOURCE + 8, self.ahb_dma >> 3 & 1 != 0), (AHB_DMA_IN_SOURCE + 9, self.ahb_dma >> 4 & 1 != 0)] }
+        (AHB_DMA_IN_SOURCE + 5, self.ahb_dma & 1 != 0), (AHB_DMA_IN_SOURCE + 6, self.ahb_dma >> 1 & 1 != 0), (AHB_DMA_IN_SOURCE + 7, self.ahb_dma >> 2 & 1 != 0), (AHB_DMA_IN_SOURCE + 8, self.ahb_dma >> 3 & 1 != 0), (AHB_DMA_IN_SOURCE + 9, self.ahb_dma >> 4 & 1 != 0),
+        (LP_DMA_IN_SOURCE, self.lp_dma >> 5 & 1 != 0), (LP_DMA_IN_SOURCE + 1, self.lp_dma >> 6 & 1 != 0), (LP_DMA_IN_SOURCE + 2, self.lp_dma & 1 != 0), (LP_DMA_IN_SOURCE + 3, self.lp_dma >> 1 & 1 != 0),
+        (LP_ADC_SOURCE, self.adc), (LP_DAC_SOURCE, self.dac), (LP_TOUCH_SOURCE, self.touch), (LP_TSENS_SOURCE, self.tsens), (crate::counters::PCNT_SOURCE[0], self.pcnt[0]), (crate::counters::PCNT_SOURCE[1], self.pcnt[1]),
+        (crate::counters::MCPWM_SOURCE[0], self.mcpwm[0]), (crate::counters::MCPWM_SOURCE[1], self.mcpwm[1]), (crate::counters::MCPWM_SOURCE[2], self.mcpwm[2]), (crate::counters::MCPWM_SOURCE[3], self.mcpwm[3]),
+        (crate::counters::RMT_SOURCE, self.rmt), (PARLIO_TX_SOURCE, self.parlio_tx), (crate::radio::ZB_MAC_SOURCE, self.zb_mac), (SDMMC_SOURCE, self.sdmmc), (EMAC_SOURCE, self.emac), (LCD_CAM_SOURCE, self.lcdcam)] }
 }
 
 pub struct Interrupts {
@@ -198,5 +247,30 @@ mod tests {
         i.clic[1].write(0x1044, 0, 2); assert_eq!(i.refresh_core(1, irq, 0), None);
         assert_eq!(i.refresh_core(usize::MAX, irq, 0), None);
     }
-
+    #[test]
+    fn wifi_mac_and_timer_status_bits_and_map_masking() {
+        let mut i = Interrupts::default();
+        // Source 120 (ETS_MODEM_WIFI_MAC_INTR_SOURCE): status word 3, bit 24.
+        assert_eq!(i.matrix_read(0, 0x2a8 + 12, Irqs { wifi_mac: true, ..Irqs::default() }), Some(1 << 24));
+        assert_eq!(i.matrix_read(0, 0x2a8, Irqs { timers: 0b0010, systimer: [false, true, false], ..Irqs::default() }), Some(1 << 26));
+        assert_eq!(i.matrix_read(0, 0x2ac, Irqs { timers: 0b0010, systimer: [false, true, false], ..Irqs::default() }), Some(1 << 2));
+        assert_eq!(i.matrix_read(0, 0x2b0, Irqs { from_cpu: [false, false, true, false], ..Irqs::default() }), Some(1 << 3));
+        i.matrix_write(0, 4 * crate::wifi::MAC_SOURCE as u32, u32::MAX);
+        assert_eq!(i.matrix_read(0, 4 * crate::wifi::MAC_SOURCE as u32, Irqs::default()), Some(0x33f));
+        i.matrix_write(0, 0x2a8, u32::MAX);
+        assert_eq!(i.matrix_read(0, 0x2a8, Irqs::default()), Some(0)); // source status stays read-only
+    }
+    #[test]
+    fn lcd_cam_source_13_status_and_clic_gating() {
+        // ETS_LCD_CAM_INTR_SOURCE=13 (v6.1 interrupts.h:32): matrix status word 0
+        // bit 13; routed to CLIC ID 17 it presents below the ID level and is
+        // withheld at/above it or when the source is masked.
+        let mut i = Interrupts::default();
+        assert_eq!(i.matrix_read(0, 0x2a8, Irqs { lcdcam: true, ..Irqs::default() }), Some(1 << 13));
+        i.clic[0].write(0x1000 + 4 * 17, 1 << 8 | 1 << 29, 0xf);
+        i.matrix_write(0, 4 * LCD_CAM_SOURCE as u32, 17);
+        assert!(i.refresh(Irqs { lcdcam: true, ..Irqs::default() }, 0x1f).is_some());
+        assert_eq!(i.refresh(Irqs { lcdcam: true, ..Irqs::default() }, 0x3f), None, "threshold masks");
+        assert_eq!(i.refresh(Irqs::default(), 0x1f), None, "masked source");
+    }
 }

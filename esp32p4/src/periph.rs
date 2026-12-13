@@ -46,6 +46,8 @@ pub mod src {
     pub const TG0_T0: usize = 46; pub const TG0_T1: usize = 47; pub const TG0_WDT: usize = 48;
     pub const TG1_T0: usize = 49; pub const TG1_T1: usize = 50; pub const TG1_WDT: usize = 51;
     pub const SYSTIMER_TARGET0: usize = 53;
+    /// ETS_KM_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h:93; after ETS_ECDSA, before ETS_GPIO_INTR0 74)
+    pub const KM: usize = 73;
     pub const GPIO_INTR0: usize = 74;
     /// HP_SYSTEM_CPU_INT_FROM_CPU_0..3: the FreeRTOS yield and the IPC interrupts
     pub const FROM_CPU0: usize = 79;
@@ -59,7 +61,7 @@ pub mod src {
             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1", TG0_WDT => "TG0_WDT",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", TG1_WDT => "TG1_WDT", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
-            USB_OTG => "USB_OTG", _ => "?",
+            USB_OTG => "USB_OTG", KM => "KM", _ => "?",
         }
     }
 }
@@ -525,6 +527,283 @@ pub const SIG_SD_WRITE_PRT: [usize; SLOTS] = [130, 131];
 /// slot 0's clock pad is SD1_CCLK_PAD, function 1 is the GPIO (register/hw_ver1/soc/io_mux_reg.h).
 fn pad_function(io_mux: &RegRam, pin: u8) -> u32 { io_mux.read(4 + 4 * pin as u32) >> 12 & 7 }
 
+/// Key manager (0x50089000, DR_REG_KEYMNG_BASE = HPPERIPH0 + 0x89000): register model and
+/// derivation engine for both P4 layouts (rev < 3 = hw_ver1, rev >= 3 = hw_ver3, selected
+/// from the wafer in `Peripherals::new`), following the C5/S31 synchronous pattern. The
+/// storage-only mount's BLOCKED rationale (IDF v5.5.4
+/// `SOC_KEY_MANAGER_SUPPORTED 0`) is lifted at IDF v6.1 fff9895c82d744c7237be8847347bdd1b07c6643:
+/// `SOC_KEY_MANAGER_SUPPORTED 1` (soc/esp32p4/include/soc/soc_caps.h:80, deploy caps :598-604)
+/// builds `esp_key_mgr.c` and `key_mgr_hal.c` (esp_security/CMakeLists.txt:26-27,
+/// esp_hal_security/CMakeLists.txt:75-76), and the ll sequence is fully sourced
+/// (esp_hal_security/esp32p4/include/hal/key_mgr_ll.h: start/continue, CONF purpose/mode,
+/// assist/public/sw-init-key writes, RESULT/KEY_VLD reads; esp_key_mgr.c AES deploy steps
+/// 1-3). The HAL test-generator vectors are target-agnostic and present
+/// (gen_key_manager_test_cases.py + key_manager_test_cases.h; deployed keys are verified
+/// against them in the tests below). Layout (hw_ver1 keymng_reg.h): CONF purposes are
+/// 1 ECDSA / 2 XTS-256_1 / 3 XTS-256_2 / 4 XTS-128, KEY_VLD (+0x30) bit0 ECDSA / bit1 XTS
+/// (purpose 4 alone or purposes 2+3), STATIC (+0x18) carries RND_SWITCH_CYCLE [8:4],
+/// USE_SW_INIT_KEY bit 9 and XTS_AES_KEY_LEN bit 10 with its LOCK map (+0x1c: bits 0/1 the
+/// USE_EFUSE_KEY bits, 4 RND, 5 SW_INIT, 6 XTS_LEN). The rev >= 3 layout (hw_ver3
+/// keymng_reg.h at v6.1) diverges — at v5.5.4 the two headers were still identical: CONF
+/// purposes 1 ECDSA-192 / 2 ECDSA-256 / 3 FLASH-256_1 / 4 FLASH-256_2 / 5 FLASH-128 /
+/// 6 HMAC / 7 DS / 8 PSRAM-256_1 / 9 PSRAM-256_2 / 10 PSRAM-128 / 11 ECDSA-384_H /
+/// 12 ECDSA-384_L (key_mgr_types.h), KEY_VLD bits 0..6 in that grouping, STATIC carries
+/// RND_SWITCH_CYCLE [9:5], USE_SW_INIT_KEY bit 10, FLASH_KEY_LEN bit 11 and
+/// PSRAM_KEY_LEN bit 12 with LOCK bits 0..4 per-key + 5 RND + 6 SW_INIT + 7 FLASH_LEN +
+/// 8 PSRAM_LEN, DATE 37781824. This is also the only layout whose v6.1 ll reports
+/// supported (`key_mgr_ll_is_supported` is false below rev 300, gating every
+/// esp_key_mgr deploy API); PSRAM purposes are accepted at register level (KEY_VLD bit5
+/// is in the hw3 register map) although soc_caps.h advertises no PSRAM deploy cap.
+/// Engine (synchronous): START bit0 at
+/// IDLE -> LOAD (PREP_DONE); CONTINUE bit1 at LOAD computes -> GAIN (PROC_DONE, RESULT
+/// valid), writing the recovery blob to PUBLIC_INFO (+0x140); CONTINUE at GAIN -> IDLE
+/// (POST_DONE). AES mode (1) unwraps k2 from ASSIST_INFO (+0x100, 64 B) under the init key
+/// (SW_INIT_KEY mem +0x180 if STATIC USE_SW_INIT_KEY is set, else the eFuse KM_INIT_KEY
+/// block via the `set_efuse_init_key` host seam — no P4 EfuseSecurityLayout exists in
+/// esp-periph yet, so bus seeding is deferred) and deploys PUBLIC_INFO[..32]
+/// AES-256-ECB-decrypted under k2, byte-reversed except the hw_ver3 HMAC purpose (the
+/// gen-script construction).
+/// RANDOM (0) draws modelled RNG (per-device counter SHA-256; silicon values are
+/// unknowable by construction). ECDH0 (2)/ECDH1 (3) deploy BE x(k2*k1_G) on P-256 (gen
+/// script `compute_ecdh1_x`), ECDH0 exporting k2_G (xLE||yLE) to ASSIST_INFO at GAIN.
+/// RECOVER (4) opens the C5/S31 placeholder blob — NOT the silicon HUK-bound format; no
+/// HUK device is mounted on this bus, so HUK_VLD stays 0 and esp_key_mgr.c's HUK-first
+/// wrapper still cannot complete (same stance as C5/S31). EXPORT (5) and reserved
+/// purposes/modes refuse (RESULT 0, nothing deployed). This crate has no flash-encryption
+/// consumer (no flash_encrypt mount, and the bootloader's FE path at v6.1 only sets
+/// USE_EFUSE_KEY via `esp_flash_encryption_use_efuse_key`), so deployed flash keys surface
+/// only via `flash_key_km()`/`km_owns_flash_key()` for a future FE sync (deferred, named
+/// here). The clock gate is HP_SYS_CLKRST CLK_EN0.KEY_MANAGER_SYS_CLK_EN bit 27
+/// (default 1, hp_sys_clkrst_reg.h:566-572), fed by the `write32` hook like `mcpwm_clock`;
+/// while gated, reads return 0 and writes are dropped.
+pub struct KeyManager { ram: RegRam, raw: u32, state: u32, result: u32, slots: [Option<[u8; 32]>; 16], counter: u64, efuse_init_key: Option<[u8; 32]>, rev3: bool, pub clock_enabled: bool }
+impl Default for KeyManager { fn default() -> Self { Self::new() } }
+const KM_P256_N_BE: [u8; 32] = [0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xbc,0xe6,0xfa,0xad,0xa7,0x17,0x9e,0x84,0xf3,0xb9,0xca,0xc2,0x3c,0x63,0x25,0x51];
+fn km_aes256_ecb(key: &[u8; 32], data: &[u8], decrypt: bool) -> Vec<u8> {
+    data.as_chunks::<16>().0.iter().flat_map(|b| esp_periph::crypto::aes_block(key, b, decrypt)).collect()
+}
+fn km_recovery_blob(purpose: u8, key: &[u8; 32]) -> [u8; 64] {
+    let mut plain = [0u8; 64];
+    plain[..32].copy_from_slice(key); plain[32] = purpose;
+    let mut mask_in = b"esp32sim-km-recovery-placeholder-v1".to_vec(); mask_in.push(purpose);
+    let mask = esp_periph::crypto::sha256(&mask_in);
+    km_aes256_ecb(&mask, &plain, false).try_into().unwrap()
+}
+fn km_recovery_open(purpose: u8, blob: &[u8; 64]) -> Option<[u8; 32]> {
+    let mut mask_in = b"esp32sim-km-recovery-placeholder-v1".to_vec(); mask_in.push(purpose);
+    let mask = esp_periph::crypto::sha256(&mask_in);
+    let plain = km_aes256_ecb(&mask, blob, true);
+    if plain[32] == purpose && plain[33..].iter().all(|&b| b == 0) { plain[..32].try_into().ok() } else { None }
+}
+impl KeyManager {
+    pub fn new() -> Self { Self::with_layout(false) }
+    /// Rev >= 3 (hw_ver3) layout instance; `Peripherals::new` selects it from the wafer.
+    pub fn new_rev3() -> Self { Self::with_layout(true) }
+    fn with_layout(rev3: bool) -> Self {
+        let mut ram = RegRam::new();
+        ram.write(0x04, 1);                    // CLK: KEYMNG_CLK_EN default 1 (keymng_reg.h:18)
+        if rev3 {
+            ram.write(0x18, 15 << 5);          // STATIC: RND_SWITCH_CYCLE [9:5] default 15 (hw_ver3)
+            ram.write(0xfc, 37781824);         // DATE default, hw_ver3 keymng_reg.h
+        } else {
+            ram.write(0x18, 15 << 4);          // STATIC: RND_SWITCH_CYCLE [8:4] default 15
+            ram.write(0xfc, 36720704);         // DATE default (keymng_reg.h:338)
+        }
+        KeyManager { ram, raw: 0, state: 0, result: 0, slots: [None; 16], counter: 0, efuse_init_key: None, rev3, clock_enabled: true }
+    }
+    fn ena(&self) -> u32 { self.ram.read(0x10) & 7 }
+    fn purpose(&self) -> u32 { (self.ram.read(0x20) >> 3) & 0xf }
+    fn kgen_mode(&self) -> u32 { self.ram.read(0x20) & 7 }
+    fn mem_bytes(&self, off: u32, len: usize) -> Vec<u8> {
+        (0..len).map(|i| (self.ram.read(off + 4 * (i as u32 / 4)) >> (8 * (i as u32 % 4))) as u8).collect()
+    }
+    fn write_mem(&mut self, off: u32, data: &[u8]) {
+        for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
+            self.ram.write(off + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+    }
+    fn key_vld(&self) -> u32 {
+        let has = |p: usize| self.slots[p].is_some();
+        let mut v = 0;
+        if self.rev3 {
+            // hw_ver3 KEY_VLD: ECDSA-192/256/384 bits 0/1/6, flash bit2, HMAC bit3, DS bit4, PSRAM bit5
+            if has(1) { v |= 1; }
+            if has(2) { v |= 2; }
+            if has(5) || (has(3) && has(4)) { v |= 4; }
+            if has(6) { v |= 8; }
+            if has(7) { v |= 16; }
+            if has(10) || (has(8) && has(9)) { v |= 32; }
+            if has(11) && has(12) { v |= 64; }
+        } else {
+            if has(1) { v |= 1; }                              // KEY_ECDSA_VLD
+            if has(4) || (has(2) && has(3)) { v |= 2; }        // KEY_XTS_VLD
+        }
+        v
+    }
+    /// STATIC USE_SW_INIT_KEY bit: 9 on hw_ver1, 10 on hw_ver3.
+    fn sw_init_bit(&self) -> u32 { if self.rev3 { 1 << 10 } else { 1 << 9 } }
+    /// Host seam: eFuse KM_INIT_KEY block bytes as stored, used when STATIC
+    /// USE_SW_INIT_KEY is clear. Bus seeding is deferred (no P4
+    /// EfuseSecurityLayout in esp-periph yet — see the struct doc).
+    pub fn set_efuse_init_key(&mut self, key: Option<[u8; 32]>) { self.efuse_init_key = key; }
+    /// Deployed flash key for a future FE sync: the 128-bit slot (hw_ver1 purpose 4,
+    /// hw_ver3 purpose 5, 32 B) or the 256 pair (hw_ver1 purposes 2||3, hw_ver3 purposes
+    /// 3||4, 64 B), the XTS/FLASH key-len STATIC bit (hw_ver1 bit 10, hw_ver3 bit 11)
+    /// preferring the 256-bit form when both are deployed.
+    pub fn flash_key_km(&self) -> Option<Vec<u8>> {
+        let (lo, hi, single, len_bit) = if self.rev3 { (3, 4, 5, 1 << 11) } else { (2, 3, 4, 1 << 10) };
+        let pair = match (self.slots[lo], self.slots[hi]) { (Some(a), Some(b)) => { let mut k = a.to_vec(); k.extend_from_slice(&b); Some(k) }, _ => None };
+        if self.ram.read(0x18) & len_bit != 0 && pair.is_some() { return pair; }
+        if let Some(k) = self.slots[single] { return Some(k.to_vec()); }
+        pair
+    }
+    /// STATIC USE_EFUSE_KEY_XTS bit1: 0 = KM-deployed key selected
+    /// (esp_key_mgr.c clears it after a deploy).
+    pub fn km_owns_flash_key(&self) -> bool { self.ram.read(0x18) & 2 == 0 }
+    fn modelled_key(&mut self, purpose: u8, ctx: &[u8]) -> [u8; 32] {
+        let mut inp = b"esp32sim-km-random-v1".to_vec();
+        inp.push(purpose); inp.extend_from_slice(&self.counter.to_le_bytes()); inp.extend_from_slice(ctx);
+        self.counter += 1;
+        esp_periph::crypto::sha256(&inp)
+    }
+    fn ephemeral_scalar(&mut self, purpose: u8, ctx: &[u8]) -> [u8; 32] {
+        loop {
+            let c = self.modelled_key(purpose, ctx);
+            if c != [0; 32] && c.as_slice() < KM_P256_N_BE.as_slice() { return c; }
+        }
+    }
+    /// AES-mode `k2` unwrap shared by modes 1 and 3: init key from SW mem
+    /// (STATIC USE_SW_INIT_KEY bit) or the seeded eFuse block, then
+    /// `k2 = AES_dec(wrap, AES_dec(init, k2_info)[..32])`.
+    fn unwrap_k2(&self) -> Option<[u8; 32]> {
+        let init: [u8; 32] = if self.ram.read(0x18) & self.sw_init_bit() != 0 {
+            self.mem_bytes(0x180, 32).try_into().ok()?
+        } else {
+            self.efuse_init_key?
+        };
+        let dec = km_aes256_ecb(&init, &self.mem_bytes(0x100, 64), true);
+        let (inner, wrap): (&[u8], &[u8]) = dec.split_at(32);
+        let mut k2 = [0u8; 32];
+        k2.copy_from_slice(&km_aes256_ecb(wrap.try_into().ok()?, inner, true));
+        Some(k2)
+    }
+    fn gain_compute(&mut self) -> bool {
+        let purpose = self.purpose();
+        // hw_ver1 purposes 1..=4; hw_ver3 purposes 1..=12 (key_mgr_types.h enum).
+        if self.rev3 { if !(1..=12).contains(&purpose) { return false; } }
+        else if !(1..=4).contains(&purpose) { return false; }
+        let key: [u8; 32] = match self.kgen_mode() {
+            0 => self.modelled_key(purpose as u8, &[]),
+            1 => {
+                let Some(k2) = self.unwrap_k2() else { return false };
+                let dec = km_aes256_ecb(&k2, &self.mem_bytes(0x140, 32), true);
+                // Byte-reversed except the hw_ver3 HMAC purpose (gen script).
+                if self.rev3 && purpose == 6 { dec.try_into().unwrap() }
+                else { dec.iter().rev().copied().collect::<Vec<u8>>().try_into().unwrap() }
+            }
+            2 | 3 => {
+                // ECDH is P-256 only: hw_ver3 purposes 2..=10 (192/384 purposes refuse, as on
+                // C5/S31); every hw_ver1 purpose is a 256-bit-compatible slot.
+                if self.rev3 && !(2..=10).contains(&purpose) { return false; }
+                let point = self.mem_bytes(0x140, 64);
+                let (x_le, y_le) = point.split_at(32);
+                let mut x_be = [0u8; 32]; x_be.copy_from_slice(x_le); x_be.reverse();
+                let mut y_be = [0u8; 32]; y_be.copy_from_slice(y_le); y_be.reverse();
+                let scalar: [u8; 32] = if self.kgen_mode() == 2 {
+                    self.ephemeral_scalar(purpose as u8, &point)
+                } else {
+                    let Some(k2) = self.unwrap_k2() else { return false };
+                    let mut s = k2; s.reverse(); s   // k2 scalar is little-endian (gen script)
+                };
+                let Some((sx, _)) = esp_periph::crypto::p256_scalar_mul_point_be(&scalar, &x_be, &y_be) else { return false };
+                if self.kgen_mode() == 2 {
+                    // Export k2_G (xLE||yLE) to ASSIST_INFO at GAIN (esp_key_mgr.c ECDH0).
+                    let Some((gx, gy)) = esp_periph::crypto::p256_scalar_mul_g_be(&scalar) else { return false };
+                    let mut out = [0u8; 64];
+                    out[..32].copy_from_slice(&gx.iter().rev().copied().collect::<Vec<u8>>());
+                    out[32..].copy_from_slice(&gy.iter().rev().copied().collect::<Vec<u8>>());
+                    self.write_mem(0x100, &out);
+                }
+                sx
+            }
+            4 => {
+                let blob: [u8; 64] = self.mem_bytes(0x100, 64).try_into().unwrap();
+                let Some(k) = km_recovery_open(purpose as u8, &blob) else { return false };
+                k
+            }
+            _ => return false,   // EXPORT (5) / reserved: no sourced derivation
+        };
+        self.slots[purpose as usize] = Some(key);
+        let blob = km_recovery_blob(purpose as u8, &key);
+        self.write_mem(0x140, &blob);
+        true
+    }
+    fn start_op(&mut self) {
+        if self.state == 0 { self.state = 1; self.raw |= 1; self.result = 0; }
+    }
+    fn continue_op(&mut self) {
+        match self.state {
+            1 => { self.result = u32::from(self.gain_compute()); self.state = 2; self.raw |= 2; }
+            2 => { self.state = 0; self.raw |= 4; }
+            _ => {}
+        }
+    }
+}
+impl Device for KeyManager {
+    fn read(&mut self, off: u32) -> u32 {
+        if !self.clock_enabled { return 0; }
+        match off {
+            0x08 => self.raw, 0x0c => self.raw & self.ena(), 0x14 => 0,
+            0x24 => 0,                    // START is WT
+            0x28 => self.state,           // STATE: IDLE/LOAD/GAIN (BUSY is transient on silicon)
+            0x2c => self.result,          // RESULT, valid at GAIN
+            0x30 => self.key_vld(),       // KEY_VLD
+            0x34 => 0,                    // HUK_VLD: no HUK device mounted (see doc)
+            _ => self.ram.read(off),
+        }
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if !self.clock_enabled { return WriteEffect::NONE; }
+        match off {
+            0x04 => self.ram.write(off, v & 3),
+            0x10 => self.ram.write(off, v & 7),
+            0x14 => self.raw &= !(v & 7),
+            0x18 => {
+                let lock = self.ram.read(0x1c);
+                let (prot, mask) = if self.rev3 {
+                    // hw_ver3: USE_EFUSE_KEY bits 0..4 under LOCK 0..4, RND [9:5] under 5,
+                    // USE_SW_INIT_KEY bit10 under 6, FLASH_KEY_LEN bit11 under 7, PSRAM_KEY_LEN bit12 under 8
+                    let mut p = lock & 0x1f;
+                    if lock & 32 != 0 { p |= 0x3e0; }
+                    if lock & 64 != 0 { p |= 1 << 10; }
+                    if lock & 128 != 0 { p |= 1 << 11; }
+                    if lock & 256 != 0 { p |= 1 << 12; }
+                    (p, 0x1fff)
+                } else {
+                    let mut p = lock & 3;                      // USE_EFUSE_KEY_ECDSA/XTS locks
+                    if lock & 16 != 0 { p |= 0x1f0; }          // RND_SWITCH_CYCLE_LOCK
+                    if lock & 32 != 0 { p |= 1 << 9; }         // USE_SW_INIT_KEY_LOCK
+                    if lock & 64 != 0 { p |= 1 << 10; }        // XTS_AES_KEY_LEN_LOCK
+                    (p, 0x7ff)
+                };
+                let old = self.ram.read(off);
+                self.ram.write(off, (old & prot) | (v & mask & !prot));
+            }
+            0x1c => { let old = self.ram.read(off); self.ram.write(off, old | (v & if self.rev3 { 0x1ff } else { 0x7f })); }
+            0x20 => self.ram.write(off, v & 0x7f),
+            0x24 => {
+                if v & 1 != 0 { self.start_op(); }
+                if v & 2 != 0 { self.continue_op(); }
+            }
+            0xfc => self.ram.write(off, v & 0x0fff_ffff),
+            0x08 | 0x0c | 0x28 | 0x2c | 0x30 | 0x34 => {}   // RO
+            _ => self.ram.write(off, v),
+        }
+        WriteEffect::NONE
+    }
+    fn irq_sources(&self) -> u64 { u64::from(self.clock_enabled && self.raw & self.ena() != 0) }
+}
+
 pub struct Peripherals {
     pub uart: [Uart; 2],
     pub usb: UsbSerialJtag,
@@ -550,6 +829,8 @@ pub struct Peripherals {
     pub spi1: SpiMem,
     /// SHA accelerator: the ROM checks the bootloader's appended SHA-256 with it
     pub sha: Sha,
+    /// Key manager (0x50089000): register model plus derivation engine, see `KeyManager`
+    pub keymgr: KeyManager,
     pub intmtx: IntMatrix,
     pub clic: Clic,
     pub cache: Cache,
@@ -637,6 +918,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x5008d "FLASH_SPI1" (spi1) => [];
     0x5008e "PSRAM_MSPI0" (psram0) => [];
     0x5008f "PSRAM_MSPI1" (psram1) => [];
+    0x50089 "KEYMNG" (keymgr) => [src::KM];
     0x50091 "SHA" (sha) => [];
     0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1, src::TG0_WDT];
     0x500c5 "I2C1" (i2c1) => [src::I2C1];
@@ -709,7 +991,7 @@ impl Peripherals {
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
-            sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+            sha: Sha::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
             spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], etm: Etm::new(EtmLayout::P4),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
@@ -752,6 +1034,9 @@ impl Peripherals {
         // a channel discards fires from before it was enabled (0x500d5000 + enable words).
         if addr == 0x500e_60c4 && v & (1 << 31) != 0 { self.etm.reset(); self.etm_drain_counters(); }
         if (0x500d_5000..=0x500d_5014).contains(&addr) { self.etm_drain_counters(); }
+        // HP_SYS_CLKRST CLK_EN0 (base 0x500E6000, reg_base.h:120) KEY_MANAGER_SYS_CLK_EN bit 27
+        // gates the key manager, the `mcpwm_clock` pattern.
+        if addr == 0x500e_6000 { self.keymgr.clock_enabled = v & (1 << 27) != 0; }
         if addr == 0x500e_609c { self.ledc_clock(v); }
         if addr == 0x500e_6094 { self.mcpwm_clock(v); }
         if (0x500e_6054..=0x500e_605c).contains(&addr) { self.i2s1_clock(); }
@@ -847,7 +1132,7 @@ impl Peripherals {
     }
 
     /// Run the tasks of every channel wired to `event`; true if a task may have moved a line.
-    fn etm_fire(&mut self, event: u8) -> bool {
+    fn etm_fire(&mut self, event: u16) -> bool {
         let (tasks, n) = self.etm.take_tasks(event);
         let mut changed = false;
         for &tid in &tasks[..n] {
@@ -873,6 +1158,7 @@ impl Peripherals {
             // DMA blocks do not run a bare LINK start here), so these arms are unreachable.
             EtmTask::AdcSample(_) | EtmTask::AdcStart(_) | EtmTask::AdcStop(_) => false,
             EtmTask::GdmaInStart(_) | EtmTask::GdmaOutStart(_) => false,
+            _ => false, // S31-only tasks (LEDC timer, AXI/AHB starts, systimer CNT_UPD) never decode here
         }
     }
 
@@ -886,21 +1172,21 @@ impl Peripherals {
         for g in 0..2usize {
             for t in 0..2usize {
                 let fires = std::mem::take(&mut self.timg[g].t[t].alarm_fires);
-                if on { for _ in 0..fires { changed |= self.etm_fire((53 + g * 2 + t) as u8); } }
+                if on { for _ in 0..fires { changed |= self.etm_fire((53 + g * 2 + t) as u16); } }
             }
         }
         let sys = std::mem::take(&mut self.systimer.st.etm_fires);
-        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((57 + c) as u8); } } }
+        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((57 + c) as u16); } } }
         let mp = [std::mem::take(&mut self.mcpwm[0].etm_fires), std::mem::take(&mut self.mcpwm[1].etm_fires)];
         if on {
             for (g, mpg) in mp.iter().enumerate() {
                 for (t, &fires) in mpg[..3].iter().enumerate() {
-                    for _ in 0..fires { changed |= self.etm_fire((63 + 36 * g + t) as u8); }
+                    for _ in 0..fires { changed |= self.etm_fire((63 + 36 * g + t) as u16); }
                 }
                 for (t, &fires) in mpg[3..6].iter().enumerate() {
-                    for _ in 0..fires { changed |= self.etm_fire((66 + 36 * g + t) as u8); }
+                    for _ in 0..fires { changed |= self.etm_fire((66 + 36 * g + t) as u16); }
                 }
-                for oper in 0..3usize { for cmp in 0..2usize { for _ in 0..mpg[6 + oper * 2 + cmp] { changed |= self.etm_fire((69 + 36 * g + oper + 3 * cmp) as u8); } } }
+                for oper in 0..3usize { for cmp in 0..2usize { for _ in 0..mpg[6 + oper * 2 + cmp] { changed |= self.etm_fire((69 + 36 * g + oper + 3 * cmp) as u16); } } }
             }
         }
         if on && !self.gpio.g.input_changes.is_empty() {
@@ -909,7 +1195,7 @@ impl Peripherals {
                 let (evts, n) = self.gpio.g.etm_event_ids(pin, level);
                 ids.extend_from_slice(&evts[..n]);
             }
-            for id in ids { changed |= self.etm_fire(id); }
+            for id in ids { changed |= self.etm_fire(u16::from(id)); }
         }
         changed
     }
@@ -969,6 +1255,277 @@ mod tests {
         assert_eq!(p.i2s1.sample_rate, 16000);
         p.write32(0x500e_6054, (1 << 28) | (3 << 29));                    // PLL_F160M
         assert_eq!(p.i2s1.sample_rate, 64000);
+    }
+
+    /// KEYMNG (0x50089000) reset readbacks per hw_ver1 keymng_reg.h (CLK 1, STATIC
+    /// RND_SWITCH_CYCLE 15 << 4, DATE 36720704), cumulative LOCK protection on STATIC, the
+    /// +0x100 memories store, a purpose-0 START|CONTINUE runs LOAD->GAIN with RESULT 0 and
+    /// deploys nothing, and clearing HP_SYS_CLKRST CLK_EN0 bit 27 refuses accesses until it
+    /// is set again. The derivation sequences proper are the km_* tests below.
+    #[test]
+    fn keymgr_storage_reset_locks_and_clock_gate() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        assert_eq!(p.read32(km + 0x04), 1, "CLK_EN reset");
+        assert_eq!(p.read32(km + 0x18), 15 << 4, "STATIC reset");
+        assert_eq!(p.read32(km + 0xfc), 36720704, "DATE reset");
+        assert_eq!(p.read32(km + 0x28), 0, "STATE reset IDLE");
+        assert_eq!(p.read32(km + 0x30), 0, "KEY_VLD reset");
+        p.write32(km + 0x100, 0xdead_beef);
+        assert_eq!(p.read32(km + 0x100), 0xdead_beef, "assist memory stores");
+        p.write32(km + 0x18, (15 << 4) | 1);                 // USE_EFUSE_KEY_ECDSA
+        p.write32(km + 0x1c, 1);                             // lock it (cumulative)
+        p.write32(km + 0x18, 15 << 4);                       // try to clear it
+        assert_eq!(p.read32(km + 0x18) & 1, 1, "LOCK protects STATIC bit 0");
+        p.write32(km + 0x24, 3);                             // START | CONTINUE in one write
+        assert_eq!(p.read32(km + 0x28), 2, "purpose 0: LOAD runs through to GAIN");
+        assert_eq!(p.read32(km + 0x2c), 0, "purpose 0 is reserved: RESULT refuses");
+        assert_eq!(p.read32(km + 0x30), 0, "nothing deployed");
+        p.write32(km + 0x24, 2);                             // CONTINUE at GAIN
+        assert_eq!(p.read32(km + 0x28), 0, "back to IDLE");
+        p.write32(0x500e_6000, 0);                           // CLK_EN0.KEY_MANAGER_SYS_CLK_EN = 0
+        assert_eq!(p.read32(km + 0xfc), 0, "clock gated: reads refused");
+        p.write32(km + 0xfc, 0);
+        p.write32(0x500e_6000, 1 << 27);                     // gate back on
+        assert_eq!(p.read32(km + 0xfc), 36720704, "clock restored: reset DATE intact");
+    }
+
+    // IDF v6.1 HAL test-generator KATs (key_manager_test_cases.h, target-agnostic;
+    // the deployed keys below were verified against the gen script's AES
+    // construction): the XTS-AES-128 / ECDSA-P256 k1_encrypted decrypts under the
+    // unwrapped k2 to K1_128, and the XTS-AES-256 second half to the K1_256 tail.
+    const KM_INIT_KEY: &str = "ee8995da3c8a4383a94b255b047ef157b8e806458776ee1b4e2e55a71f25e194";
+    const KM_K2_INFO: &str = "8f963347e1a557e92a51a9be4884254e6f501c45dbb6faeb35d227913f6757d9cb55e42b1816e7ce6cf2587117762a8605e737457134caaf6007dff4d2ee3d4b";
+    const KM_K1_ENC_128: &str = "37cf5b9e08263631d7513c330d5d03ad486ebe82cea9c8d5981124cc83f8f953";
+    const KM_K1_ENC_256_H2: &str = "84f70906a3f2c75f0843fde92eab32f331d44ff4f61da1c71f2c11ca9f2126aa";
+    const KM_K1_ENC_HMAC: &str = "9209e1b9455638986c83e2ffc78284690ab4c74884a4a0f65cef4ad57033fe7c";
+    const KM_K1_128: &str = "35e46d5e695a2333f83091b9eb9617255987f7afcb9ad8c9ba7d9c2227478003";
+    const KM_K1_256: &str = "35e46d5e695a2333f83091b9eb9617255987f7afcb9ad8c9ba7d9c22274780035e111aaf8a97b029d6b69bc1a35f576f3e52091e00a1b95dac6a8ccc8655c02c";
+    const KM_ECDH1_K1_G: &str = "0ed7047e9e6a06a1bf8d9dc74566b89dc441a60e7afbac697f550a892facadb4152103b6565c634afbd1a87e2fe6b36ec82e6011ce43d6d35d530122ef21b517";
+    const KM_ECDH1_X_BE: &str = "c27bf57fa7972769e338ec630004e160a10f64eb714929b18cc1fac9388feecb";
+
+    fn km_hx(s: &str) -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect() }
+    fn km_wr_mem(p: &mut Peripherals, off: u32, data: &[u8]) {
+        let km = 0x5008_9000;
+        for (i, w) in data.as_chunks::<4>().0.iter().enumerate() { p.write32(km + off + 4 * i as u32, u32::from_le_bytes(*w)); }
+    }
+    fn km_rd_mem(p: &mut Peripherals, off: u32, len: usize) -> Vec<u8> {
+        let km = 0x5008_9000;
+        (0..len).map(|i| (p.read32(km + off + 4 * (i as u32 / 4)) >> (8 * (i as u32 % 4))) as u8).collect()
+    }
+    /// esp_key_mgr.c AES-deploy register sequence (minus the HUK step, which no
+    /// HUK device on this bus can complete — see the KeyManager doc): CONF,
+    /// STATIC sw-init selection (+ XTS_AES_KEY_LEN for the 256 halves), START ->
+    /// LOAD, write sw-init/assist/public, CONTINUE -> GAIN, CONTINUE -> IDLE.
+    /// Returns the GAIN-state recovery blob read from PUBLIC_INFO.
+    fn km_deploy_aes(p: &mut Peripherals, purpose: u32, k1_enc: &[u8], use_sw_init: bool) -> Vec<u8> {
+        let km = 0x5008_9000;
+        p.write32(km + 0x20, 1 | purpose << 3);              // KGEN_MODE=AES, KEY_PURPOSE
+        let mut statik = p.read32(km + 0x18);
+        // Layout bits: hw_ver1 sw-init bit9 / XTS_AES_KEY_LEN bit10 / 256 purposes 2,3;
+        // hw_ver3 sw-init bit10 / FLASH_KEY_LEN bit11 / 256 purposes 3,4.
+        let (sw_bit, len_bit, is256) = if p.keymgr.rev3 {
+            (1 << 10, 1 << 11, purpose == 3 || purpose == 4)
+        } else {
+            (1 << 9, 1 << 10, purpose == 2 || purpose == 3)
+        };
+        if is256 { statik |= len_bit; }
+        if use_sw_init { statik |= sw_bit; } else { statik &= !sw_bit; }
+        p.write32(km + 0x18, statik);
+        p.write32(km + 0x24, 1);                             // START at IDLE
+        assert_eq!(p.read32(km + 0x28), 1, "LOAD after START");
+        if use_sw_init { km_wr_mem(p, 0x180, &km_hx(KM_INIT_KEY)); }
+        km_wr_mem(p, 0x100, &km_hx(KM_K2_INFO));             // assist = k2_info
+        km_wr_mem(p, 0x140, k1_enc);                         // public = k1_encrypted
+        p.write32(km + 0x24, 2);                             // CONTINUE at LOAD
+        assert_eq!(p.read32(km + 0x28), 2, "GAIN after CONTINUE");
+        let blob = km_rd_mem(p, 0x140, 64);
+        p.write32(km + 0x24, 2);                             // CONTINUE at GAIN
+        assert_eq!(p.read32(km + 0x28), 0, "IDLE after completion");
+        blob
+    }
+
+    #[test]
+    fn keymgr_aes128_xts_deploy_matches_idf_kat() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        let blob = km_deploy_aes(&mut p, 4, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p.read32(km + 0x2c), 1, "RESULT success (sticky after IDLE)");
+        assert_eq!(p.read32(km + 0x30) & 2, 2, "KEY_VLD XTS bit (purpose 4 alone)");
+        assert_eq!(p.read32(km + 0x08), 7, "PREP|PROC|POST raw interrupts latched");
+        assert_ne!(blob, km_hx(KM_K1_ENC_128), "recovery blob replaced the k1_encrypted input");
+        assert!(blob.iter().any(|&b| b != 0));
+        p.write32(km + 0x14, 7); assert_eq!(p.read32(km + 0x08), 0, "INT_CLR clears raw");
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_128), "deployed key is the KAT k1");
+        assert!(p.keymgr.km_owns_flash_key(), "STATIC USE_EFUSE_KEY_XTS clear: KM key selected");
+    }
+
+    #[test]
+    fn keymgr_aes256_two_stage_xts_deploy_matches_kat() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        // First half (purpose 2 = XTS-256_1): the XTS KEY_VLD bit waits for the
+        // second stage (the esp_key_mgr first-half exemption).
+        let _ = km_deploy_aes(&mut p, 2, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p.read32(km + 0x2c), 1, "first half RESULT");
+        assert_eq!(p.read32(km + 0x30) & 2, 0, "XTS KEY_VLD waits for purpose 3");
+        let _ = km_deploy_aes(&mut p, 3, &km_hx(KM_K1_ENC_256_H2), true);
+        assert_eq!(p.read32(km + 0x30) & 2, 2, "KEY_VLD XTS after purpose 3");
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_256), "assembled 64-byte XTS key");
+    }
+
+    #[test]
+    fn keymgr_ecdsa_purpose_deploys_and_sets_key_vld() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        let _ = km_deploy_aes(&mut p, 1, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p.read32(km + 0x2c), 1, "ECDSA purpose RESULT");
+        assert_eq!(p.read32(km + 0x30) & 1, 1, "KEY_VLD ECDSA bit");
+        assert_eq!(p.keymgr.slots[1].unwrap().to_vec(), km_hx(KM_K1_128), "deployed ECDSA scalar is the KAT k1");
+    }
+
+    #[test]
+    fn keymgr_ecdh1_deploy_matches_idf_kat() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        p.write32(km + 0x20, 3 | 4 << 3);                    // ECDH1, purpose XTS-128
+        let statik = p.read32(km + 0x18);
+        p.write32(km + 0x18, statik | (1 << 9));             // USE_SW_INIT_KEY
+        p.write32(km + 0x24, 1);
+        assert_eq!(p.read32(km + 0x28), 1, "LOAD");
+        km_wr_mem(&mut p, 0x180, &km_hx(KM_INIT_KEY));
+        km_wr_mem(&mut p, 0x100, &km_hx(KM_K2_INFO));        // assist = k2_info
+        km_wr_mem(&mut p, 0x140, &km_hx(KM_ECDH1_K1_G));     // public = k1_G (xLE||yLE)
+        p.write32(km + 0x24, 2);
+        assert_eq!(p.read32(km + 0x2c), 1, "ECDH1 RESULT");
+        p.write32(km + 0x24, 2);
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), km_hx(KM_ECDH1_X_BE), "deployed key is BE x(k1*k2*G)");
+    }
+
+    #[test]
+    fn keymgr_aes_deploy_via_seeded_efuse_init_key() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let km = 0x5008_9000;
+        // Seeded eFuse KM_INIT_KEY (STATIC bit9 clear at reset): deploy succeeds.
+        p.keymgr.set_efuse_init_key(Some(km_hx(KM_INIT_KEY).try_into().unwrap()));
+        let _ = km_deploy_aes(&mut p, 4, &km_hx(KM_K1_ENC_128), false);
+        assert_eq!(p.read32(km + 0x2c), 1, "eFuse-init AES deploy succeeded");
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_128));
+        // Without any init-key source the same flow refuses at GAIN.
+        let mut p2 = Peripherals::new([0; 6], (1, 0));
+        let _ = km_deploy_aes(&mut p2, 4, &km_hx(KM_K1_ENC_128), false);
+        assert_eq!(p2.read32(km + 0x2c), 0, "no init key: RESULT refuses");
+        assert_eq!(p2.keymgr.flash_key_km(), None);
+    }
+
+    #[test]
+    fn keymgr_recover_roundtrip_and_mode_refusals() {
+        let km = 0x5008_9000;
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        let blob = km_deploy_aes(&mut p, 4, &km_hx(KM_K1_ENC_128), true);
+        // RECOVER (4) reopens the placeholder blob written at deploy GAIN.
+        let mut p2 = Peripherals::new([0; 6], (1, 0));
+        p2.write32(km + 0x20, 4 | 4 << 3);
+        p2.write32(km + 0x24, 1);
+        km_wr_mem(&mut p2, 0x100, &blob);
+        p2.write32(km + 0x24, 2);
+        assert_eq!(p2.read32(km + 0x2c), 1, "recovery RESULT");
+        p2.write32(km + 0x24, 2);
+        assert_eq!(p2.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_128), "recovered key equals the deployed key");
+        // A blob bound to purpose 4 must not open as purpose 1.
+        let mut p3 = Peripherals::new([0; 6], (1, 0));
+        p3.write32(km + 0x20, 4 | 1 << 3);
+        p3.write32(km + 0x24, 1);
+        km_wr_mem(&mut p3, 0x100, &blob);
+        p3.write32(km + 0x24, 2);
+        assert_eq!(p3.read32(km + 0x2c), 0, "purpose-mismatched blob refused");
+        // EXPORT (5) has no sourced derivation; RANDOM (0) deploys modelled key material.
+        let mut p4 = Peripherals::new([0; 6], (1, 0));
+        p4.write32(km + 0x20, 5 | 4 << 3);
+        p4.write32(km + 0x24, 1); p4.write32(km + 0x24, 2);
+        assert_eq!(p4.read32(km + 0x2c), 0, "EXPORT refuses");
+        assert_eq!(p4.keymgr.flash_key_km(), None);
+        let mut p5 = Peripherals::new([0; 6], (1, 0));
+        p5.write32(km + 0x20, 4 << 3);                       // RANDOM, purpose XTS-128
+        p5.write32(km + 0x24, 1); p5.write32(km + 0x24, 2);
+        assert_eq!(p5.read32(km + 0x2c), 1, "RANDOM RESULT");
+        assert_eq!(p5.keymgr.flash_key_km().unwrap().len(), 32, "modelled 128-bit key");
+    }
+
+    /// Rev >= 3 (hw_ver3) defaults and LOCK map: STATIC RND_SWITCH_CYCLE 15 << 5, DATE
+    /// 37781824, LOCK accepts bits 0..8, LOCK bit7 protects FLASH_KEY_LEN (bit11) and
+    /// LOCK bit5 protects the RND field [9:5].
+    #[test]
+    fn keymgr_rev3_defaults_and_lock_map() {
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        let km = 0x5008_9000;
+        assert_eq!(p.read32(km + 0x04), 1, "CLK_EN reset");
+        assert_eq!(p.read32(km + 0x18), 15 << 5, "STATIC reset (hw_ver3)");
+        assert_eq!(p.read32(km + 0xfc), 37781824, "DATE reset (hw_ver3)");
+        let statik = p.read32(km + 0x18);
+        p.write32(km + 0x18, statik | (1 << 11));            // FLASH_KEY_LEN=256
+        p.write32(km + 0x1c, 128);                           // FLASH_KEY_LEN_LOCK
+        let statik = p.read32(km + 0x18);
+        p.write32(km + 0x18, statik & !(1 << 11));            // try to clear it
+        assert_eq!(p.read32(km + 0x18) & (1 << 11), 1 << 11, "LOCK bit7 protects FLASH_KEY_LEN");
+        p.write32(km + 0x1c, 32);                            // RND_SWITCH_CYCLE_LOCK
+        p.write32(km + 0x1c, u32::MAX);
+        assert_eq!(p.read32(km + 0x1c), 0x1ff, "hw_ver3 LOCK mask is bits 0..8, cumulative");
+        p.write32(km + 0x18, 0);                             // try to clear everything
+        assert_eq!(p.read32(km + 0x18), (15 << 5) | (1 << 11), "RND field + FLASH_KEY_LEN locked");
+    }
+
+    #[test]
+    fn keymgr_rev3_aes128_and_two_stage_256_match_kat() {
+        let km = 0x5008_9000;
+        // FLASH-128 is purpose 5 on hw_ver3; KEY_VLD flash bit is bit2.
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        let _ = km_deploy_aes(&mut p, 5, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p.read32(km + 0x2c), 1, "RESULT");
+        assert_eq!(p.read32(km + 0x30) & 4, 4, "KEY_VLD flash bit");
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_128), "deployed key is the KAT k1");
+        // FLASH-256 needs purposes 3+4; the flash bit waits for the second stage.
+        let mut p2 = Peripherals::new([0; 6], (3, 1));
+        let _ = km_deploy_aes(&mut p2, 3, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p2.read32(km + 0x30) & 4, 0, "flash KEY_VLD waits for purpose 4");
+        let _ = km_deploy_aes(&mut p2, 4, &km_hx(KM_K1_ENC_256_H2), true);
+        assert_eq!(p2.read32(km + 0x30) & 4, 4, "KEY_VLD flash after purpose 4");
+        assert_eq!(p2.keymgr.flash_key_km().unwrap(), km_hx(KM_K1_256), "assembled 64-byte XTS key");
+    }
+
+    #[test]
+    fn keymgr_rev3_ecdsa256_and_hmac_purposes() {
+        let km = 0x5008_9000;
+        // ECDSA-256 is purpose 2 on hw_ver3 (KEY_VLD bit1); k1_encrypted[1] of the gen
+        // header carries the same bytes as the XTS-128 vector.
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        let _ = km_deploy_aes(&mut p, 2, &km_hx(KM_K1_ENC_128), true);
+        assert_eq!(p.read32(km + 0x2c), 1, "ECDSA-256 RESULT");
+        assert_eq!(p.read32(km + 0x30) & 2, 2, "KEY_VLD ECDSA-256 bit");
+        assert_eq!(p.keymgr.slots[2].unwrap().to_vec(), km_hx(KM_K1_128), "deployed ECDSA scalar is the KAT k1");
+        // HMAC purpose 6 deploys byte-plain (the gen script's non-reversed variant):
+        // the slot must equal k1 as-is, not its reverse.
+        let mut p2 = Peripherals::new([0; 6], (3, 1));
+        let _ = km_deploy_aes(&mut p2, 6, &km_hx(KM_K1_ENC_HMAC), true);
+        assert_eq!(p2.read32(km + 0x2c), 1, "HMAC RESULT");
+        assert_eq!(p2.read32(km + 0x30) & 8, 8, "KEY_VLD HMAC bit");
+        assert_eq!(p2.keymgr.slots[6].unwrap().to_vec(), km_hx(KM_K1_128), "HMAC key deployed un-reversed");
+    }
+
+    #[test]
+    fn keymgr_rev3_ecdh_refuses_ecdsa192_purpose() {
+        let km = 0x5008_9000;
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        p.write32(km + 0x20, 3 | 1 << 3);                    // ECDH1, purpose ECDSA-192
+        let statik = p.read32(km + 0x18);
+        p.write32(km + 0x18, statik | (1 << 10));            // USE_SW_INIT_KEY (hw_ver3 bit10)
+        p.write32(km + 0x24, 1);
+        km_wr_mem(&mut p, 0x180, &km_hx(KM_INIT_KEY));
+        km_wr_mem(&mut p, 0x100, &km_hx(KM_K2_INFO));
+        km_wr_mem(&mut p, 0x140, &km_hx(KM_ECDH1_K1_G));
+        p.write32(km + 0x24, 2);
+        assert_eq!(p.read32(km + 0x2c), 0, "P-192 purpose cannot ECDH on the P-256 KM");
+        assert_eq!(p.read32(km + 0x30), 0, "nothing deployed");
     }
 
     /// PERI_CLK_CTRL22 picks the LEDC source: RC_FAST is 17.5 MHz (IDF v5.5.4 clk_tree_defs.h:55), so

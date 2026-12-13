@@ -123,4 +123,17 @@ mod tests {
         assert_eq!(p.read(LP + 0x74), Err(Fault::Unmapped)); assert_eq!(p.read(HP0 + 0x7c), Err(Fault::Unmapped));
         assert_eq!(p.read(HP1 + 0x9c), Err(Fault::Unmapped)); assert_eq!(p.write(HP1 + 1, 0xff), Err(Fault::Misaligned));
     }
+    #[test]
+    fn lp_domain_keep_clock_date_and_write_count() {
+        let mut p = Permissions::default();
+        p.write(HP0 + 0xff8, 0).unwrap(); assert_eq!(p.read(HP0 + 0xff8), Ok(0));
+        p.write(HP0 + 0xffc, u32::MAX).unwrap(); assert_eq!(p.read(HP0 + 0xffc), Ok(0x0fff_ffff));
+        assert_eq!(p.check(0x2070_0000, false), Ok(())); assert_eq!(p.check(0x2070_0000, true), Ok(()));
+        p.write(LP + 0x7f0, 1).unwrap(); // BUS_ERROR enables the quiet-denial path
+        let writes = p.writes; p.write(LP, 1).unwrap(); assert_eq!(p.writes, writes + 1);
+        assert_eq!(p.check(0x2070_0000, false), Ok(())); assert_eq!(p.check(0x2070_0000, true), Err(Fault::Prohibited));
+        assert_eq!(p.check(0x2070_1000, true), Ok(())); // domain 0 target 1 untouched
+        p.write(LP, 0x11).unwrap();
+        assert_eq!(p.check(0x1122_3344, true), Ok(())); // unlisted windows carry no inferred permission
+    }
 }

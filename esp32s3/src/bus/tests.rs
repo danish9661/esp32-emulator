@@ -879,6 +879,23 @@ fn periodic_tick_notifies_wifi_tx_and_air_rx() {
     assert!(bus.periph.wifi.irq());
 }
 
+/// The TX descriptor fetch carries the packet bytes to the link: `periodic_tick_notifies_wifi_tx_and_air_rx`
+/// queues a zero-length frame and observes only the interrupt, so the length/buffer words and the
+/// hand-over to `StationLink::station_tx` need their own assertion.
+#[test]
+fn wifi_tx_descriptor_frame_reaches_the_link() {
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    let pkt = FIRST_DESC + 0x200;
+    bus.write32(FIRST_DESC, 8 << 12).unwrap();              // dw0 length 8
+    bus.write32(FIRST_DESC + 4, pkt).unwrap();
+    bus.load_bytes(pkt, &[0x88, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    bus.periph.wifi.tx_pending.push((0, FIRST_DESC));
+    assert_eq!(Bus::tick(&mut bus, MAX_TICK_DEFER), 1);
+    assert_eq!(bus.periph.wifi.link.tx_frames(), 1, "the fetched frame reached the link");
+    assert!(bus.periph.wifi.tx_pending.is_empty());
+    assert!(bus.periph.wifi.irq());
+}
+
 /// A WiFi bus with one open virtual access point and `frames` of 24 bytes queued on the air, the
 /// first byte of each a marker so the test can tell them apart in the receive buffer.
 fn wifi_bus_with_air_frames(frames: &[u8]) -> SocBus {

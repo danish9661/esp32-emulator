@@ -15,6 +15,10 @@ pub use ahb_v2::AhbDmaV2;
 pub const GDMA_CHANNELS: usize = 5;
 pub const GDMA_CH_STRIDE: u32 = 0xC0;
 pub const DMA_ADDR_BASE: u32 = 0x3FC0_0000;
+/// SOC_GDMA_TRIG_PERIPH_ADC0 (IDF v5.5.4 components/soc/esp32c3/include/soc/gdma_channel.h:18;
+/// the esp32c6 and esp32s3 headers carry the same value 8): a GDMA IN channel with this
+/// PERI_SEL receives the APB SARADC DIGI controller's packed conversion words.
+pub const GDMA_TRIG_PERIPH_ADC0: u32 = 8;
 
 #[derive(Clone, Copy, Default)]
 pub struct GdmaOutCh {
@@ -23,6 +27,10 @@ pub struct GdmaOutCh {
     pub buf_pos: u32,         // bytes consumed from the current descriptor
     pub running: bool,
     pub eof_desc: u32,
+    /// ETM completion counters since the owner last drained them: [OUT_DONE,
+    /// OUT_EOF, OUT_TOTAL_EOF] (the first two counted in `gather_out`; TOTAL_EOF is
+    /// the owning bus's completion call). `int_raw` is unchanged.
+    pub etm_fires: [u64; 3],
 }
 impl GdmaOutCh {
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
@@ -35,6 +43,9 @@ pub struct GdmaInCh {
     pub desc: u32, pub eof_desc: u32, pub running: bool,
     pub buf_pos: u32,         // bytes filled in the current descriptor
     pub rx_eof_pos: u32,      // peripheral bytes since the last receive EOF
+    /// ETM completion counters since the owner last drained them: [IN_DONE,
+    /// IN_SUC_EOF] (counted in `close_detailed`). `int_raw` is unchanged.
+    pub etm_fires: [u64; 2],
 }
 impl GdmaInCh { pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 } }
 

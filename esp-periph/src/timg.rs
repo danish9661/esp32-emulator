@@ -8,6 +8,9 @@ use emu_core::ClockDomain;
 // ------------------------------------------------------------------ Timer group (T0/T1 + WDT + RTC calibration)
 pub struct TimerGroup {
     ram: RegRam,
+    /// Timers this group actually has (1 or 2): with 1, the T1 window (+0x24..0x47) is dead
+    /// (reads 0, writes ignored) and T1 never ticks or contributes an interrupt bit.
+    pub timers_per_group: u8,
     pub t: [Timer; 2],
     pub int_raw: u32, pub int_ena: u32,
     /// A watchdog reset stage (action 2 gated by the CPU-reset-en bits, or 3) expired. Like
@@ -129,9 +132,16 @@ impl TimerGroup {
     /// C3/C6): the ESP-IDF task watchdog unlocks around every access and feeds from idle far
     /// inside its timeout either way (IDF v5.5.4 components/hal/wdt_hal_iram.c,
     /// esp_system/task_wdt/task_wdt_impl_timergroup.c).
-    pub fn with_wdt_int_bit(bit: u32) -> Self {
+    pub fn with_wdt_int_bit(bit: u32) -> Self { Self::with_timers_per_group(bit, 2) }
+    /// `timers_per_group` 1 (ESP32-C5: `SOC_TIMER_GROUP_TIMERS_PER_GROUP (1U)`, IDF v5.5.4
+    /// soc/esp32c5/include/soc/soc_caps.h:509) or 2 (the default for every other user of this
+    /// model); any other value collapses to 2 so no layout is silently invented. The C5's
+    /// WDT interrupt is INT bit 2 (soc/esp32c5/register/soc/timer_group_reg.h:483-489,
+    /// TIMG_WDT_INT_ENA BIT(2), with only TIMG_T0_INT_ENA BIT(0) beside it) — its register
+    /// bit 1 does not exist, so a single-timer group here is built with bit 2.
+    pub fn with_timers_per_group(bit: u32, timers_per_group: u8) -> Self {
         let t = Timer { config: 0x6000_2000, ..Timer::default() };
-        TimerGroup { ram: RegRam::new(), t: [t; 2], int_raw: 0, int_ena: 0, wdt_reset: false,
+        TimerGroup { ram: RegRam::new(), timers_per_group: if timers_per_group == 1 { 1 } else { 2 }, t: [t; 2], int_raw: 0, int_ena: 0, wdt_reset: false,
                      wdt_int_bit: if bit == 1 { 1 } else { 2 }, wdt_cfg0: 0x4c000, wdt_cfg1: 1 << 16,
                      wdt_hold: [26_000_000, 134_217_727, 1_048_575, 1_048_575], wdt_wkey: 0,
                      wdt_stage: 0, wdt_elapsed: 0, wdt_frac: 0 }
@@ -171,13 +181,14 @@ impl TimerGroup {
         Some(remain.saturating_mul(self.wdt_prescale()).saturating_sub(self.wdt_frac))
     }
     pub fn tick(&mut self, apb_ticks: u64) {
-        for i in 0..2 {
+        for i in 0..self.timers_per_group as usize {
             self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
         }
         self.tick_wdt(apb_ticks);
     }
     pub fn read(&mut self, off: u32) -> u32 {
         let (i, o) = if off < 0x24 { (0usize, off) } else if off < 0x48 { (1usize, off - 0x24) } else { (2, off) };
+        if i == 1 && self.timers_per_group == 1 { return 0; }   // no T1 on a single-timer group
         if i < 2 {
             return self.t[i].read(o);
         }
@@ -193,6 +204,7 @@ impl TimerGroup {
     }
     pub fn write(&mut self, off: u32, v: u32) {
         let (i, o) = if off < 0x24 { (0usize, off) } else if off < 0x48 { (1usize, off - 0x24) } else { (2, off) };
+        if i == 1 && self.timers_per_group == 1 { return; }   // no T1 on a single-timer group
         if i < 2 {
             self.t[i].write(o, v, (1 << 54) - 1);
             return;
@@ -215,14 +227,14 @@ impl Default for TimerGroup { fn default() -> Self { Self::new() } }
 impl Device for TimerGroup {
     fn read(&mut self, off: u32) -> u32 { TimerGroup::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { TimerGroup::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & (3 | (1 << self.wdt_int_bit))) as u64 }
+    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & (((1u32 << self.timers_per_group) - 1) | (1 << self.wdt_int_bit))) as u64 }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
     fn tick(&mut self, apb_ticks: u64) { TimerGroup::tick(self, apb_ticks) }
     /// APB ticks until the earliest armed alarm or watchdog stage boundary.
     fn has_deadline(&self) -> bool { true }
     fn next_deadline(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for t in &self.t {
+        for t in self.t.iter().take(self.timers_per_group as usize) {
             let Some((steps, div)) = t.alarm_gap() else { continue };
             let apb = (steps * div).saturating_sub(t.prescale_acc);
             best = Some(best.map_or(apb, |b| b.min(apb)));

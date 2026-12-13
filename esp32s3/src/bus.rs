@@ -28,6 +28,9 @@ pub const IBUS_LOW: u32 = 0x4200_0000;
 pub const IBUS_HIGH: u32 = 0x4400_0000;
 /// GPIO matrix output signal of RMT TX channel 0 (soc/gpio_sig_map.h); channel n is this + n.
 pub const RMT_SIG_OUT0: u32 = 81;
+/// GPIO matrix input signal of RMT RX channel 4 (gpio_sig_map.h:157-163); hardware RX
+/// channels 4-7 take RMT_SIG_IN0..3 (soc/esp32s3/rmt_periph.c:32-45 in IDF v5.5.4).
+pub const RMT_SIG_IN0: u32 = 81;
 pub const MMU_TABLE: u32 = 0x600C_5000;
 pub const MMU_ENTRIES: usize = 512;
 pub const MMU_INVALID: u32 = 1 << 14;
@@ -106,6 +109,35 @@ pub struct SocBus {
     board_edges: bool,
     /// a USB host is on the OTG port (`attach_usb_host`): only then can the core's work fall due
     pub(crate) usb_host: bool,
+    /// dwc2-host-peer (flagged): a downstream device function was installed on the mounted
+    /// DWC2's host port (`set_usb_host_peer`); like `usb_host` it lets a pending core step run
+    /// at the tick backstop, but it is this core acting as host, tokens to the peer.
+    pub(crate) usb_host_peer: bool,
+    /// sleep episode (sleep.rs): 0 awake, 1 light, 2 deep; checked only while nonzero
+    pub(crate) sleep_mode: u8,
+    // ULP FSM hook (ulp.rs): fixed-size state, stepped only from tick_impl.
+    pub ulp: crate::ulp::Ulp,
+    // ULP RISC-V LP core (ulp_riscv.rs): `None` until the sourced COCPU start
+    // sequence selects it (COCPU_SEL=0 + DONE_FORCE) and a start trigger fires;
+    // zero work per tick while never started, as on the C5 LP pump.
+    pub lp_cpu: Option<riscv_rv32::Cpu>,
+    /// HP cycles accumulated toward LP instructions, scaled by LP_HZ (ulp_riscv.rs).
+    pub(crate) lp_acc: u64,
+    /// LP instructions the pump has retired (observability; HP counts untouched).
+    pub lp_steps: u64,
+    /// COCPU_DONE observed: the hart is parked until the SLP_CYCLE timer restarts it
+    /// (the S3 analogue of the C5 PMU `sleep_req` stall; S3 has no PMU LP sleep).
+    pub(crate) lp_done: bool,
+    pub(crate) lp_done_ticks: u64,
+    pub(crate) lp_last_slow: u64,
+    pub(crate) lp_timer_prev: bool,
+    pub(crate) lp_force_prev: bool,
+    pub(crate) lp_sel_prev: bool,
+    pub(crate) lp_shut_reset_prev: bool,
+    pub(crate) lp_sw_trig_prev: bool,
+    /// Reentrancy guard: an LP MMIO access flushes device ticks, which must not
+    /// re-enter the pump while its slice is executing.
+    pub(crate) lp_pumping: bool,
 }
 
 /// One shared external resource, occupied only by priced fills/writebacks.
@@ -192,7 +224,11 @@ impl SocBus {
             spi2_timing: false, spi2_scheduled: None, spi2_pins: None, spi3_dma_fault: None, spi3_pins: None,
             tlb: vec![TlbEntry::EMPTY; TLB_SIZE], page_ver: Vec::new(), ver_base: [0; 7], flash_epoch: BUS_EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32, code_blk: Vec::new(), tick_pending: 0, tick_budget: 0, defer_mmio: false, mmio_deferred: false, vq_violations: 0,
             approximate_cache: None, approximate_cache_pending: 0, approximate_cache_fast_internal: false, approximate_cache_inline: false,
-            approximate_cache_yield_miss: false, usb_host: false,
+            approximate_cache_yield_miss: false, usb_host: false, usb_host_peer: false, sleep_mode: 0,
+            ulp: Default::default(),
+            lp_cpu: None, lp_acc: 0, lp_steps: 0, lp_done: false, lp_done_ticks: 0, lp_last_slow: 0,
+            lp_timer_prev: false, lp_force_prev: false, lp_sel_prev: false, lp_shut_reset_prev: false,
+            lp_sw_trig_prev: false, lp_pumping: false,
             cache_resource: CacheResource::default(),
             fetch_cache: xtensa_lx7::state::SharedFetchCache::default(),
         };
@@ -603,6 +639,11 @@ impl SocBus {
         self.deliver_spi2_transfer();
         self.complete_spi3_dma();
         self.deliver_spi3_transfer();
+        self.gpspi_slave_dma_step(); // USR arm stages the OUT preset; a GDMA link start can also be this write
+        // A GDMA write (block 0x6003_f000) can be the last step before queued DIGI words can
+        // move (drivers arm the inlink after starting the ADC): drain into the trigger-8
+        // channel now, as on the C3.
+        if a >> 12 == 0x6003f && self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
         // Resolved output changes can raise edge or level input interrupts.
         if spi {
             self.irq_dirty |= before != sources(&self.periph);
@@ -616,6 +657,8 @@ impl SocBus {
         } else {
             self.irq_dirty |= (old_input ^ self.periph.gpio.input) & self.periph.gpio.int_ena_pins != 0;
         }
+        // sleep-entry hook (sleep.rs): STATE0.SLEEP_EN write, decode on write only
+        if a == 0x6000_8018 && v & (1 << 31) != 0 { self.enter_sleep(); }
         if self.periph.spi_exec {
             self.periph.spi_exec = false;
             self.periph.spi1.execute(&mut self.flash, &mut self.psram);
@@ -904,6 +947,7 @@ impl Bus for SocBus {
         self.tick_pending += cycles;
         let due = self.ena_latency.tick(cycles as u64);
         if due { self.irq_dirty = true; }
+        self.gpspi_slave_dma_step(); // classic-style tick gate: drains before the deferral below
         if self.tick_pending < self.tick_budget { return u32::from(due); }
         self.flush_ticks();
         u32::from(self.irq_dirty)
@@ -923,7 +967,7 @@ impl SocBus {
             || p.aes.dma_pending || p.sha.dma_pending
             || p.spi2.has_pending_transfer() || p.spi2.dma_tx_pending.is_some()
             || p.spi3.has_pending_transfer() || p.spi3.dma_tx_pending.is_some()
-            || p.rmt.ch.iter().any(|c| c.running) || !p.rmt.done.is_empty()
+            || p.rmt.ch.iter().any(|c| c.running) || p.rmt.rx_active() || !p.rmt.done.is_empty()
             || !p.gpio.changes.is_empty() || !p.gpio.input_changes.is_empty()
             || p.rtc.ram.read(0x98) & (1 << 31) != 0
             || p.usb.int_ena & (1 << 1) != 0
@@ -988,9 +1032,28 @@ impl SocBus {
     fn tick_impl(&mut self, cycles: u32) -> u32 {
         // Board time advances before peripheral callbacks; inputs are delivered after them.
         if self.board_edges { self.board.advance_to(self.cycles); }
+        // RMT RX sampling seam (hook only): an enabled RX channel samples its routed
+        // matrix input over the cycles periph.tick is about to advance. Gated on
+        // rx_active: no RX, no work. Board edges are drained after the tick below, so
+        // a board-driven pin is sampled from the next chunk; host-set inputs are not.
+        if self.periph.rmt.rx_active() {
+            let levels = {
+                let routes = esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux);
+                std::array::from_fn(|i| routes.input_pin((RMT_SIG_IN0 + i as u32) as usize).map(|pin| self.periph.gpio.level(pin) ^ (self.periph.gpio.func_in_sel[RMT_SIG_IN0 as usize + i] & 0x40 != 0)))
+            };
+            self.periph.rmt.set_rx_levels(levels);
+        }
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
         self.irq_dirty |= self.periph.tick(cycles as u64);
+        if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
+        // ULP FSM hook (ulp.rs): restart timer + slices run here, after the
+        // RTC slow clock advanced, awake or asleep alike (classic parity).
+        self.ulp_tick();
+        // ULP RISC-V LP core (ulp_riscv.rs): same point, same rationale — it
+        // exists to run while the HP cores are asleep. One Option test when
+        // never started.
+        self.lp_tick(cycles as u64);
         if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
         if self.uart_pins {
             for input in self.board.uart_rx(self.cycles) {
@@ -999,10 +1062,15 @@ impl SocBus {
             }
         }
         if self.board_edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
+        if self.sleep_mode != 0 { self.ext0_wake(); }
         self.complete_spi2_dma();
         self.deliver_spi2_transfer();
         self.complete_spi3_dma();
         self.deliver_spi3_transfer();
+        self.gpspi_slave_dma_step(); // drains staged slave-DMA MOSI into the GDMA IN chain
+        // DIGI conversions queued by the device tick above move into DRAM in the same round
+        // (empty FIFO: one length test), as on the C3/C6.
+        if self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
         self.dma_i2s_step(cycles as u64);
         self.dma_cam_step(cycles as u64);
         self.dma_lcd_step(cycles as u64);
@@ -1023,7 +1091,7 @@ impl SocBus {
         self.deliver_spi2_transfer();
         self.deliver_spi3_transfer();
         if !self.periph.rmt.done.is_empty() { self.deliver_rmt_frames(); }
-        if self.usb_host && self.periph.usb_otg.pending() { self.run_dma_hosts(); }
+        if (self.usb_host || self.usb_host_peer) && self.periph.usb_otg.pending() { self.run_dma_hosts(); }
         0
     }
 
@@ -1056,6 +1124,22 @@ impl SocBus {
 
     /// The host changed the USB cable's schedule: re-derive the tick budget at the next tick.
     pub(crate) fn expire_tick_budget(&mut self) { self.flush_ticks(); self.tick_budget = 1; }
+
+    /// dwc2-host-peer (flagged): install a downstream device function on the mounted DWC2's
+    /// host port (`Dwc2::set_host_peer`), mirroring `attach_usb_host`: flush pending cycles,
+    /// install, flag the tick backstop to run the core's pending scheduler steps, refresh the
+    /// interrupt source and the tick budget. The PHY still belongs to firmware routing
+    /// (`route_usb_phy`): installing a peer alone connects nothing.
+    pub fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) {
+        self.flush_ticks();
+        self.periph.usb_otg.set_host_peer(peer, speed);
+        self.usb_host_peer = true;
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::USB_OTG_BLOCK);
+        self.refresh_tick_budget();
+        self.irq_dirty = true;
+    }
+    /// A downstream device function is installed on the mounted DWC2's host port.
+    pub fn has_usb_host_peer(&self) -> bool { self.usb_host_peer }
     /// Every routed pin of a completed transmitter receives its frame (mirrored strips).
     #[cold]
     #[inline(never)]

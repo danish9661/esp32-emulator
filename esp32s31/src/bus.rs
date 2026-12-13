@@ -5,7 +5,7 @@ use crate::trng::{Trng, TRNG_BASE, RNG_CTRL};
 use crate::rtc_wdt::{RtcWdt, BASE as RTC_WDT_BASE};
 use crate::cache::Cache;
 use crate::pads::Pads;
-use crate::periph::{Peripherals, SYSTIMER_CLOCK, USB_CLOCK, TIMG0_CLOCK, TIMG1_CLOCK};
+use crate::periph::{Peripherals, EMAC_CLOCK, ETM_CLOCK, LCDCAM_CLOCK, PARLIO_TX_CLOCK, SDMMC_CLOCK, SYSTIMER_CLOCK, TWAI0_CLOCK, TWAI1_CLOCK, USB_CLOCK, TIMG0_CLOCK, TIMG1_CLOCK};
 use crate::clocks::Clocks;
 use crate::startup_clocks::StartupClocks;
 use crate::bus_monitor::BusMonitor;
@@ -25,6 +25,8 @@ use crate::rtc_timer::RtcTimer;
 
 // ESP-IDF v6.1 (fff9895c82d744c7237be8847347bdd1b07c6643),
 // components/soc/esp32s31/include/soc/soc.h and register/soc/reg_base.h.
+/// Frames `radio154_take` may wait for a host (the C6 bus's depth).
+const RADIO154_QUEUE: usize = 1024;
 pub const SRAM_BASE: u32 = 0x2f00_0000;
 pub const SRAM_SIZE: usize = 0x80000;
 pub const LP_BASE: u32 = 0x2e00_0000;
@@ -56,6 +58,17 @@ pub const PPA: u32 = 0x2034_5000;
 pub const DMA2D: u32 = 0x2034_6000;
 /// reg_base.h DR_REG_AHB_DMA_BASE: the AHB-GDMA, `esp_periph::gdma::AhbDmaV2` (five channel pairs; I2S0 triggers 1-4, I2S1 5-8).
 pub const AHB_DMA: u32 = 0x2034_3000;
+/// reg_base.h:112 DR_REG_LP_AHB_PDMA_BASE: the LP-AHB-GDMA (two channel pairs;
+/// esp_hal_dma esp32s31 gdma_ll.h:48-50 group 2, `GDMA_LL_LP_AHB_PAIRS_PER_GROUP` 2),
+/// same v2 layout as the AHB-GDMA (`AhbDmaV2`), serving the LP peripherals: ADC0
+/// trigger 0 and DAC0 trigger 1 (gdma_channel.h:34-35, both on the LP bus :65-66).
+pub const LP_DMA: u32 = 0x2081_9000;
+/// reg_base.h:10 DR_REG_SDMMC_BASE (alias DR_REG_SDHOST_BASE :141): the shared DesignWare
+/// SD/MMC host, two slots (`sdmmc.rs`).
+pub const SDMMC: u32 = 0x2034_2000;
+/// reg_base.h:16 DR_REG_GMAC_BASE: MAC at +0x000, PTP at +0x700, DMA ch0 at +0x1000
+/// (ld/esp32s31.peripherals.ld:15-19; `eth.rs`).
+pub const GMAC: u32 = 0x2035_0000;
 /// reg_base.h DR_REG_I2S0_BASE / DR_REG_I2S1_BASE: the P4's I2S layout (`esp_periph::I2s::new_v2`).
 pub const I2S: [u32; 2] = [0x2038_7000, 0x2038_8000];
 /// HP_SYS_CLKRST I2Sn_TX_CTRL0 (clock enable, source, integer divider) and I2Sn_TX_DIV_CTRL0
@@ -133,7 +146,26 @@ impl esp_periph::gdma::OutMemory for AxiOut<'_> {
 }
 
 pub struct S31Bus {
-    sram: Vec<u8>, lp: Vec<u8>, rom: Vec<u8>, lp_store: [u32; 16],
+    sram: Vec<u8>, lp: Vec<u8>, rom: Vec<u8>, pub(crate) lp_store: [u32; 16],
+    /// HP sleep state (`sleep.rs`): 0 awake, 1 light, 2 deep; set at PMU
+    /// SLP_WAKEUP_CNTL0.SLEEP_REQ (+0x150), cleared by the wake that ends it.
+    pub(crate) sleep_mode: u8,
+    /// A deep-sleep wake happened: `SocBus` turns it into reset cause 5 + sw_reset.
+    pub(crate) deep_wake: bool,
+    /// The LP core hart, pumped from `SocBus::tick` at LP_HZ (`sleep.rs` `pump_lp`).
+    /// `None` until the first PMU wake (HP trigger or LP-timer alarm enabled in
+    /// LP_CPU_PWR2.wakeup_en); a fresh bus (chip reboot) holds it again.
+    pub lp_cpu: Option<riscv_rv32::Cpu>,
+    /// HP cycles accumulated toward LP instructions (20 HP cycles = 1 LP cycle).
+    pub(crate) lp_acc: u64,
+    /// The LP core asked PMU to sleep it (PWR1.sleep_req with slp_stall_en set):
+    /// not pumped until a wakeup source enabled in PWR2.wakeup_en fires.
+    pub(crate) lp_asleep: bool,
+    /// slp_reset_en sampled when the sleep was taken: wake restarts at the reset
+    /// vector (LP_CORE_BOOT_ADDR) instead of resuming after the sleep request.
+    pub(crate) lp_sleep_reset: bool,
+    /// LP instructions the pump has retired.
+    pub lp_steps: u64,
     /// `Bus::page_versions`: see `CODE_PAGES`
     code_ver: Vec<u32>,
     /// whether the PSRAM window can be fetched from (`psram_fetch_ok`), as last checked
@@ -157,6 +189,14 @@ pub struct S31Bus {
     pub modem_bb: crate::wifi::ModemBb,
     /// the WiFi MAC and the virtual access point behind it (`wifi.rs`)
     pub wifi_mac: crate::wifi::WifiMac,
+    /// the Bluetooth controller session (`ble.rs`): the shared virtual
+    /// controller behind the named guest-transport seam documented there
+    pub ble: crate::ble::Ble,
+    /// the IEEE 802.15.4 MAC (`radio.rs`) at `IEEE802154_REG_BASE`
+    pub radio: crate::radio::Ieee802154,
+    /// frames the radio started sending (guest TX and hardware ACKs), queued
+    /// for a host relay (`radio154_take`), each with its channel
+    radio154_tx: Vec<(u8, Vec<u8>)>,
     pub power: Power,
     pub permissions: Permissions,
     pub apm: Apm,
@@ -185,12 +225,39 @@ pub struct S31Bus {
     pub ppa: esp_periph::ppa::Ppa,
     /// AHB-GDMA (IRQ sources 36-40 IN, 41-45 OUT): the I2S controllers' DMA.
     pub ahb_dma: esp_periph::gdma::AhbDmaV2,
+    /// LP-AHB-GDMA (IRQ sources 164-165 IN, 166-167 OUT): the SARADC DIGI FIFO's
+    /// drain (IN trigger 0) and the DAC PDMA path (OUT trigger 1, not yet pumped).
+    pub lp_dma: esp_periph::gdma::AhbDmaV2,
     /// I2S0 and I2S1 (IRQ sources 6 and 7).
     pub i2s: [esp_periph::I2s; 2],
     /// LEDC0 and LEDC1 (IRQ sources 31 and 32).
     pub ledc: crate::ledc::Ledc,
+    /// DIGI SARADC at DR_REG_ADC_BASE (LP_ADC source 144); host pin voltages enter
+    /// through `adc.analog` (the shared AnalogInputs seam).
+    pub adc: crate::analog_sensors::SarAdcS31,
+    /// LP DAC at DR_REG_LP_DAC_BASE (LP_DAC source 145), register-latch model.
+    pub dac: crate::analog_sensors::DacS31,
+    /// Touch sense: TOUCH_AON control + TOUCH_SENS results (LP_TOUCH source 149).
+    pub touch: crate::analog_sensors::TouchS31,
+    /// Temperature sensor at DR_REG_TSENS_BASE (LP_TSENS source 150).
+    pub tsens: crate::analog_sensors::TsensS31,
+    /// PCNT0 and PCNT1 (`counters.rs`, IRQ sources 114 and 115).
+    pub pcnt: [crate::counters::PcntS31; 2],
+    /// MCPWM0-3 (`counters.rs`, IRQ sources 14-17).
+    pub mcpwm: [crate::counters::McpwmS31; 4],
+    /// RMT (shared S3-map model, IRQ source 22).
+    pub rmt: esp_periph::Rmt,
+    /// A GPIO-matrix FUNC_IN_SEL_CFG write was seen: the SoC tick then samples
+    /// pad inputs and replays their edges into the PCNT/RMT matrix inputs.
+    pub matrix_in: bool,
     /// XTAL-domain remainder carried between ticks for the I2C controllers.
     pub i2c_frac: u64,
+    /// SD/MMC host at DR_REG_SDMMC_BASE 0x20342000 (IRQ source 3), behind the
+    /// HP_SYS_CLKRST SDIO_HOST_CTRL0 gate (`sdmmc.rs`).
+    pub sdmmc: crate::sdmmc::SdmmcS31,
+    /// Gigabit Ethernet MAC at DR_REG_GMAC_BASE 0x20350000 (IRQ source 98), behind the
+    /// HP_SYS_CLKRST EMAC_CTRL0 gate (`eth.rs`).
+    pub emac: crate::eth::S31Emac,
 }
 /// Decoded-code versions (`Bus::page_versions`): one counter per 256-byte page of HP SRAM and LP
 /// RAM, one for the mask ROM, one for everything the flash window of the cache shows, then one
@@ -257,13 +324,14 @@ impl S31Bus {
         // FIFO=0, STATUS=0x1c, REG_UPDATE=0x98. Same functional layout as C6, checked
         // against S31 headers. This reuses FIFO behavior, not C6's address map/clock tree.
         let epoch = CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed);
-        Self { sram: vec![0; SRAM_SIZE], lp: vec![0; LP_SIZE], rom: vec![0; ROM_SIZE], lp_store: [0; 16], code_ver: vec![epoch; CODE_PAGES], psram_fetch: false,
-            periph: Peripherals::new(), interrupts: Interrupts::default(), trng: Trng::default(), rtc_wdt: RtcWdt::default(), cache: Cache::default(), pads: Pads::default(), clocks: Clocks::default(), startup_clocks: StartupClocks::default(), bus_monitor: BusMonitor::default(), mspi: Mspi::default(), mspi_pads: MspiPads::default(), psram_controller: PsramController::default(), sha: ShaEngine::default(), key_manager: crate::key_manager::KeyManager::default(), analog: Analog::default(), modem_bb: Default::default(), wifi_mac: Default::default(), power: Power::default(), permissions: Permissions::default(), apm: Apm::default(), reset: ResetControl::default(), cores: CoreControl::default(), hart: 0, reservations: [None; 2], rtc_timer: RtcTimer::default(), rtc_calibration: crate::rtc_calibration::Calibration::default(), pc: 0, first_fault: None, unmodelled: Default::default(), refused: Default::default(),
+        Self { sram: vec![0; SRAM_SIZE], lp: vec![0; LP_SIZE], rom: vec![0; ROM_SIZE], lp_store: [0; 16], sleep_mode: 0, deep_wake: false, lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0, code_ver: vec![epoch; CODE_PAGES], psram_fetch: false,
+            periph: Peripherals::new(), interrupts: Interrupts::default(), trng: Trng::default(), rtc_wdt: RtcWdt::default(), cache: Cache::default(), pads: Pads::default(), clocks: Clocks::default(), startup_clocks: StartupClocks::default(), bus_monitor: BusMonitor::default(), mspi: Mspi::default(), mspi_pads: MspiPads::default(), psram_controller: PsramController::default(), sha: ShaEngine::default(), key_manager: crate::key_manager::KeyManager::default(), analog: Analog::default(), modem_bb: Default::default(), wifi_mac: Default::default(), ble: Default::default(), radio: Default::default(), radio154_tx: Vec::new(), power: Power::default(), permissions: Permissions::default(), apm: Apm::default(), reset: ResetControl::default(), cores: CoreControl::default(), hart: 0, reservations: [None; 2], rtc_timer: RtcTimer::default(), rtc_calibration: crate::rtc_calibration::Calibration::default(), pc: 0, first_fault: None, unmodelled: Default::default(), refused: Default::default(),
             // Same HS UTMI DWC2 instance as the P4 (esp_hal_usb/esp32s31/usb_dwc_periph.c); its
             // GHWCFG words are assumed equal to the P4's until read from an S31.
             usb_otg: esp_periph::usb_otg::Dwc2::new(esp_periph::usb_otg::Dwc2Config::esp32p4_hs(crate::periph::CPU_HZ)),
             spi2: esp_periph::GpSpi::new().diverting_dma_rx(), spi3: esp_periph::GpSpi::with_host(3).diverting_dma_rx(), i2c: [esp_periph::i2c::I2c::new(), esp_periph::i2c::I2c::new()], i2c_frac: 0, axi_dma: esp_periph::gdma::AxiDma::new(), dma2d: esp_periph::dma2d::Dma2d::new(), ppa: esp_periph::ppa::Ppa::new(),
-            ahb_dma: esp_periph::gdma::AhbDmaV2::new(), i2s: [esp_periph::I2s::new_v2(crate::periph::CPU_HZ), esp_periph::I2s::new_v2(crate::periph::CPU_HZ)], ledc: Default::default() }
+            ahb_dma: esp_periph::gdma::AhbDmaV2::new(), lp_dma: esp_periph::gdma::AhbDmaV2::new(), i2s: [esp_periph::I2s::new_v2(crate::periph::CPU_HZ), esp_periph::I2s::new_v2(crate::periph::CPU_HZ)], ledc: Default::default(), adc: Default::default(), dac: Default::default(), touch: Default::default(), tsens: Default::default(), pcnt: [Default::default(), Default::default()], mcpwm: Default::default(), rmt: esp_periph::Rmt::new(crate::periph::CPU_HZ), matrix_in: false,
+            sdmmc: Default::default(), emac: Default::default() }
     }
     fn memory(&self, address: u32, bytes: usize) -> Option<&[u8]> {
         for (base, data) in [(SRAM_BASE, &self.sram), (LP_BASE, &self.lp), (ROM_BASE, &self.rom)] {
@@ -347,7 +415,7 @@ impl S31Bus {
         let result = esp_periph::gdma::gather_out(&mut memory, (bits as usize).div_ceil(8), &mut data);
         let c = &mut self.axi_dma.gdma.out[ch];
         c.running = false; c.buf_pos = 0;
-        match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; } Err(_) => c.int_raw |= 1 << 2 }
+        match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); } Err(_) => c.int_raw |= 1 << 2 }
         let spi = if host == 2 { &mut self.spi2 } else { &mut self.spi3 };
         spi.complete_dma_tx(&data);
         true
@@ -366,7 +434,7 @@ impl S31Bus {
         let result = esp_periph::gdma::gather_out(&mut memory, usize::MAX, &mut input);
         let c = &mut self.axi_dma.gdma.out[out_ch];
         c.running = false; c.buf_pos = 0;
-        match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; } Err(_) => c.int_raw |= 1 << 2 }   // OUT_TOTAL_EOF / OUT_DSCR_ERR
+        match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); } Err(_) => c.int_raw |= 1 << 2 }   // OUT_TOTAL_EOF / OUT_DSCR_ERR
         let output = self.periph.aes.transform_blocks(&input);
         let mut channel = self.axi_dma.gdma.inp[in_ch];
         let mut changed = false;
@@ -396,8 +464,110 @@ impl S31Bus {
         let result = esp_periph::gdma::gather_out(&mut memory, want, &mut input);
         let c = &mut self.axi_dma.gdma.out[out_ch];
         c.running = false; c.buf_pos = 0;
-        let ok = match result { Ok(next) if input.len() == want => { c.desc = next; c.int_raw |= 1 << 3; true } _ => { c.int_raw |= 1 << 2; false } };
+        let ok = match result { Ok(next) if input.len() == want => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); true } _ => { c.int_raw |= 1 << 2; false } };
         self.sha.dma_complete(ok.then_some(&input[..]));
+    }
+
+    /// DIGI continuous words into the LP-AHB-GDMA IN channel of trigger 0
+    /// (SOC_GDMA_TRIG_PERIPH_ADC0 = 0, esp_hal_dma esp32s31 gdma_channel.h:34, on the LP
+    /// bus :65; not the C3/C6/S3 value 8, and not the AXI/AHB trigger 0s), mirroring the
+    /// C6/C3/S3 `adc_dma_step`: one service opportunity drains the S31 ADC's fixed 16-word
+    /// FIFO into a stack buffer (no allocation, no work when it is empty) and scatters it
+    /// streaming -- a descriptor closes when full (IN_DONE), and IN_SUC_EOF follows when it
+    /// carries SUC_EOF (the ADC driver's buffer-complete signal, cf. `adc_ll_digi_dma_*`
+    /// EOF_NUM in adc_ll.h:400-426). Without a running trigger-0 LP channel the words stay
+    /// queued for a later arm. Runs from the ADC/LP-DMA write paths and the SoC tick, next
+    /// to the DIGI TIMER_EN pacing (`soc.rs`).
+    pub(crate) fn adc_dma_step(&mut self) {
+        const TRIGGER: u32 = 0; // SOC_GDMA_TRIG_PERIPH_ADC0 (gdma_channel.h:34)
+        let Some(ch) = self.lp_dma.gdma.in_channel_for(TRIGGER) else { return };
+        let mut bytes = [0u8; 64];
+        let mut n = 0usize;
+        while n < 16 {
+            let Some(word) = self.adc.digi_next() else { break };
+            bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            n += 1;
+        }
+        if n == 0 { return; }
+        let mut channel = self.lp_dma.gdma.inp[ch];
+        let mut irq_changed = false;
+        let mut mem = DmaBus(Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache });
+        let _ = channel.receive_streaming_detailed(&mut mem, &bytes[..n * 4], Self::peripheral, &mut irq_changed);
+        self.lp_dma.gdma.inp[ch] = channel;
+    }
+
+    /// Top the LCD_CAM FIFO up from the AXI-GDMA OUT channel bound to the LCD
+    /// trigger (SOC_GDMA_TRIG_PERIPH_LCD0 = 0, bus AXI; esp_hal_dma esp32s31
+    /// gdma_channel.h:26,58, IDF v6.1 fff9895c), mirroring the S3 trigger-5
+    /// topping (`dma_lcd_i80_step`/`dma_lcd_step` in esp32s3 bus/dma.rs): walk
+    /// descriptors until `want` bytes are staged into `lcd_fifo` (direct pushes
+    /// and DMA bytes share the one FIFO, in order), closing each finished
+    /// descriptor with OUT_DONE (bit 0), OUT_EOF (bit 1, SUC_EOF) and
+    /// OUT_TOTAL_EOF (bit 3) at the chain end, with AUTO_WRBACK owner hand-back
+    /// (conf0 bit 2) as `i2s_tx` does. The S31 lcd_cam_reg.h has no LCD DMA
+    /// enable or AHB/AXI select bit, so the caller gates on the LCD running
+    /// state alone, as on S3. True when a channel interrupt may have changed.
+    pub(crate) fn lcd_dma_top(&mut self, want: usize) -> bool {
+        const TRIGGER: u32 = 0; // SOC_GDMA_TRIG_PERIPH_LCD0 (gdma_channel.h:26)
+        if want == 0 { return false; }
+        let Some(ch) = self.axi_dma.gdma.out_channel_for(TRIGGER) else { return false };
+        let mut changed = false;
+        let mut need = want;
+        let mut staged: Vec<u8> = Vec::new();
+        {
+            let mut mem = Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache };
+            let mut walk = esp_periph::gdma::DescriptorWalk::new(esp_periph::gdma::GDMA_DESCRIPTOR_STEP_BUDGET);
+            let gdma = &mut self.axi_dma.gdma;
+            while need != 0 {
+                let c = gdma.out[ch];
+                if !c.running || c.desc == 0 { break; }
+                let read = walk.read_with(c.desc, |a| { let mut b = [0u8; 4]; esp_periph::sdmmc::SdmmcMemory::read(&mut mem, a, &mut b).map(|_| u32::from_le_bytes(b)) });
+                let (dw0, d) = match read {
+                    Ok(read) => read,
+                    Err(esp_periph::gdma::DmaDescriptorFault::StepBudgetExceeded { .. }) => break,
+                    Err(_) => { let c = &mut gdma.out[ch]; c.running = false; c.int_raw |= 1 << 2; changed = true; break; }   // OUT_DSCR_ERR
+                };
+                let remaining = d.length.saturating_sub(c.buf_pos) as usize;
+                if remaining == 0 {
+                    if c.conf0 & (1 << 2) != 0 { let _ = esp_periph::sdmmc::SdmmcMemory::write(&mut mem, c.desc, &(dw0 & !(1 << 31)).to_le_bytes()); }   // AUTO_WRBACK: owner -> CPU
+                    let c = &mut gdma.out[ch];
+                    c.int_raw |= 1 << 0;                                                    // OUT_DONE
+                    changed = true;
+                    if dw0 & (1 << 30) != 0 { c.int_raw |= 1 << 1; c.eof_desc = c.desc; }   // OUT_EOF (SUC_EOF)
+                    if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; break; }   // OUT_TOTAL_EOF
+                    c.desc = d.next; c.buf_pos = 0;
+                    continue;
+                }
+                let take = remaining.min(need);
+                let start = staged.len();
+                staged.resize(start + take, 0);
+                if esp_periph::sdmmc::SdmmcMemory::read(&mut mem, d.buf.wrapping_add(c.buf_pos), &mut staged[start..]).is_err() {
+                    staged.truncate(start);
+                    let c = &mut gdma.out[ch]; c.running = false; c.int_raw |= 1 << 2; changed = true; break;   // OUT_DSCR_ERR
+                }
+                gdma.out[ch].buf_pos += take as u32;
+                need -= take;
+            }
+        }
+        // Data bytes end the i80 command phase (`lcd_push_data_byte`
+        // semantics, clamped FIFO); the command bytes themselves were
+        // already emitted DC=0 by the i80 step before topping.
+        for b in staged { self.periph.lcdcam.lcd_push_data_byte(b); }
+        changed
+    }
+
+    /// Scatter camera bytes into the AXI-GDMA IN channel bound to the CAM
+    /// trigger (SOC_GDMA_TRIG_PERIPH_CAM0 = 0, bus AXI; gdma_channel.h:27,59),
+    /// through the shared `GdmaInCh::receive` scatter, as the S3
+    /// `camera_dma_in` does on its trigger 5. True when an interrupt may have
+    /// changed (a descriptor closed, SUC_EOF, or a fault raised DSCR_ERR).
+    pub(crate) fn camera_dma_in(&mut self, ch: usize, bytes: &[u8], eof: Option<u32>, finish: bool) -> bool {
+        let mut channel = self.axi_dma.gdma.inp[ch];
+        let mut changed = false;
+        let mut mem = DmaBus(Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache });
+        let _ = channel.receive(&mut mem, bytes, eof, finish, Self::peripheral, &mut changed);
+        self.axi_dma.gdma.inp[ch] = channel;
+        changed
     }
 
     /// I2Sn's transmit DMA through the AHB-GDMA, paced by the frame rate, as the P4 runs its
@@ -431,8 +601,9 @@ impl S31Bus {
                 if c.conf0 & (1 << 2) != 0 { let _ = esp_periph::sdmmc::SdmmcMemory::write(&mut mem, c.desc, &(dw0 & !(1 << 31)).to_le_bytes()); }   // AUTO_WRBACK: owner -> CPU
                 let c = &mut gdma.out[ch];
                 c.int_raw |= 1 << 0;                                                    // OUT_DONE
-                if dw0 & (1 << 30) != 0 { c.int_raw |= 1 << 1; c.eof_desc = c.desc; }   // OUT_EOF
-                if d.next == 0 { c.running = false; c.desc = 0; if d.eof { c.int_raw |= 1 << 3; } break; }   // OUT_TOTAL_EOF
+                c.etm_fires[0] = c.etm_fires[0].saturating_add(1);
+                if dw0 & (1 << 30) != 0 { c.int_raw |= 1 << 1; c.eof_desc = c.desc; c.etm_fires[1] = c.etm_fires[1].saturating_add(1); }   // OUT_EOF
+                if d.next == 0 { c.running = false; c.desc = 0; if d.eof { c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); } break; }   // OUT_TOTAL_EOF
                 c.desc = d.next; c.buf_pos = 0;
                 continue;
             }
@@ -543,12 +714,396 @@ impl S31Bus {
         self.wifi_mac.rx_filled(desc, next);
         if log { eprintln!("[wifi] RX -> desc {desc:#010x} (was {dw0:#010x}, next {next:#010x}) buf {buf:#010x} {}", esp_soc::wifi::describe(frame)); }
     }
+    /// The frame at a `DMA_TX_ADDR`: `buf[0]` is the PSDU length including
+    /// the 2-byte FCS the hardware appends, `buf[1..]` the MAC frame. A
+    /// buffer outside SRAM or a length under 2 carries no bytes (a driver
+    /// bug on silicon too).
+    fn radio_fetch_at(&self, addr: u32) -> Vec<u8> {
+        let o = addr.wrapping_sub(SRAM_BASE) as usize;
+        match self.sram.get(o) {
+            Some(&len) => {
+                let mac = (len & 0x7f).saturating_sub(2) as usize;
+                if o.checked_add(1 + mac).is_some_and(|end| end <= self.sram.len()) { self.sram[o + 1..o + 1 + mac].to_vec() } else { Vec::new() }
+            }
+            None => Vec::new(),
+        }
+    }
+    /// `TX_START`: fetch now, run the TX security engine over the copy
+    /// (`tx_loaded`), and queue what goes on the air for the host.
+    fn radio_tx_fetch(&mut self) {
+        let Some(addr) = self.radio.tx_request.take() else { return };
+        let psdu = self.radio_fetch_at(addr);
+        if psdu.is_empty() { eprintln!("[802.15.4] TX_START with an empty or unmapped frame at {addr:#010x}"); }
+        self.radio.tx_loaded(psdu);
+        let _ = self.radio.take_tx_started();
+        let on_air = self.radio.tx_frame.clone();
+        self.radio154_push(on_air);
+    }
+    /// `ENHACK_GENERATE_DONE_NOTIFY` in `TxAck` for a version-2 AR frame:
+    /// fetch the guest's generated enhanced ACK into the ACK slot. It goes
+    /// out at the turnaround through `radio_tick`'s started-frame queue, so
+    /// exactly one ACK starts and `tx_started` belongs to that start.
+    fn radio_enhack_fetch(&mut self) {
+        let Some(addr) = self.radio.enhack_request.take() else { return };
+        let psdu = self.radio_fetch_at(addr);
+        if psdu.is_empty() { eprintln!("[802.15.4] ENHACK_GENERATE_DONE_NOTIFY with an empty or unmapped frame at {addr:#010x}: synthesised ACK kept"); return; }
+        self.radio.enhack_loaded(psdu);
+    }
+    /// The 802.15.4 RX DMA: the completed frame, RSSI and LQI go where
+    /// `DMA_RX_ADDR` points.
+    fn radio_rx_store(&mut self) {
+        let Some((addr, buf)) = self.radio.rx_write.take() else { return };
+        let o = addr.wrapping_sub(SRAM_BASE) as usize;
+        if o.checked_add(buf.len()).is_some_and(|end| end <= self.sram.len()) {
+            self.sram[o..o + buf.len()].copy_from_slice(&buf);
+            bump_code(&mut self.code_ver, addr, buf.len());
+        } else { eprintln!("[802.15.4] RX_DONE: DMA_RX_ADDR {addr:#010x} is not in SRAM, frame lost"); }
+    }
+    /// Queue one started 802.15.4 frame for `radio154_take`, with the
+    /// channel it started on: at most `RADIO154_QUEUE` wait.
+    fn radio154_push(&mut self, frame: Vec<u8>) {
+        if !frame.is_empty() && self.radio154_tx.len() < RADIO154_QUEUE {
+            let ch = self.radio.channel();
+            self.radio154_tx.push((ch, frame));
+        }
+    }
+    /// A frame from the medium (MAC header + payload, no FCS): started
+    /// `Some(cycles)` ago or complete now (`None`). Returns whether the
+    /// radio took it.
+    pub fn radio_receive(&mut self, frame: &[u8], rssi: i8, lqi: u8, started_ago: Option<u64>) -> bool {
+        let taken = self.radio.receive(frame, rssi, lqi, started_ago);
+        if self.radio.rx_write.is_some() { self.radio_rx_store(); }
+        taken
+    }
+    /// Inject one frame as if it started on the air now.
+    pub fn radio154_receive(&mut self, frame: &[u8], rssi: i8, lqi: u8) -> bool {
+        self.radio_receive(frame, rssi, lqi, Some(0))
+    }
+    /// `radio154_receive` on one channel: 0 takes any channel; another
+    /// channel is not delivered at all, as on a medium tuned elsewhere.
+    pub fn radio154_receive_ch(&mut self, frame: &[u8], rssi: i8, lqi: u8, channel: u8) -> bool {
+        if channel != 0 && channel != self.radio.channel() { return false; }
+        self.radio154_receive(frame, rssi, lqi)
+    }
+    /// Drain the 802.15.4 frames the radio started sending since the last
+    /// call (guest TX and hardware ACKs, PSDU without FCS), with channels.
+    pub fn radio154_take(&mut self) -> Vec<(u8, Vec<u8>)> { std::mem::take(&mut self.radio154_tx) }
+    /// Advance the radio by `cycles` CPU cycles (the machine tick's call):
+    /// an idle radio costs nothing (its scene alone would tick), RX DMA
+    /// stores land between rounds, and an ACK starting inside the tick is
+    /// queued for the host exactly once.
+    pub(crate) fn radio_tick(&mut self, cycles: u64) {
+        if !self.radio.is_live() { return; }
+        esp_periph::Device::tick(&mut self.radio, cycles);
+        if self.radio.rx_write.is_some() { self.radio_rx_store(); }
+        if self.radio.take_tx_started() {
+            let frame = self.radio.tx_frame.clone();
+            self.radio154_push(frame);
+        }
+    }
     /// Let the DWC2 move what its DMA owes, against internal SRAM and LP RAM.
     pub(crate) fn run_usb_otg(&mut self) {
         let mut dma = UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver };
         self.usb_otg.run(&mut dma);
     }
-    pub(crate) fn peripheral_irqs(&self) -> crate::interrupts::Irqs { crate::interrupts::Irqs { uart: self.uart_irq(), wdt: self.rtc_wdt.irq(), efuse: self.periph.efuse.irq(), usb: self.periph.usb.irq(), monitor: self.bus_monitor.irq(), cache: self.cache.irq(), mwdt: [self.periph.timg[0].irq_wdt(), self.periph.timg[1].irq_wdt()], timers: self.periph.timg[0].irq_timers() | self.periph.timg[1].irq_timers() << 2, systimer: self.periph.systimer.irqs(), psram: self.psram_controller.irq(), brownout: self.power.mode0.irq(), from_cpu: self.cores.from_cpu_irqs(), usb_otg: self.usb_otg.irq(), spi2: self.spi2.irq(), spi3: self.spi3.irq(), i2c: [self.i2c[0].irq(), self.i2c[1].irq()], gpio: self.pads.irq_lines(), axi_dma: esp_periph::Device::irq_sources(&self.axi_dma), aes: self.periph.aes.irq(), sha: self.sha.irq(), dma2d: self.dma2d.irq_bits() as u8, ppa: self.ppa.irq(), wifi_mac: self.wifi_mac.irq(), ahb_dma: esp_periph::Device::irq_sources(&self.ahb_dma), i2s: [self.i2s[0].irq(), self.i2s[1].irq()], ledc: self.ledc.irqs() } }
+    /// Let the SDMMC IDMAC move what its last command owes. The S31 IDMAC is
+    /// PSRAM-capable (soc_caps.h:330), so it uses the 2D-DMA memory view.
+    pub(crate) fn run_sdmmc(&mut self) {
+        let mut mem = Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache };
+        self.sdmmc.host.run(&mut mem);
+    }
+    /// The EMAC DMA memory view (SRAM/LP direct, PSRAM/flash through the MMU), as
+    /// `run_sdmmc`'s; a faulting range stops the walk with nothing delivered.
+    pub(crate) fn eth_dma_read(&mut self, address: u32, buf: &mut [u8]) -> Result<(), Fault> {
+        let mut mem = Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache };
+        esp_periph::sdmmc::SdmmcMemory::read(&mut mem, address, buf)
+    }
+    pub(crate) fn eth_dma_write(&mut self, address: u32, data: &[u8]) -> Result<(), Fault> {
+        let mut mem = Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache };
+        esp_periph::sdmmc::SdmmcMemory::write(&mut mem, address, data)
+    }
+    pub(crate) fn peripheral_irqs(&self) -> crate::interrupts::Irqs { crate::interrupts::Irqs { uart: self.uart_irq(), wdt: self.rtc_wdt.irq(), efuse: self.periph.efuse.irq(), usb: self.periph.usb.irq(), monitor: self.bus_monitor.irq(), cache: self.cache.irq(), mwdt: [self.periph.timg[0].irq_wdt(), self.periph.timg[1].irq_wdt()], timers: self.periph.timg[0].irq_timers() | self.periph.timg[1].irq_timers() << 2, systimer: self.periph.systimer.irqs(), psram: self.psram_controller.irq(), brownout: self.power.mode0.irq(), from_cpu: self.cores.from_cpu_irqs(), usb_otg: self.usb_otg.irq(), spi2: self.spi2.irq(), spi3: self.spi3.irq(), i2c: [self.i2c[0].irq(), self.i2c[1].irq()], gpio: self.pads.irq_lines(), axi_dma: esp_periph::Device::irq_sources(&self.axi_dma), aes: self.periph.aes.irq(), sha: self.sha.irq(), dma2d: self.dma2d.irq_bits() as u8, ppa: self.ppa.irq(), wifi_mac: self.wifi_mac.irq(), zb_mac: esp_periph::Device::irq_sources(&self.radio) != 0, ahb_dma: esp_periph::Device::irq_sources(&self.ahb_dma), lp_dma: esp_periph::Device::irq_sources(&self.lp_dma), i2s: [self.i2s[0].irq(), self.i2s[1].irq()], ledc: self.ledc.irqs(), adc: self.adc.irq(), dac: self.dac.irq(), touch: self.touch.irq(), tsens: self.tsens.irq(), pcnt: [self.pcnt[0].irq(), self.pcnt[1].irq()], mcpwm: std::array::from_fn(|n| self.mcpwm[n].irq()), rmt: self.rmt.irq(), twai: [self.periph.twai[0].irq(), self.periph.twai[1].irq()], parlio_tx: self.periph.parlio.irq(), sdmmc: self.sdmmc.irq(), emac: self.emac.irq(), lcdcam: self.periph.lcdcam.irq() } }
+    /// One sampled pad-input edge into both pulse counters, through the
+    /// FUNC_IN_SEL_CFG routing (`counters::route_level`); `sampled` is the
+    /// pad input snapshot as of this edge. True when a counter's IRQ moved.
+    pub(crate) fn pcnt_edge(&mut self, pin: u8, level: bool, sampled: &[u32; 2]) -> bool {
+        let mut changed = false;
+        for inst in 0..2 {
+            let before = self.pcnt[inst].irq();
+            let pcnt = &mut self.pcnt[inst];
+            let unmod = &self.unmodelled;
+            let sig = |idx: u32| crate::counters::route_level(unmod, idx, sampled);
+            pcnt.edge(inst, pin, level, &sig);
+            changed |= before != self.pcnt[inst].irq();
+        }
+        changed
+    }
+    /// Drain every ETM source counter without firing (events predate the channel
+    /// enable or the matrix reset), mirroring the C6 `etm_drain_counters`.
+    fn etm_drain_counters(&mut self) {
+        for g in &mut self.periph.timg {
+            for t in &mut g.timers.t {
+                t.alarm_fires = 0;
+            }
+        }
+        self.periph.systimer.st.etm_fires = [0; 3];
+        for m in &mut self.mcpwm {
+            let _ = m.etm_fires_take();
+            let _ = m.etm_extra_take();
+        }
+        for g in &mut self.ledc.groups {
+            g.etm_fires = [0; 8];
+            g.etm_ovf_fires = [0; 8];
+            g.etm_time_ovf_fires = [0; 4];
+            g.etm_timer_cmp_fires = [0; 4];
+        }
+        for ch in &mut self.axi_dma.gdma.inp {
+            ch.etm_fires = [0; 2];
+        }
+        for ch in &mut self.axi_dma.gdma.out {
+            ch.etm_fires = [0; 3];
+        }
+        for ch in &mut self.ahb_dma.gdma.inp {
+            ch.etm_fires = [0; 2];
+        }
+        for ch in &mut self.ahb_dma.gdma.out {
+            ch.etm_fires = [0; 3];
+        }
+        self.adc.etm_fires = [0; 2];
+        self.adc.etm_start_fires = [0; 2];
+        let _ = self.pads.take_etm_edges();
+    }
+
+    fn etm_fire(&mut self, event: u16) -> bool {
+        let (tasks, n) = self.periph.etm.etm.take_tasks(event);
+        let mut changed = false;
+        for &tid in &tasks[..n] {
+            if let Some(task) = self.periph.etm.etm.decode_task(tid) {
+                changed |= self.run_etm_task(task);
+            }
+        }
+        changed
+    }
+
+    /// The mounted S31 ETM tasks: GPIO set/clear/toggle (pads channels 0..7), the
+    /// GPTimer start/stop/alarm-enable/reload/capture tasks, the MCPWM
+    /// compare-update/sync/period-update and TZ_OST/CLR_OST/CAP/TIMER_A/B_UP
+    /// register-bit tasks, and the LEDC timer RST/PAUSE/RESUME/RES_UPDATE,
+    /// TIMER_CAP, SIG_OUT_DIS, OVF_CNT_RST and GAMMA_RESTART/PAUSE/RESUME
+    /// register-bit tasks, the PDMA AXI/AHB channel LINK start tasks, and the
+    /// systimer CNT_UPD counter reload, and the SARADC sample (START pulse) / stop
+    /// (CONTINUE_MODE_EN clear) tasks. Still unmounted (decode to `None` and warn
+    /// once per channel): the LEDC DUTY_SCALE_UPDATE task (no scale latch
+    /// bit/register), LP_PDMA_AHB/DMA2D start tasks,
+    /// and the MCPWM GEN_STOP task (no GEN_STOP control bit/state: TASK_EN only).
+    fn run_etm_task(&mut self, task: esp_periph::EtmTask) -> bool {
+        use esp_periph::EtmTask;
+        match task {
+            EtmTask::GpioSet(ch) => self.pads.etm_gpio_task(ch, 0),
+            EtmTask::GpioClear(ch) => self.pads.etm_gpio_task(ch, 1),
+            EtmTask::GpioToggle(ch) => self.pads.etm_gpio_task(ch, 2),
+            EtmTask::GptimerStart { group, timer } => { self.periph.timg[group as usize].timers.t[timer as usize].config |= 1 << 31; false }
+            EtmTask::GptimerStop { group, timer } => { self.periph.timg[group as usize].timers.t[timer as usize].config &= !(1 << 31); false }
+            EtmTask::GptimerEnAlarm { group, timer } => { self.periph.timg[group as usize].timers.t[timer as usize].config |= 1 << 10; false }
+            EtmTask::GptimerReload { group, timer } => { let t = &mut self.periph.timg[group as usize].timers.t[timer as usize]; t.count = t.load; false }
+            EtmTask::GptimerCapture { group, timer } => { let t = &mut self.periph.timg[group as usize].timers.t[timer as usize]; t.latch = t.count; false }
+            EtmTask::McpwmSync { group, timer } => { self.mcpwm[group as usize].etm_sync(timer as usize); false }
+            EtmTask::McpwmPeriodUp { group, timer } => { self.mcpwm[group as usize].etm_period_up(timer as usize); false }
+            EtmTask::McpwmCmprUp { group, oper, cmp } => { self.mcpwm[group as usize].etm_cmpr_up(oper as usize, cmp as usize); false }
+            EtmTask::McpwmTzOst { group, oper } => { self.mcpwm[group as usize].etm_tz_ost(oper as usize); false }
+            EtmTask::McpwmClrOst { group, oper } => { self.mcpwm[group as usize].etm_clr_ost(oper as usize); false }
+            EtmTask::McpwmCap { group, channel } => { self.mcpwm[group as usize].etm_cap(channel as usize); false }
+            EtmTask::McpwmTimerUp { group, timer, cmp } => { self.mcpwm[group as usize].etm_timer_up(timer as usize, cmp as usize); false }
+            // LEDC timer tasks are TIMERn_CONF bit writes (PAUSE bit 23, RST bit 24,
+            // ledc_reg.h:1020-1037); RESUME clears PAUSE.
+            EtmTask::LedcTimerRst { group, timer } => { let off = 0xa0 + 8 * u32::from(timer); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 24)); false }
+            EtmTask::LedcTimerPause { group, timer } => { let off = 0xa0 + 8 * u32::from(timer); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 23)); false }
+            EtmTask::LedcTimerResume { group, timer } => { let off = 0xa0 + 8 * u32::from(timer); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v & !(1 << 23)); false }
+            // Wave-2 LEDC tasks: RES_UPDATE sets PARA_UP (bit 26, self-clearing in the
+            // model write, params already in effect); TIMER_CAP latches the counter;
+            // SIG_OUT_DIS clears SIG_OUT_EN (CONF0 bit 2); OVF_CNT_RST sets the WT
+            // reset bit 16 (the model write clears the ovf counter); GAMMA_PAUSE/
+            // RESUME write the WT bits 5/6 of CHn_GAMMA_CONF (the model holds/releases
+            // the fade); GAMMA_RESTART rewinds a running fade in the model.
+            EtmTask::LedcTimerResUpdate { group, timer } => { let off = 0xa0 + 8 * u32::from(timer); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 26)); false }
+            EtmTask::LedcTimerCap { group, timer } => { self.ledc.groups[group as usize].etm_timer_cap(timer as usize); false }
+            EtmTask::LedcSigOutDis { group, channel } => { let off = 0x14 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v & !(1 << 2)); false }
+            EtmTask::LedcOvfCntRst { group, channel } => { let off = 0x14 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 16)); false }
+            EtmTask::LedcGammaRestart { group, channel } => { self.ledc.groups[group as usize].etm_gamma_restart(channel as usize); false }
+            EtmTask::LedcGammaPause { group, channel } => { let off = 0x100 + 4 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 5)); false }
+            EtmTask::LedcGammaResume { group, channel } => { let off = 0x100 + 4 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 6)); false }
+            // PDMA LINK starts are the same LINK1 writes the guest uses (IN START bit 2,
+            // OUT START bit 1; the LINK_ADDR/LINK2 word is already programmed).
+            EtmTask::AxiInStart(ch) => { esp_periph::Device::write(&mut self.axi_dma, 0x20 + 0x68 * u32::from(ch), 1 << 2); false }
+            EtmTask::AxiOutStart(ch) => { esp_periph::Device::write(&mut self.axi_dma, 0x138 + 0x20 + 0x68 * u32::from(ch), 1 << 1); false }
+            EtmTask::AhbInStart(ch) => { esp_periph::Device::write(&mut self.ahb_dma, 0x100 + 0x100 * u32::from(ch) + 0x10, 1 << 2); false }
+            EtmTask::AhbOutStart(ch) => { esp_periph::Device::write(&mut self.ahb_dma, 0x100 + 0x100 * u32::from(ch) + 0x80 + 0x10, 1 << 1); false }
+            // SYSTIMER_TASK_CNT_UPD reloads the unit counter from LOAD (UNITn_LOAD write).
+            EtmTask::SystimerCntUpd(unit) => { self.periph.systimer.st.write(if unit == 0 { 0x5c } else { 0x60 }, 1); false }
+            // SARADC tasks: SAMPLE pulses TRIGGER_START (bit 1, runs one pattern pass
+            // in the model); STOP clears CONTINUE_MODE_EN (bit 25).
+            EtmTask::AdcSample(unit) => { let off = if unit == 0 { 0x00 } else { 0x04 }; let ctrl = self.adc.read(off); self.adc.write(off, ctrl | (1 << 1)); false }
+            EtmTask::AdcStop(unit) => { let off = if unit == 0 { 0x00 } else { 0x04 }; let ctrl = self.adc.read(off); self.adc.write(off, ctrl & !(1 << 25)); false }
+            _ => false,
+        }
+    }
+
+    /// Fire every event the mounted sources raised since the last dispatch, in source
+    /// order: timer-group alarms (every autoreload match, counted in
+    /// `Timer::alarm_fires`, ids 73..76), systimer compares (77..79), MCPWM timer
+    /// STOP/TEZ/TEP/TEA/TEB and operator compare matches on all four groups (80..226, soc_etm_source.h
+    /// 42-id blocks from 80), LEDC duty-change ends, overflow-count pulses, timer
+    /// overflows and timer compares (25..72), PDMA AXI/AHB
+    /// DONE/SUC_EOF/EOF/TOTAL_EOF completions (280..314/343..363), SARADC starts
+    /// (252/253) then conversion dones (254/255), then GPIO edges recorded by the pads (1..24). The SoC
+    /// tick calls this in the same round that delivered the events (`soc.rs` tick,
+    /// after the timer/systimer/MCPWM advances and the board edges), so a toggle lands
+    /// at its alarm tick and a capture reads the count of that round. Returns whether
+    /// any GPIO output changed.
+    pub(crate) fn etm_dispatch(&mut self) -> bool {
+        let mut changed = false;
+        let on = self.periph.etm.any_enabled();
+        for g in 0..2 {
+            for t in 0..2 {
+                let fires = std::mem::take(&mut self.periph.timg[g].timers.t[t].alarm_fires);
+                if on {
+                    for _ in 0..fires {
+                        changed |= self.etm_fire((73 + 2 * g + t) as u16);
+                    }
+                }
+            }
+        }
+        let sys = std::mem::take(&mut self.periph.systimer.st.etm_fires);
+        if on {
+            for (c, &fires) in sys.iter().enumerate() {
+                for _ in 0..fires {
+                    changed |= self.etm_fire((77 + c) as u16);
+                }
+            }
+        }
+        for g in 0..4 {
+            let mp = self.mcpwm[g].etm_fires_take();
+            let ex = self.mcpwm[g].etm_extra_take();
+            if on {
+                for t in 0..3 {
+                    for _ in 0..ex[t] {
+                        changed |= self.etm_fire((80 + 42 * g + t) as u16);
+                    }
+                    for _ in 0..mp[t] {
+                        changed |= self.etm_fire((83 + 42 * g + t) as u16);
+                    }
+                    for _ in 0..mp[3 + t] {
+                        changed |= self.etm_fire((86 + 42 * g + t) as u16);
+                    }
+                    for _ in 0..ex[3 + t] {
+                        changed |= self.etm_fire((89 + 42 * g + t) as u16);
+                    }
+                    for _ in 0..ex[6 + t] {
+                        changed |= self.etm_fire((92 + 42 * g + t) as u16);
+                    }
+                }
+                for oper in 0..3 {
+                    for cmp in 0..2 {
+                        for _ in 0..mp[6 + oper * 2 + cmp] {
+                            changed |= self.etm_fire((95 + 42 * g + oper + 3 * cmp) as u16);
+                        }
+                    }
+                }
+            }
+        }
+        for g in 0..2 {
+            let fires = std::mem::take(&mut self.ledc.groups[g].etm_fires);
+            let ovf = std::mem::take(&mut self.ledc.groups[g].etm_ovf_fires);
+            let time_ovf = std::mem::take(&mut self.ledc.groups[g].etm_time_ovf_fires);
+            let timer_cmp = std::mem::take(&mut self.ledc.groups[g].etm_timer_cmp_fires);
+            if on {
+                for (ch, &f) in fires.iter().enumerate() {
+                    for _ in 0..f {
+                        changed |= self.etm_fire((25 + 24 * g + ch) as u16);
+                    }
+                }
+                for (ch, &f) in ovf.iter().enumerate() {
+                    for _ in 0..f {
+                        changed |= self.etm_fire((33 + 24 * g + ch) as u16);
+                    }
+                }
+                for (t, &f) in time_ovf.iter().enumerate() {
+                    for _ in 0..f {
+                        changed |= self.etm_fire((41 + 24 * g + t) as u16);
+                    }
+                }
+                for (t, &f) in timer_cmp.iter().enumerate() {
+                    for _ in 0..f {
+                        changed |= self.etm_fire((45 + 24 * g + t) as u16);
+                    }
+                }
+            }
+        }
+        for ch in 0..3 {
+            let f = std::mem::take(&mut self.axi_dma.gdma.inp[ch].etm_fires);
+            let o = std::mem::take(&mut self.axi_dma.gdma.out[ch].etm_fires);
+            if on {
+                for _ in 0..f[0] {
+                    changed |= self.etm_fire((343 + ch) as u16);
+                }
+                for _ in 0..f[1] {
+                    changed |= self.etm_fire((346 + ch) as u16);
+                }
+                for _ in 0..o[0] {
+                    changed |= self.etm_fire((355 + ch) as u16);
+                }
+                for _ in 0..o[1] {
+                    changed |= self.etm_fire((358 + ch) as u16);
+                }
+                for _ in 0..o[2] {
+                    changed |= self.etm_fire((361 + ch) as u16);
+                }
+            }
+        }
+        for ch in 0..5 {
+            let f = std::mem::take(&mut self.ahb_dma.gdma.inp[ch].etm_fires);
+            let o = std::mem::take(&mut self.ahb_dma.gdma.out[ch].etm_fires);
+            if on {
+                for _ in 0..f[0] {
+                    changed |= self.etm_fire((280 + ch) as u16);
+                }
+                for _ in 0..f[1] {
+                    changed |= self.etm_fire((285 + ch) as u16);
+                }
+                for _ in 0..o[0] {
+                    changed |= self.etm_fire((300 + ch) as u16);
+                }
+                for _ in 0..o[1] {
+                    changed |= self.etm_fire((305 + ch) as u16);
+                }
+                for _ in 0..o[2] {
+                    changed |= self.etm_fire((310 + ch) as u16);
+                }
+            }
+        }
+        let adc_fires = std::mem::take(&mut self.adc.etm_fires);
+        let adc_starts = std::mem::take(&mut self.adc.etm_start_fires);
+        if on {
+            for (unit, &f) in adc_starts.iter().enumerate() {
+                for _ in 0..f {
+                    changed |= self.etm_fire((252 + unit) as u16);
+                }
+            }
+            for (unit, &f) in adc_fires.iter().enumerate() {
+                for _ in 0..f {
+                    changed |= self.etm_fire((254 + unit) as u16);
+                }
+            }
+        }
+        let edges = self.pads.take_etm_edges();
+        if on {
+            for id in edges {
+                changed |= self.etm_fire(u16::from(id));
+            }
+        }
+        changed
+    }
+
     pub(crate) fn set_hart(&mut self, hart: usize) { self.hart = hart; }
     pub(crate) fn reset_hart(&mut self, hart: usize) { self.reservations[hart] = None; self.interrupts.clic[hart] = Default::default(); }
     pub fn refresh_irq(&mut self, threshold: u32) -> Option<u32> {
@@ -617,7 +1172,18 @@ impl S31Bus {
         }
         let flash = (self.mspi.flash_accessible(), self.mspi.flash_generation);
         let r = self.write_unhooked(address, value, bytes);
-        if r.is_ok() { self.note_code_write(address, bytes, flash); }
+        if r.is_ok() {
+            // FUNC_IN_SEL_CFG words (gpio_reg.h, GPIO+0x2f4+4*idx) are unmodelled
+            // storage; from the first one the SoC tick replays pad-input edges
+            // into the matrix inputs (PCNT, RMT RX).
+            if (crate::pads::GPIO_BASE + 0x2f4..crate::pads::GPIO_BASE + 0x2f4 + 4 * 256).contains(&(address & !3)) { self.matrix_in = true; }
+            self.note_code_write(address, bytes, flash);
+            // PMU sleep/LP triggers (sleep.rs): COMM pulses latch the peer's SW
+            // raw bit; CNTL0.SLEEP_REQ enters HP sleep synchronously at the store.
+            if self.power.policy.hp_trigger { self.power.policy.hp_trigger = false; self.power.policy.latch_lp_hp_trigger(); }
+            if self.power.policy.lp_trigger { self.power.policy.lp_trigger = false; self.power.policy.latch_hp_sw(); }
+            if self.power.policy.sleep_req { self.power.policy.sleep_req = false; self.enter_sleep(); }
+        }
         if let Some(n) = I2S_TX_CLOCK.iter().position(|&(c, d)| address & !3 == c || address & !3 == d) {
             let (c, d) = I2S_TX_CLOCK[n];
             let (ctrl0, div) = (self.read(c, 4).unwrap_or(0), self.read(d, 4).unwrap_or(0));
@@ -698,6 +1264,38 @@ impl S31Bus {
             let word = self.ledc.groups[g].read(address & 0xffc);
             return Ok(if bytes == 4 { word } else { (word >> ((address & 3) * 8)) & ((1u32 << (bytes * 8)) - 1) });
         }
+        if let Some(off) = offset(address, crate::analog_sensors::ADC_BASE, bytes, 0x400) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.adc.read(off as u32));
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::DAC_BASE, bytes, 0x400) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.dac.read(off as u32));
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TOUCH_AON_BASE, bytes, 0x100) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.touch.read_aon(off as u32));
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TOUCH_SENS_BASE, bytes, 0x200) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.touch.read_sens(off as u32));
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TSENS_BASE, bytes, 0x100) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.tsens.read(off as u32));
+        }
+        if let Some(n) = crate::counters::PCNT.iter().position(|&b| (b..b + 0x100).contains(&address)) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.pcnt[n].read(address - crate::counters::PCNT[n]));
+        }
+        if let Some(n) = crate::counters::MCPWM.iter().position(|&b| (b..b + 0x1000).contains(&address)) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.mcpwm[n].read(address - crate::counters::MCPWM[n]));
+        }
+        if let Some(off) = offset(address, crate::counters::RMT, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(if off == 0xcc { crate::counters::RMT_DATE } else { self.rmt.read(off as u32) });
+        }
         if (USB_OTG..USB_OTG + 0x4_0000).contains(&address) {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             return Ok(esp_periph::Device::read(&mut self.usb_otg, address - USB_OTG));
@@ -721,6 +1319,28 @@ impl S31Bus {
         if let Some(off) = offset(address, AHB_DMA, bytes, 0x1000) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             return Ok(esp_periph::Device::read(&mut self.ahb_dma, off as u32));
+        }
+        if let Some(off) = offset(address, LP_DMA, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(esp_periph::Device::read(&mut self.lp_dma, off as u32));
+        }
+        if address & !3 == SDMMC_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.sdmmc.clock_read());
+        }
+        if let Some(off) = offset(address, SDMMC, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            if !self.sdmmc.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(esp_periph::Device::read(&mut self.sdmmc, off as u32));
+        }
+        if address & !3 == EMAC_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.emac.clock_read());
+        }
+        if let Some(off) = offset(address, GMAC, bytes, 0x2000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            if !self.emac.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(esp_periph::Device::read(&mut self.emac, off as u32));
         }
         for (n, base) in I2S.into_iter().enumerate() {
             if let Some(off) = offset(address, base, bytes, 0x100) {
@@ -746,6 +1366,43 @@ impl S31Bus {
         if address & !3 == SYSTIMER_CLOCK {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             return Ok(self.periph.systimer.clock_read());
+        }
+        if let Some(id) = [TWAI0_CLOCK, TWAI1_CLOCK].iter().position(|&c| address & !3 == c) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.periph.twai[id].clock_read());
+        }
+        if matches!(address >> 12, 0x20394 | 0x20395) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            let id = if address >> 12 == 0x20394 { 0 } else { 1 };
+            if !self.periph.twai[id].clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(self.periph.read32(address));
+        }
+        if address & !3 == PARLIO_TX_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.periph.parlio.clock_read());
+        }
+        if address >> 12 == 0x2038e {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            if !self.periph.parlio.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(self.periph.read32(address));
+        }
+        if address & !3 == ETM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.periph.etm.clock_read());
+        }
+        if address >> 12 == 0x20393 {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            if !self.periph.etm.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(self.periph.read32(address));
+        }
+        if address & !3 == LCDCAM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.periph.lcdcam.clock_read());
+        }
+        if address >> 12 == 0x20396 {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            if !self.periph.lcdcam.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+            return Ok(self.periph.read32(address));
         }
         if address >> 12 == 0x20399 {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
@@ -798,6 +1455,8 @@ impl S31Bus {
         }
         if let Some(off) = offset(address, crate::key_manager::BASE, bytes, 0x1000) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            let init = self.periph.efuse.km_init_key();
+            self.key_manager.set_efuse_init_key(init);
             return match self.key_manager.read(off as u32) { Ok(v) => Ok(v), Err(e) => self.fault(address, bytes, false, false, e) };
         }
         if address & !3 == crate::sha::CLOCK {
@@ -859,6 +1518,9 @@ impl S31Bus {
         if (crate::wifi::MAC_BASE..crate::wifi::MAC_END).contains(&address) {
             return Ok(crate::wifi::read_sized(&mut self.wifi_mac, address - crate::wifi::MAC_BASE, bytes));
         }
+        if (crate::radio::RADIO_BASE..crate::radio::RADIO_END).contains(&address) {
+            return Ok(crate::wifi::read_sized(&mut self.radio, address - crate::radio::RADIO_BASE, bytes));
+        }
         if Analog::is_mmio(address) {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             return match self.analog.read(address, self.clocks.modem_on()) { Ok(v) => Ok(v), Err(e) => self.fault(address, bytes, false, false, e) };
@@ -890,6 +1552,16 @@ impl S31Bus {
         }
         if let Some(off) = offset(address, crate::mspi::BASE, bytes, 0x1400) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            // XTS-AES manual encryption carved out of FLASH_SPI0 (port 0) at
+            // +0x300..0x35f (`spi_mem_c_reg.h:6194,6207`), ahead of the MSPI
+            // model, behind the same FLASH_CTRL0 clock gate (`Mspi::bus_on`:
+            // clock & 5 == 1) and synced from eFuse on each access.
+            if off < 0x1000 && (0x300..=0x35f).contains(&(off as u32)) {
+                if self.mspi.clock_read() & 5 != 1 { return self.fault(address, bytes, false, false, Fault::Prohibited); }
+                let (km_key, km_owns) = (self.key_manager.flash_key_km(), self.key_manager.km_owns_flash_key());
+                self.periph.sync_flash_enc_km(km_key, km_owns);
+                return Ok(esp_periph::Device::read(&mut self.periph.flash_enc, off as u32));
+            }
             return match self.mspi.read(off / 0x1000, (off & 0xfff) as u32) { Ok(v) => Ok(v), Err(e) => self.fault(address, bytes, false, false, e) };
         }
         if let Some(off) = offset(address, crate::psram_controller::BASE, bytes, 0x1400) {
@@ -948,6 +1620,49 @@ impl S31Bus {
             self.ledc.groups[g].write(address & 0xffc, value);
             return Ok(());
         }
+        if let Some(off) = offset(address, crate::analog_sensors::ADC_BASE, bytes, 0x400) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.adc.write(off as u32, value);
+            // A START pass queues its conversions synchronously (TIMER_EN steps queue on
+            // the tick): drain into a running LP-GDMA trigger-0 channel in the same write.
+            if self.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+            return Ok(());
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::DAC_BASE, bytes, 0x400) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.dac.write(off as u32, value);
+            return Ok(());
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TOUCH_AON_BASE, bytes, 0x100) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.touch.write_aon(off as u32, value);
+            return Ok(());
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TOUCH_SENS_BASE, bytes, 0x200) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.touch.write_sens(off as u32, value);
+            return Ok(());
+        }
+        if let Some(off) = offset(address, crate::analog_sensors::TSENS_BASE, bytes, 0x100) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.tsens.write(off as u32, value);
+            return Ok(());
+        }
+        if let Some(n) = crate::counters::PCNT.iter().position(|&b| (b..b + 0x100).contains(&address)) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.pcnt[n].write(address - crate::counters::PCNT[n], value);
+            return Ok(());
+        }
+        if let Some(n) = crate::counters::MCPWM.iter().position(|&b| (b..b + 0x1000).contains(&address)) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.mcpwm[n].write(address - crate::counters::MCPWM[n], value);
+            return Ok(());
+        }
+        if let Some(off) = offset(address, crate::counters::RMT, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.rmt.write(off as u32, value);
+            return Ok(());
+        }
         if (USB_OTG..USB_OTG + 0x4_0000).contains(&address) {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             esp_periph::Device::write(&mut self.usb_otg, address - USB_OTG, value);
@@ -982,6 +1697,34 @@ impl S31Bus {
             esp_periph::Device::write(&mut self.ahb_dma, off as u32, value);
             return Ok(());
         }
+        if let Some(off) = offset(address, LP_DMA, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            esp_periph::Device::write(&mut self.lp_dma, off as u32, value);
+            // Arming the ADC's IN channel can be the last step before queued DIGI words move.
+            if self.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+            return Ok(());
+        }
+        if address & !3 == SDMMC_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            return match self.sdmmc.clock_write(value) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
+        }
+        if let Some(off) = offset(address, SDMMC, bytes, 0x1000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if !self.sdmmc.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            esp_periph::Device::write(&mut self.sdmmc, off as u32, value);
+            if self.sdmmc.host.pending() { self.run_sdmmc(); }
+            return Ok(());
+        }
+        if address & !3 == EMAC_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            return match self.emac.clock_write(value) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
+        }
+        if let Some(off) = offset(address, GMAC, bytes, 0x2000) {
+            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if !self.emac.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            esp_periph::Device::write(&mut self.emac, off as u32, value);
+            return Ok(());
+        }
         for (n, base) in I2S.into_iter().enumerate() {
             if let Some(off) = offset(address, base, bytes, 0x100) {
                 if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
@@ -1010,6 +1753,48 @@ impl S31Bus {
         if address & !3 == SYSTIMER_CLOCK {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             return match self.periph.systimer.clock_write(value) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
+        }
+        if let Some(id) = [TWAI0_CLOCK, TWAI1_CLOCK].iter().position(|&c| address & !3 == c) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.periph.twai[id].clock_write(value); return Ok(());
+        }
+        if matches!(address >> 12, 0x20394 | 0x20395) {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            let id = if address >> 12 == 0x20394 { 0 } else { 1 };
+            if !self.periph.twai[id].clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            self.periph.write32(address, value); return Ok(());
+        }
+        if address & !3 == PARLIO_TX_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            let rc_fast = self.clocks.rc_fast_hz() as u32;
+            self.periph.parlio.set_clock_word(value, rc_fast); return Ok(());
+        }
+        if address >> 12 == 0x2038e {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if !self.periph.parlio.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            self.periph.write32(address, value); return Ok(());
+        }
+        if address & !3 == ETM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if self.periph.etm.clock_write(value) { self.etm_drain_counters(); }
+            return Ok(());
+        }
+        if address >> 12 == 0x20393 {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if !self.periph.etm.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            self.periph.write32(address, value);
+            // Channel-enable writes must not fire events that predate the enable (C6 drains the same way).
+            if (address & 0xfff) < 0x18 { self.etm_drain_counters(); }
+            return Ok(());
+        }
+        if address & !3 == LCDCAM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.periph.lcdcam.clock_write(value); return Ok(());
+        }
+        if address >> 12 == 0x20396 {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            if !self.periph.lcdcam.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+            self.periph.write32(address, value); return Ok(());
         }
         if address >> 12 == 0x20399 {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
@@ -1060,6 +1845,8 @@ impl S31Bus {
         }
         if let Some(off) = offset(address, crate::key_manager::BASE, bytes, 0x1000) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            let init = self.periph.efuse.km_init_key();
+            self.key_manager.set_efuse_init_key(init);
             return match self.key_manager.write(off as u32, value) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
         }
         if address & !3 == crate::sha::CLOCK {
@@ -1139,6 +1926,15 @@ impl S31Bus {
         if (crate::wifi::MAC_BASE..crate::wifi::MAC_END).contains(&address) {
             crate::wifi::write_sized(&mut self.wifi_mac, address - crate::wifi::MAC_BASE, value, bytes); return Ok(());
         }
+        if (crate::radio::RADIO_BASE..crate::radio::RADIO_END).contains(&address) {
+            crate::wifi::write_sized(&mut self.radio, address - crate::radio::RADIO_BASE, value, bytes);
+            // TX_START / ENHACK_GENERATE_DONE_NOTIFY: the radio's DMA reads the
+            // frame now, at the instruction that asked for it (the C6 bus's
+            // placement), and a started transmission is queued for the host.
+            if self.radio.tx_request.is_some() { self.radio_tx_fetch(); }
+            if self.radio.enhack_request.is_some() { self.radio_enhack_fetch(); }
+            return Ok(());
+        }
         if Analog::is_mmio(address) {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             return match self.analog.write(address, value, self.clocks.modem_on()) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
@@ -1171,6 +1967,14 @@ impl S31Bus {
         }
         if let Some(off) = offset(address, crate::mspi::BASE, bytes, 0x1400) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            // XTS-AES carve-out, as in `read_modelled` above.
+            if off < 0x1000 && (0x300..=0x35f).contains(&(off as u32)) {
+                if self.mspi.clock_read() & 5 != 1 { return self.fault(address, bytes, true, false, Fault::Prohibited); }
+                let (km_key, km_owns) = (self.key_manager.flash_key_km(), self.key_manager.km_owns_flash_key());
+                self.periph.sync_flash_enc_km(km_key, km_owns);
+                esp_periph::Device::write(&mut self.periph.flash_enc, off as u32, value);
+                return Ok(());
+            }
             return match self.mspi.write(off / 0x1000, (off & 0xfff) as u32, value, self.cache.flash_bytes_mut()) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
         }
         if let Some(off) = offset(address, crate::psram_controller::BASE, bytes, 0x1400) {
@@ -1754,7 +2558,7 @@ mod tests {
         assert_eq!(b.read32(ctrl), Ok(before));
         b.write32(0x2058705c, 7).unwrap(); assert_eq!(b.read32(0x2058705c), Ok(7));
         b.write32(0x2058705c, 5).unwrap(); assert_eq!(b.read32(0x2058705c), Ok(5));
-        assert_eq!(b.write32(0x20506024, 1), Ok(())); assert_eq!(b.refused.get(&0x20506024), Some(&(1, 1))); // No key-manager engine: the start is dropped.
+        assert_eq!(b.write32(0x20506024, 1), Ok(())); assert_eq!(b.read32(0x20506028), Ok(1), "KM START enters LOAD (engine modelled)");
     }
     #[test]
     fn unmodelled_peripheral_registers_are_storage_and_listed() {
@@ -2058,5 +2862,872 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(b.cache.psram_bytes_mut()[phys], 0x13, "the first page was written");
         assert_ne!(b.code_ver[PSRAM_CODE + (phys >> CODE_PAGE_SHIFT)], before, "a written page must move its version");
+    }
+
+    /// TWAI FD0/FD1 at their sourced bases (IDF v6.1 reg_base.h DR_REG_TWAIFD0_BASE
+    /// 0x2039_4000 / DR_REG_TWAIFD1_BASE 0x2039_5000): PCR-gated MMIO, the HAL
+    /// init/start sequence, an ILBP loopback FD frame read back through RX_DATA, a
+    /// normal-mode TX drained through the model's `take_tx` seam, and a peer frame
+    /// injected into FD1 through `receive` (the host-ABI seam shape), with the
+    /// controller interrupt sources 18/20 published through `peripheral_irqs`.
+    #[test]
+    fn twai_fd_both_controllers_mmio_loopback_tx_and_peer_rx() {
+        use emu_core::Bus as _;
+        use esp_periph::twai::{dlc2len_fd, CanFrame};
+        const T0: u32 = 0x2039_4000;
+        const T1: u32 = 0x2039_5000;
+        let mut b = S31Bus::new();
+        // Unclocked: the block refuses (read back as 0 and counted), as the systimer
+        // block does when its APB gate is clear.
+        assert_eq!(b.read32(T0), Ok(0));
+        assert_eq!(b.refused.get(&T0), Some(&(1, 0)));
+        b.write32(TWAI0_CLOCK, 0b1001).unwrap();
+        b.write32(TWAI1_CLOCK, 0b1001).unwrap();
+        assert_eq!(b.read32(T0), Ok(0x0204_cafd), "TWAIFD0 DEVICE_ID, ver 2.4");
+        assert_eq!(b.read32(T1), Ok(0x0204_cafd), "TWAIFD1 DEVICE_ID, ver 2.4");
+        // HAL init+start on FD0 in loopback (ILBP): RST pulse, mode, enables, timing, ENA.
+        let mode_ilbp = (1 << 3) | (1 << 4) | (1 << 9) | (1 << 21); // AFM|FDE|RXBAM|ILBP
+        b.write32(T0 + 0x04, 1).unwrap(); // RST
+        b.write32(T0 + 0x04, mode_ilbp).unwrap();
+        b.write32(T0 + 0x14, 0xfff).unwrap(); // INT_ENA_SET: every INT_STAT bit
+        b.write32(T0 + 0x24, 3 | 8 << 7 | 4 << 13 | 5 << 19 | 2 << 27).unwrap(); // BTR
+        b.write32(T0 + 0x28, 1 | 1 << 7 | 1 << 13 | 5 << 19 | 1 << 27).unwrap(); // BTR_FD
+        b.write32(T0 + 0x04, mode_ilbp | (1 << 22)).unwrap(); // ENA
+        assert_ne!(b.read32(T0 + 0x10).unwrap() & (1 << 4), 0, "FCSI latched on enable");
+        assert_eq!(b.periph.twai[0].fd.bitrate_hz(80_000_000), 1_000_000);
+        // Stage a 20-byte FD frame (DLC 11) in TXT buffer 0 and issue READY.
+        let mut data = [0u8; 64];
+        for (i, x) in data.iter_mut().take(20).enumerate() { *x = (i * 3 + 5) as u8; }
+        b.write32(T0 + 0x100, 11 | (1 << 7) | (1 << 9)).unwrap(); // format: DLC|FDF|BRS
+        b.write32(T0 + 0x104, 0x123 << 18).unwrap(); // identifier word, std <<18
+        for i in 0..5 {
+            let k = i as usize;
+            b.write32(T0 + 0x110 + 4 * i, u32::from_le_bytes(data[4 * k..4 * k + 4].try_into().unwrap())).unwrap();
+        }
+        b.write32(T0 + 0x74, 2 | (1 << 8)).unwrap(); // TX_COMMAND: TXCR | TXT buffer 0 READY
+        assert!(b.periph.twai[0].fd.take_tx().is_empty(), "loopback never reaches the wire");
+        let stat = b.read32(T0 + 0x10).unwrap();
+        assert_ne!(stat & 1, 0, "RXI latched");
+        assert_ne!(stat & (1 << 1), 0, "TXI latched");
+        assert_ne!(stat & (1 << 10), 0, "RBNEI latched");
+        assert_eq!((b.read32(T0 + 0x68).unwrap() >> 4) & 0x7ff, 1, "RXFRC counts the looped frame");
+        assert!(b.peripheral_irqs().sources().contains(&(crate::interrupts::TWAI0_SOURCE, true)));
+        // Read the frame back word-by-word from RX_DATA (auto-advance under RXBAM).
+        let w0 = b.read32(T0 + 0x6c).unwrap();
+        assert_eq!(w0 & 0xf, 11, "FD DLC on the format word");
+        assert_eq!(usize::from(dlc2len_fd((w0 & 0xf) as u8)), 20);
+        let mut words = vec![w0];
+        for _ in 0..((w0 >> 11) & 0x1f) { words.push(b.read32(T0 + 0x6c).unwrap()); }
+        assert_eq!((words[1] >> 18) & 0x7ff, 0x123, "identifier round-trips");
+        let mut got = [0u8; 20];
+        for i in 0..5 { got[4 * i..4 * i + 4].copy_from_slice(&words[4 + i].to_le_bytes()); }
+        assert_eq!(&got, &data[..20], "payload round-trips through the RX FIFO");
+        b.write32(T0 + 0x10, stat).unwrap(); // W1C the latched bits
+        // FD1 started normally: a classic frame TX leaves through take_tx, and a peer
+        // frame injected through receive() is read back by the guest.
+        let mode = (1 << 3) | (1 << 4) | (1 << 9);
+        b.write32(T1 + 0x04, 1).unwrap();
+        b.write32(T1 + 0x04, mode).unwrap();
+        b.write32(T1 + 0x14, 0xfff).unwrap();
+        b.write32(T1 + 0x04, mode | (1 << 22)).unwrap();
+        let peer = CanFrame::new(0x7df, false, &[0x02, 0x01, 0x0c]);
+        assert!(b.periph.twai[1].fd.receive(&peer), "peer seam delivers to the started FD1");
+        assert!(b.peripheral_irqs().sources().contains(&(crate::interrupts::TWAI1_SOURCE, true)));
+        let p0 = b.read32(T1 + 0x6c).unwrap();
+        assert_eq!((p0 >> 11) & 0x1f, 4, "classic 3-byte frame: 4 header words + 1 data word - 1");
+        b.write32(T1 + 0x0c, 1 << 2).unwrap(); // COMMAND.RRB flushes the rest
+        assert_eq!((b.read32(T1 + 0x68).unwrap() >> 4) & 0x7ff, 0);
+        // Normal-mode TX on FD1 goes onto the bus.
+        b.write32(T1 + 0x100, 3).unwrap(); // format: DLC 3, classic std
+        b.write32(T1 + 0x104, 0x100 << 18).unwrap();
+        b.write32(T1 + 0x110, u32::from_le_bytes([1, 2, 3, 0])).unwrap();
+        b.write32(T1 + 0x74, 2 | (1 << 8)).unwrap();
+        assert_eq!(b.periph.twai[1].fd.take_tx(), vec![CanFrame::new(0x100, false, &[1, 2, 3])]);
+    }
+
+    /// PARLIO TX at DR_REG_PARL_IO_BASE 0x2038_e000 (IDF v6.1 parl_io_reg.h): the
+    /// PCR TX clock word gates the block; a staged 2-byte payload on an 8-bit bus
+    /// completes at the TX_START write, latches TX_EOF, and raises source 118.
+    /// DMA staging into the FIFO is the deferred seam (see parlio.rs), so the test
+    /// stages through the model's public FIFO, as the C6 Tx unit tests do.
+    #[test]
+    fn parlio_tx_mmio_start_completes_and_raises_eof() {
+        use emu_core::Bus as _;
+        const P: u32 = 0x2038_e000;
+        let mut b = S31Bus::new();
+        assert_eq!(b.read32(P + 0x3fc), Ok(0), "unclocked PARLIO reads refused-zero");
+        // PARLIO_TX_CTRL0: CLK_EN bit 4, XTAL source, DIV_NUM 9 -> 40 MHz / 10.
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
+        assert_eq!(b.periph.parlio.clock_read(), (1 << 4) | (9 << 5));
+        assert_eq!(b.read32(P + 0x3fc), Ok(37_786_160), "VERSION.DATE default");
+        b.write32(P + 0x10, (16 << 9) | (3 << 29)).unwrap(); // BITLEN 16, 8-bit bus
+        b.write32(P + 0x28, 1 << 2).unwrap(); // INT_ENA.TX_EOF
+        b.periph.parlio.tx().fifo.extend([0x12, 0x87]);
+        assert_eq!(b.read32(P + 0x24), Ok(1 << 31), "ST.TX_READY with staged bytes");
+        b.write32(P + 0x14, 1 << 31).unwrap(); // TX_START_CFG.TX_START
+        assert_eq!(b.periph.parlio.tx().done.take(), Some(vec![0x12, 0x87]));
+        assert_eq!(b.read32(P + 0x2c), Ok(1 << 2), "INT_RAW.TX_EOF latched");
+        assert_eq!(b.read32(P + 0x30), Ok(1 << 2), "INT_ST = raw & ena");
+        assert!(b.peripheral_irqs().sources().contains(&(crate::interrupts::PARLIO_TX_SOURCE, true)));
+        b.write32(P + 0x34, 1 << 2).unwrap(); // INT_CLR.TX_EOF
+        assert_eq!(b.read32(P + 0x2c), Ok(0));
+        assert!(!b.peripheral_irqs().parlio_tx);
+        // RST_EN in the clock word resets the unit (staged bytes dropped).
+        b.periph.parlio.tx().fifo.push_back(7);
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | 1).unwrap();
+        assert_eq!(b.read32(P + 0x24), Ok(0));
+    }
+
+    /// ETM at DR_REG_SOC_ETM_BASE 0x2039_3000, mirroring the C6 `etm_tests`: a TG0
+    /// alarm toggles GPIO0 an exact number of times, a systimer compare sets it, a
+    /// GPIO rising edge captures the timer count, a disabled channel never fires,
+    /// and an unmodelled (LEDC) channel is flagged once in `warned`.
+    #[test]
+    fn etm_alarm_toggles_gpio_systimer_sets_and_edge_captures() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32, enable: bool) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            if enable {
+                b.write32(ETM + 0x04, 1 << ch).unwrap();
+            }
+        }
+        fn alarm_timer(b: &mut S31Bus) {
+            // T0 from XTAL: Tn_CLK_EN both, APB gate on (periph.rs TimgS31 clock word).
+            b.periph.timg[0].clock_write(0x121).unwrap();
+            let t0 = 0x2058_0000u32;
+            b.write32(t0 + 0x18, 0).unwrap();
+            b.write32(t0 + 0x20, 1).unwrap(); // prescale 1 (divider 2)
+            b.write32(t0 + 0x10, 2).unwrap(); // alarm at 2 ticks
+            b.write32(t0 + 0x14, 0).unwrap();
+            // EN|INCREASE|AUTORELOAD|DIVIDER=1 (divides by 2)|ALARM_EN (timg.rs Timer::step).
+            b.write32(t0, (1 << 31) | (1 << 30) | (1 << 29) | (1 << 13) | (1 << 10)).unwrap();
+        }
+        // TG0 T0 alarm (evt 73) -> GPIO0 toggle (task 17): one toggle per alarm.
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        alarm_timer(&mut b);
+        wire(&mut b, 0, 73, 17, true);
+        // 2 ticks/alarm * divider 2 at XTAL 40 MHz = 32 cycles at 320 MHz per alarm.
+        b.periph.timg[0].advance_cpu(32, 320_000_000, 0);
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "first alarm toggled GPIO0 high");
+        b.periph.timg[0].advance_cpu(32, 320_000_000, 0);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "second alarm toggled it back");
+        // Disabled channels: ch1 wired but never enabled, and ch0 now disabled too.
+        wire(&mut b, 1, 73, 17, false);
+        b.write32(ETM + 0x08, 1).unwrap(); // CH_ENA_AD0_CLR bit 0
+        b.periph.timg[0].advance_cpu(32, 320_000_000, 0);
+        assert!(!b.etm_dispatch(), "disabled channel does not fire");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0);
+        // Systimer compare 0 (evt 77) -> GPIO0 set (task 1).
+        wire(&mut b, 2, 77, 1, true);
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "systimer compare set GPIO0");
+        // GPIO0 rising edge (evt 1) -> TG0 capture T0 (task 165).
+        wire(&mut b, 3, 1, 165, true);
+        b.periph.timg[0].advance_cpu(16, 320_000_000, 0); // two XTAL ticks = one count step
+        let count = b.periph.timg[0].timers.t[0].count;
+        assert_ne!(count, 0);
+        b.write32(crate::pads::IO_MUX_BASE, 1 << 9).unwrap(); // pin 0: GPIO input enabled
+        b.pads.set_input(0, Some(true)).unwrap();
+        b.etm_dispatch();
+        assert_eq!(b.periph.timg[0].timers.t[0].latch, count, "capture read the count of that round");
+        // Unmodelled PDMA FIFO-empty event (290) is flagged once; a modelled pair stays quiet.
+        wire(&mut b, 5, 290, 17, true);
+        assert_eq!(b.periph.etm.etm.warned >> 5 & 1, 1);
+        assert_eq!(b.periph.etm.etm.warned & 1, 0);
+    }
+
+    /// MCPWM0 events (soc_etm_source.h:91 TEZ 83, :103 OP0_TEA 95) into GPIO tasks, and
+    /// the OP-TEA -> TIMER0_SYN task (188): timer0 up-counts at pin1... period 100,
+    /// prescale 10 from XTAL 40 MHz (wrap = 1000 phase units = 8000 cycles at 320 MHz);
+    /// operator-0 compare A = 50 crosses at phase 500.
+    #[test]
+    fn etm_mcpwm_cmp_sets_and_syncs_tez_toggles() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const PWM0: u32 = crate::counters::MCPWM[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        // Clock the group from XTAL (PCR word shape: APB_CLK_EN | CLK_EN, src sel 0).
+        b.mcpwm[0].sync_clock((1 << 5) | 1, 40_000_000);
+        // Guest offsets map to model +4 (counters.rs): CFG0 period/prescale, CFG1 start.
+        b.write32(PWM0 + 0x108, 1 | (1 << 2)).unwrap(); // UPDATE_CFG: en + oper0 en
+        b.write32(PWM0 + 0x3c, 50).unwrap(); // CMPR0_A (latches: method 0 = immediate)
+        b.write32(PWM0, (99 << 8) | 9).unwrap(); // TIMER0_CFG0: period 100, prescale 10
+        b.write32(PWM0 + 4, 2 | (1 << 3)).unwrap(); // TIMER0_CFG1: up-count, start
+        wire(&mut b, 0, 95, 2); // MCPWM0 OP0 TEA -> GPIO1 set
+        wire(&mut b, 1, 83, 17); // MCPWM0 TIMER0 TEZ -> GPIO0 toggle
+        wire(&mut b, 2, 95, 188); // MCPWM0 OP0 TEA -> TIMER0 sync
+        // Half a period: compare crosses once (phase 500), sync restarts the phase.
+        b.mcpwm[0].advance(4_000, 320_000_000);
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "compare set GPIO1");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "no wrap yet");
+        // Another half period from the synced zero: compare again, still no TEZ — the
+        // sync task, not luck, kept the timer from wrapping.
+        b.mcpwm[0].advance(4_000, 320_000_000);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "sync restarted the phase: no TEZ");
+        // A full period from sync: exactly one TEZ toggle, one compare, one more sync.
+        b.mcpwm[0].advance(8_000, 320_000_000);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "one TEZ toggled GPIO0 high");
+        b.mcpwm[0].advance(8_000, 320_000_000);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "second TEZ toggled it back");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "GPIO1 stayed set");
+    }
+
+    /// MCPWM0 timer timestamps (wave 2): TEA (evt 89, soc_etm_source.h:97) / TEB (92,
+    /// :100) toggle per crossing of TIMER0_CFG2/3 actives (25/75 of period 100), the
+    /// one-shot mode-3 timer stops at the wrap (STOP evt 80, :88), TIMER0_A_UP (203,
+    /// :609) latches a TEZ-method shadow, and TZ0_OST (194)/CLR0_OST (197)/CAP0 (200)
+    /// tasks set their FH/CAP register bits. Wrap = 8000 cycles (prescale 10, XTAL).
+    #[test]
+    fn etm_mcpwm_timer_stop_tea_teb_and_up_tz_tasks() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const PWM0: u32 = crate::counters::MCPWM[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        fn fire_systimer(b: &mut S31Bus) {
+            b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD re-arm
+            b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        b.mcpwm[0].sync_clock((1 << 5) | 1, 40_000_000);
+        b.write32(PWM0 + 0x108, 1 | (1 << 2)).unwrap();
+        b.write32(PWM0, (99 << 8) | 9).unwrap(); // period 100, prescale 10
+        b.write32(PWM0 + 0x14c, 25).unwrap(); // TIMER0_CFG2 shadow A=25, immediate
+        b.write32(PWM0 + 0x150, 75).unwrap(); // TIMER0_CFG3 shadow B=75, immediate
+        b.write32(PWM0 + 4, 3 | (1 << 3)).unwrap(); // CFG1: mode 3 (stop at next TEZ), up-count
+        wire(&mut b, 0, 89, 17); // TIMER0 TEA -> GPIO0 toggle
+        wire(&mut b, 1, 92, 18); // TIMER0 TEB -> GPIO1 toggle
+        wire(&mut b, 2, 80, 19); // TIMER0 STOP -> GPIO2 toggle
+        b.mcpwm[0].advance(4_000, 320_000_000); // counter 50
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 1, "TEA crossed 25 once; TEB/STOP not yet");
+        b.mcpwm[0].advance(4_000, 320_000_000); // counter wraps and stops
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 7, "TEB crossed 75, STOP at the wrap");
+        assert_eq!(b.read32(PWM0 + 4).unwrap() & 7, 0, "one-shot mode cleared by the stop");
+        b.mcpwm[0].advance(8_000, 320_000_000);
+        assert!(!b.etm_dispatch(), "stopped timer counters nothing");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 7);
+        // TIMER0_A_UP: shadow A=10 with TEZ method does not latch until the task.
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(PWM0 + 0x14c, 10 | (1 << 16)).unwrap(); // A=10, upmethod TEZ
+        wire(&mut b, 3, 77, 203); // systimer cmp0 -> TIMER0_A_UP
+        fire_systimer(&mut b);
+        b.etm_dispatch();
+        b.write32(PWM0 + 4, 2 | (1 << 3)).unwrap(); // restart, mode 2 run-on
+        b.mcpwm[0].advance(800, 320_000_000); // counter 10
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "A_UP latched 10: TEA toggles GPIO0 back off");
+        // TZ0_OST / CLR0_OST / CAP0 tasks set their register bits on the next compare.
+        wire(&mut b, 4, 77, 194);
+        wire(&mut b, 5, 77, 197);
+        wire(&mut b, 6, 77, 200);
+        fire_systimer(&mut b);
+        b.etm_dispatch();
+        assert_ne!(b.read32(PWM0 + 0x68).unwrap() & (1 << 4), 0, "TZ_FORCE_OST toggled on");
+        assert_ne!(b.read32(PWM0 + 0x68).unwrap() & 1, 0, "TZ_CLR_OST set");
+        assert_ne!(b.read32(PWM0 + 0xec).unwrap() & (1 << 12), 0, "CAP0_SW set");
+    }
+
+    /// LEDC0 duty-change end (evt 26, soc_etm_source.h:34) toggles GPIO0 exactly once
+    /// per ended fade, and systimer-compare-driven LEDC timer PAUSE (task 66) / RESUME
+    /// (62) set/clear TIMER1_CONF.PAUSE (bit 23, ledc_reg.h:1020-1028).
+    #[test]
+    fn etm_ledc_duty_end_toggles_and_timer_pause_resume() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const LEDC0: u32 = crate::ledc::BASE[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        // Timer 1: 8-bit, divider 800, channel 1 on it; one-step gamma fade (ledc.rs shape).
+        b.write32(LEDC0 + 0xa8, 8 | (800 << 5)).unwrap();
+        b.write32(LEDC0 + 0x14, 1 | (1 << 2)).unwrap();
+        b.write32(LEDC0 + 0x14 + 8, 0).unwrap();
+        b.write32(LEDC0 + 0x100 + 4, 1).unwrap(); // GAMMA_CONF ch1: 1 range
+        b.write32(LEDC0 + 0x400 + 0x40, 1 | (19 << 1) | (1 << 11) | (1 << 21)).unwrap();
+        b.write32(LEDC0 + 0x14 + 0xc, 1 << 31).unwrap(); // CONF1 DUTY_START
+        wire(&mut b, 0, 26, 17); // LEDC0 duty-end ch1 -> GPIO0 toggle
+        // Period at an 80 MHz source is 3200 CPU cycles; 19 periods end the one-step fade.
+        assert!(b.ledc.groups[0].advance(19 * 3200, 80_000_000, 320_000_000));
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "duty end toggled GPIO0");
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "counter drained: no second toggle");
+        // Systimer compare 0 -> LEDC0 TIMER1_PAUSE (task 66), then -> TIMER1_RESUME (62).
+        wire(&mut b, 1, 77, 66);
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_ne!(b.read32(LEDC0 + 0xa8).unwrap() & (1 << 23), 0, "PAUSE set by the ETM task");
+        b.write32(ETM + 0x08, 1 << 1).unwrap(); // disable the pause channel
+        wire(&mut b, 2, 77, 62);
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // re-arm COMP0
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_eq!(b.read32(LEDC0 + 0xa8).unwrap() & (1 << 23), 0, "RESUME cleared PAUSE");
+    }
+
+    /// LEDC0 timer 1 (wave 2): TIME_OVF (evt 42, soc_etm_source.h:50), TIMER1_CMP (46,
+    /// :54) and OVF_CNT_PLS ch1 (34, :42) each toggle their pin exactly per count —
+    /// one wrap per 3200 cycles, CMP=128 crossed once per wrap, OVF_NUM 2 pulsing on
+    /// every third wrap.
+    #[test]
+    fn etm_ledc_timeovf_cmp_ovfpls_toggle() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const LEDC0: u32 = crate::ledc::BASE[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        b.write32(LEDC0 + 0xa8, 8 | (800 << 5)).unwrap(); // timer 1: 8-bit, divider 800
+        b.write32(LEDC0 + 0x14, 1 | (1 << 2) | (2 << 5) | (1 << 15)).unwrap(); // ch1: OVF_NUM 2, OVF_CNT_EN
+        b.write32(LEDC0 + 0x144, 128).unwrap(); // TIMER1_CMP
+        wire(&mut b, 0, 34, 17); // OVF_CNT_PLS ch1 -> GPIO0 toggle
+        wire(&mut b, 1, 42, 18); // TIME_OVF timer1 -> GPIO1 toggle
+        wire(&mut b, 2, 46, 19); // TIMER1_CMP -> GPIO2 toggle
+        // One period: CMP and TIME_OVF fire once each; OVF_CNT_PLS not yet (1 of 3 wraps).
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000);
+        assert!(b.etm_dispatch());
+        let out = b.read32(GPIO + 4).unwrap();
+        assert_eq!(out & 1, 0, "no ovf pulse yet");
+        assert_eq!(out & 2, 2, "one TIME_OVF toggled GPIO1");
+        assert_eq!(out & 4, 4, "one CMP toggled GPIO2");
+        // Two more periods: OVF_CNT_PLS fires on the third wrap; TIME_OVF/CMP toggle twice more.
+        b.ledc.groups[0].advance(2 * 3200, 80_000_000, 320_000_000);
+        b.etm_dispatch();
+        let out = b.read32(GPIO + 4).unwrap();
+        assert_eq!(out & 1, 1, "one OVF_CNT_PLS toggled GPIO0");
+        assert_eq!(out & 2, 2, "three TIME_OVF toggles: GPIO1 high");
+        assert_eq!(out & 4, 4, "three CMP toggles: GPIO2 high");
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 7, "counters drained: no further toggles");
+    }
+
+    /// LEDC wave-2 tasks, systimer-driven: TIMER1_CAP (38, soc_etm_source.h:444)
+    /// latches 128 at half period, SIG_OUT_DIS ch1 (42, :448) clears SIG_OUT_EN,
+    /// OVF_CNT_RST ch1 (50, :456) restarts the overflow count (pulse on the third
+    /// wrap after it, not the first), TIMER1_RES_UPDATE (26, :432) self-clears
+    /// PARA_UP. A second bus runs GAMMA_PAUSE (78)/RESUME (86)/RESTART (70) over
+    /// a three-step fade: pause holds the duty, resume steps it, restart rewinds.
+    #[test]
+    fn etm_ledc_tasks_cap_sigdis_ovfrst_gamma() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const LEDC0: u32 = crate::ledc::BASE[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        fn systimer_setup(b: &mut S31Bus) {
+            b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+            b.write32(0x2039_9000, 0x4100_0000).unwrap();
+            b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        }
+        fn fire(b: &mut S31Bus) {
+            b.write32(0x2039_9000 + 0x50, 1).unwrap();
+            b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+            b.etm_dispatch();
+        }
+        // CAP / SIG_OUT_DIS / OVF_CNT_RST / RES_UPDATE on timer 1, channel 1.
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        systimer_setup(&mut b);
+        b.write32(LEDC0 + 0xa8, 8 | (800 << 5)).unwrap();
+        b.write32(LEDC0 + 0x14, 1 | (1 << 2) | (2 << 5) | (1 << 15)).unwrap();
+        b.ledc.groups[0].advance(4800, 80_000_000, 320_000_000); // counter 128, ovf_cnt 1
+        wire(&mut b, 0, 77, 38);
+        fire(&mut b);
+        assert_eq!(b.read32(LEDC0 + 0x154).unwrap(), 128, "TIMER_CAP latched the counter");
+        wire(&mut b, 1, 77, 42);
+        fire(&mut b);
+        assert_eq!(b.read32(LEDC0 + 0x14).unwrap() & (1 << 2), 0, "SIG_OUT_DIS cleared SIG_OUT_EN");
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000); // ovf_cnt 2
+        assert_eq!(b.ledc.groups[0].etm_ovf_fires[1], 0);
+        wire(&mut b, 2, 77, 50);
+        fire(&mut b);
+        b.ledc.groups[0].advance(2 * 3200, 80_000_000, 320_000_000);
+        assert_eq!(b.ledc.groups[0].etm_ovf_fires[1], 0, "ovf count restarted by the task");
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000);
+        assert_eq!(b.ledc.groups[0].etm_ovf_fires[1], 1, "third wrap after reset pulses");
+        wire(&mut b, 3, 77, 26);
+        fire(&mut b);
+        let conf = b.read32(LEDC0 + 0xa8).unwrap();
+        assert_eq!(conf & (1 << 26), 0, "RES_UPDATE PARA_UP self-cleared");
+        assert_eq!(conf & 0x1f | (conf >> 5 & 0x3_ffff) << 5, 8 | (800 << 5), "timer params unchanged");
+
+        // GAMMA pause/resume/restart over a 3-step fade on a fresh bus.
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        systimer_setup(&mut b);
+        b.write32(LEDC0 + 0xa8, 8 | (800 << 5)).unwrap();
+        b.write32(LEDC0 + 0x14, 1 | (1 << 2)).unwrap();
+        b.write32(LEDC0 + 0x100 + 4, 1).unwrap();
+        b.write32(LEDC0 + 0x400 + 0x40, 1 | (1 << 1) | (1 << 11) | (3 << 21)).unwrap();
+        b.write32(LEDC0 + 0x14 + 0xc, 1 << 31).unwrap();
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 1 << 4, "first fade step");
+        wire(&mut b, 0, 77, 78); // GAMMA_PAUSE ch1
+        fire(&mut b);
+        b.ledc.groups[0].advance(4 * 3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 1 << 4, "gamma pause holds the duty");
+        wire(&mut b, 1, 77, 86); // GAMMA_RESUME ch1
+        fire(&mut b);
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 2 << 4, "resume steps again");
+        wire(&mut b, 2, 77, 70); // GAMMA_RESTART ch1
+        fire(&mut b);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 0, "restart rewinds to DUTY");
+        b.ledc.groups[0].advance(3 * 3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 3 << 4, "restarted fade completes");
+        assert_ne!(b.read32(LEDC0 + 0xc0).unwrap() & (1 << 5), 0, "duty-end raw bit raised");
+    }
+
+    /// PDMA-AXI: a systimer compare runs the OUT_START task (333, soc_etm_source.h:739)
+    /// on channel 0; the SHA gather it enables then raises OUT_DONE (355) and
+    /// OUT_TOTAL_EOF (361, :369) events that set/toggle GPIO exactly once.
+    #[test]
+    fn etm_axi_start_task_and_done_events() {
+        use emu_core::Bus as _;
+        use super::{AXI_DMA, SRAM_BASE};
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const SHA: u32 = crate::sha::BASE;
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        let outb = AXI_DMA + 0x138;
+        let (src, desc) = (SRAM_BASE + 0x1000, SRAM_BASE + 0x3000);
+        b.write32(desc, 1 << 31 | 1 << 30 | 128 << 12 | 128).unwrap();
+        b.write32(desc + 4, src).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.write32(crate::sha::CLOCK, 0x45).unwrap();
+        b.write32(SHA, 4).unwrap();
+        b.write32(SHA + 0xc, 1).unwrap(); // BLOCK_NUM 1 (one 128-byte block)
+        b.write32(outb + 0x44, 5).unwrap(); // PERI_SEL: SHA trigger
+        b.write32(outb + 0x24, desc).unwrap(); // LINK2 only: not started yet
+        assert_eq!(b.axi_dma.gdma.out_channel_for(5), None);
+        wire(&mut b, 0, 361, 17); // AXI OUT_TOTAL_EOF ch0 -> GPIO0 toggle
+        wire(&mut b, 1, 355, 2); // AXI OUT_DONE ch0 -> GPIO1 set
+        wire(&mut b, 2, 77, 333); // systimer cmp0 -> AXI OUT_START ch0
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_eq!(b.axi_dma.gdma.out_channel_for(5), Some(0), "start task ran the LINK");
+        b.write32(SHA + 0x1c, 1).unwrap(); // DMA_START: the gather completes
+        assert_ne!(b.read32(outb).unwrap() & 8, 0, "OUT_TOTAL_EOF latched");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "ETM has not dispatched yet");
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "TOTAL_EOF toggled GPIO0 once");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "OUT_DONE set GPIO1");
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "counters drained: no second toggle");
+    }
+
+    /// PDMA-AHB IN_DONE (280, soc_etm_source.h:288) toggles GPIO0 once per filled
+    /// descriptor, and SYSTIMER_TASK_CNT_UPD0 (356, :762) reloads unit 0 from LOAD.
+    #[test]
+    fn etm_ahb_in_done_and_systimer_cnt_upd() {
+        use emu_core::Bus as _;
+        use super::{Dma2dMem, SRAM_BASE};
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        wire(&mut b, 0, 280, 17); // AHB IN_DONE ch0 -> GPIO0 toggle
+        let (desc, dst) = (SRAM_BASE + 0x3000, SRAM_BASE + 0x4000);
+        b.write32(desc, (1 << 31) | 4).unwrap();
+        b.write32(desc + 4, dst).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.ahb_dma.gdma.inp[0].desc = desc;
+        b.ahb_dma.gdma.inp[0].running = true;
+        let mut channel = b.ahb_dma.gdma.inp[0];
+        let mut changed = false;
+        {
+            let mut mem = super::DmaBus(Dma2dMem { mem: super::UsbDma { sram: &mut b.sram, lp: &mut b.lp, ver: &mut b.code_ver }, cache: &mut b.cache });
+            assert!(channel.receive(&mut mem, &[9, 8, 7, 6], Some(4), false, S31Bus::peripheral, &mut changed));
+        }
+        b.ahb_dma.gdma.inp[0] = channel;
+        assert_eq!([b.read8(dst).unwrap(), b.read8(dst + 1).unwrap(), b.read8(dst + 2).unwrap(), b.read8(dst + 3).unwrap()], [9, 8, 7, 6]);
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "IN_DONE toggled GPIO0");
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "no second toggle");
+        // Systimer compare 0 -> CNT_UPD0: unit 0 becomes its LOAD value (0x1234).
+        wire(&mut b, 1, 77, 356);
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x10, 0x1234).unwrap(); // UNIT0_LOAD_LO
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_eq!(b.periph.systimer.st.unit[0], 0x1234, "CNT_UPD reloaded unit 0 from LOAD");
+    }
+
+    /// SARADC: each one-shot conversion step raises ADC1_DONE (254, soc_etm_source.h:262)
+    /// exactly once; ADC2_DONE (255) sets a pin; the systimer-driven SAMPLE1 task (293)
+    /// runs a conversion whose done event fires in the same dispatch, and STOP1 (295)
+    /// clears CONTINUE_MODE_EN.
+    #[test]
+    fn etm_adc_done_toggles_and_sample_stop_tasks() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const ADC: u32 = crate::analog_sensors::ADC_BASE;
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        wire(&mut b, 0, 254, 17); // ADC1_DONE -> GPIO0 toggle
+        wire(&mut b, 1, 255, 2); // ADC2_DONE -> GPIO1 set
+        // One-shot ADC1 ch0 (analog_sensors.rs bus shape): pattern + SW trigger START.
+        b.write32(ADC + 0x1c, 0).unwrap();
+        b.write32(ADC, (1 << 23) | (2 << 2) | (1 << 1)).unwrap();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "not dispatched yet");
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "one conversion, one toggle");
+        b.write32(ADC, (1 << 23) | (2 << 2) | (1 << 1)).unwrap();
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "second conversion toggles back");
+        // One-shot ADC2 ch0 sets GPIO1.
+        b.write32(ADC + 0x2c, 0).unwrap();
+        b.write32(ADC + 0x04, (1 << 23) | (2 << 2) | (1 << 1)).unwrap();
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "ADC2 done set GPIO1");
+        // Systimer compare 0 -> SAMPLE1 task: a conversion runs and its done event
+        // toggles GPIO0 in the same dispatch.
+        wire(&mut b, 2, 77, 293);
+        b.write32(ADC + 0x70, 1 << 31).unwrap(); // INT_CLR SAR1_DONE
+        assert_eq!(b.read32(ADC + 0x68).unwrap() & (1 << 31), 0);
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // COMP0_LOAD
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_ne!(b.read32(ADC + 0x68).unwrap() & (1 << 31), 0, "SAMPLE task ran a conversion");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "its done event toggled GPIO0");
+        // Systimer compare 0 -> STOP1 task clears CONTINUE_MODE_EN (bit 25).
+        b.write32(ADC, (1 << 25) | (2 << 2)).unwrap();
+        assert_ne!(b.read32(ADC).unwrap() & (1 << 25), 0);
+        b.write32(ETM + 0x08, 1 << 2).unwrap(); // disable the sample channel
+        wire(&mut b, 3, 77, 295);
+        b.write32(0x2039_9000 + 0x50, 1).unwrap(); // re-arm COMP0
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert_eq!(b.read32(ADC).unwrap() & (1 << 25), 0, "STOP cleared CONTINUE_MODE_EN");
+    }
+
+    /// SARADC starts (wave 2): ADC1_START (252, soc_etm_source.h:260) fires once per
+    /// TRIGGER_START write while ADC1_DONE (254, :262) fires per pattern step;
+    /// ADC2_START (253) sets a pin. A two-item pattern therefore toggles the START
+    /// pin once and the DONE pin twice (back off).
+    #[test]
+    fn etm_adc_start_toggles_per_write_not_per_step() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const ADC: u32 = crate::analog_sensors::ADC_BASE;
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        wire(&mut b, 0, 252, 17); // ADC1_START -> GPIO0 toggle
+        wire(&mut b, 1, 253, 2); // ADC2_START -> GPIO1 set
+        wire(&mut b, 2, 254, 19); // ADC1_DONE -> GPIO2 toggle
+        // Two-item pattern on ADC1: one START write, two conversion steps.
+        b.write32(ADC + 0x1c, 1u32 << 14).unwrap();
+        b.write32(ADC, (1 << 14) | (2 << 2) | (1 << 1)).unwrap();
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 1, "one START toggle; two DONEs toggle GPIO2 back off");
+        // A one-item START toggles both pins once.
+        b.write32(ADC + 0x1c, 0).unwrap();
+        b.write32(ADC, (2 << 2) | (1 << 1)).unwrap();
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 4, "START toggles off, DONE toggles on");
+        // ADC2 START sets GPIO1.
+        b.write32(ADC + 0x04, (2 << 2) | (1 << 1)).unwrap();
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "ADC2_START set GPIO1");
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 7, 6, "counters drained");
+    }
+
+    /// The 802.15.4 MMIO round-trip at the S31 base (`IEEE802154_REG_BASE`
+    /// 0x2010_3000): CMD_RX_START arms RX, a complete frame lands in the RX
+    /// DMA buffer with SFD+RX_DONE and the ZB_MAC source raised; CMD_TX_START
+    /// fetches the frame at DMA_TX_ADDR, queues it for the host, and TX_DONE
+    /// returns the radio to Idle. Mirrors the C6 bus MMIO test shape.
+    #[test]
+    fn ieee802154_mmio_tx_rx_at_the_s31_base() {
+        use crate::radio::*;
+        const BASE: u32 = RADIO_BASE;
+        assert_eq!(BASE, 0x2010_3000);
+        assert_eq!(crate::wifi::MAC_BASE, BASE + 0x1000, "the Wi-Fi MAC bounds the block");
+        let mut b = S31Bus::new();
+        b.write32(BASE + 0x04, CONF_AUTO_ACK_TX | CONF_AUTO_ACK_RX | 1 << 28).unwrap();
+        b.write32(BASE + 0x08, 0x0002).unwrap(); b.write32(BASE + 0x0c, 0xabcd).unwrap();
+        b.write32(BASE + 0x10, u32::from_le_bytes([0x02, 0x00, 0x00, 0xfe])).unwrap();
+        b.write32(BASE + 0x14, u32::from_le_bytes([0xff, 0x00, 0x00, 0x02])).unwrap();
+        b.write32(BASE + 0x60, 0x1fff).unwrap(); b.write32(BASE + 0x68, 0x7fff_ffff).unwrap(); b.write32(BASE + 0x78, 0x7fff_ffff).unwrap();
+        let rx_buf = SRAM_BASE + 0x1_0000;
+        b.write32(BASE + 0xe0, rx_buf).unwrap();
+        b.write32(BASE, CMD_RX_START).unwrap();
+        assert_eq!(b.radio.state, RadioState::Rx, "CMD_RX_START armed RX");
+        const BROADCAST: [u8; 19] = [0x41, 0xd8, 0x01, 0xcd, 0xab, 0xff, 0xff, 0x01, 0x01, 0x01, 0x00, 0x01, 0x74, 0x12, 0x00, 0x07, 0, 0, 0];
+        assert!(b.radio_receive(&BROADCAST, -60, 200, None), "complete frame taken");
+        assert_eq!(b.radio.state, RadioState::Idle, "RX_DONE returns to idle (no AR)");
+        let events = b.read32(BASE + 0x64).unwrap();
+        assert_eq!(events & (EVENT_RX_SFD_DONE | EVENT_RX_DONE), EVENT_RX_SFD_DONE | EVENT_RX_DONE, "EVENT_STATUS 0x64");
+        assert!(b.peripheral_irqs().zb_mac, "ZB_MAC source raised");
+        let o = (rx_buf - SRAM_BASE) as usize;
+        assert_eq!((b.sram[o], &b.sram[o + 1..o + 20], b.sram[o + 20], b.sram[o + 21]), (21, &BROADCAST[..], (-60i8) as u8, 200), "RX DMA buffer layout");
+        b.write32(BASE + 0x64, EVENT_RX_SFD_DONE | EVENT_RX_DONE).unwrap(); // W1C
+        assert!(!b.peripheral_irqs().zb_mac, "W1C drops the source");
+        // TX: [length incl. FCS][MAC frame] in SRAM, fetched at TX_START.
+        let tx_buf = SRAM_BASE + 0x2000;
+        b.write8(tx_buf, (BROADCAST.len() + 2) as u8).unwrap();
+        for (i, by) in BROADCAST.iter().enumerate() { b.write8(tx_buf + 1 + i as u32, *by).unwrap(); }
+        b.write32(BASE + 0xd0, tx_buf).unwrap();
+        b.write32(BASE, CMD_TX_START).unwrap();
+        assert_eq!(b.radio.state, RadioState::Tx);
+        assert_eq!(b.radio154_take(), vec![(11, BROADCAST.to_vec())], "fetch queued the frame");
+        for _ in 0..20_000 {
+            if b.radio.state == RadioState::Idle { break; }
+            b.radio_tick(64);
+        }
+        assert_eq!(b.radio.state, RadioState::Idle, "TX_DONE (no AR) returns to idle");
+        assert_ne!(b.read32(BASE + 0x64).unwrap() & EVENT_TX_DONE, 0);
+        // The version word sits at the S31 offset, not the C6's.
+        assert_eq!(b.read32(BASE + 0x1a0).unwrap(), MAC_DATE);
+        assert_eq!(b.read32(BASE + 0x1a0).unwrap(), 0x0250_8180);
+    }
+
+    /// A version-2 AR frame received over MMIO: the guest's generated
+    /// enhanced ACK, fetched at the notify write, goes out at the turnaround
+    /// on the configured channel — the C6 bus enhack test at S31 bases.
+    #[test]
+    fn ieee802154_mmio_guest_enhack_fetched_and_sent() {
+        use crate::radio::*;
+        const BASE: u32 = RADIO_BASE;
+        let mut b = S31Bus::new();
+        b.write32(BASE + 0x04, CONF_AUTO_ACK_TX | CONF_AUTO_ACK_RX | CONF_AUTO_ENHACK | 1 << 28).unwrap();
+        b.write32(BASE + 0x08, 0x0002).unwrap(); b.write32(BASE + 0x0c, 0xabcd).unwrap();
+        b.write32(BASE + 0xe0, SRAM_BASE + 0x1_0000).unwrap();
+        b.write32(BASE + 0x48, 3 + 5 * (15 - 11)).unwrap(); // channel 15
+        let guest = vec![0x22u8, 0x42, 0xcd, 0xab, 0x07, 0x00, 0x80, 0x3f];
+        let ack_buf = SRAM_BASE + 0x2000;
+        b.write8(ack_buf, (guest.len() + 2) as u8).unwrap();
+        for (i, by) in guest.iter().enumerate() { b.write8(ack_buf + 1 + i as u32, *by).unwrap(); }
+        b.write32(BASE, CMD_RX_START).unwrap();
+        // version-2 AR data frame to short 0x0002 on PAN 0xabcd from short 0x0007
+        let frame = [0x61u8, 0xa8, 0x42, 0xcd, 0xab, 0x02, 0x00, 0x07, 0x00, 0xaa];
+        assert!(b.radio_receive(&frame, -60, 200, None));
+        assert_eq!(b.radio.state, RadioState::TxAck);
+        assert!(b.radio154_take().is_empty(), "the ACK is not on the air yet");
+        b.write32(BASE + 0xd0, ack_buf).unwrap();
+        b.write32(BASE + ENHACK_GENERATE_DONE_NOTIFY, 1).unwrap();
+        assert_eq!(b.radio.enhack_request, None, "fetched at the notify write");
+        for _ in 0..20_000 {
+            if b.radio.events & EVENT_ACK_TX_DONE != 0 { break; }
+            b.radio_tick(64);
+        }
+        assert_ne!(b.radio.events & EVENT_ACK_TX_DONE, 0);
+        assert_eq!(b.radio154_take(), vec![(15, guest)], "the guest frame on channel 15, once");
+        assert_eq!(b.radio.ack_tx_count, 1);
+    }
+
+    /// Mounted-path proof, adapted from the S3 test to the S31 models: the
+    /// S31 eFuse has no guest burn path (programming is Prohibited), so
+    /// KEY0/CNT/SB_EN/SHA384 are seeded as a ReadImage — the same words
+    /// `BoardInputs::efuse` loads — then the XTS block carved out of
+    /// FLASH_SPI0 at 0x2050_0000+0x300 (`spi_mem_c_reg.h:6194,6207`) is driven
+    /// in LL order. Ciphertext is the espsecure AES-XTS vector for keyfile
+    /// 0x00..0x1f at 0x1000 (pinned in `esp-periph/src/flash_encrypt.rs`).
+    #[test]
+    fn xts_flash_encryption_mounts_at_flash_spi0_and_secure_boot_reads_back() {
+        const XTS: u32 = 0x2050_0000; // DR_REG_FLASH_SPI0_BASE (reg_base.h:50)
+        let mut b = S31Bus::new();
+        // Behind the MSPI clock gate: FLASH_CTRL0 APB reset (clock 0x785,
+        // bit2 set) refuses the block, counted as a refusal, state untouched.
+        b.mspi.clock_write(0x785).unwrap();
+        b.write32(XTS + 0x300, 0xdead_beef).unwrap();
+        assert!(b.refused.contains_key(&(XTS + 0x300)), "unclocked XTS write refused");
+        assert_eq!(b.read32(XTS + 0x340), Ok(0), "unclocked XTS read is refused-zero");
+        b.mspi.clock_write(0x781).unwrap();
+        assert!(!b.periph.flash_encryption_enabled() && !b.periph.secure_boot_v2_enabled());
+        assert_eq!(b.periph.xts_flash_key(), None);
+        let mut image = crate::efuse::ReadImage::blank_development();
+        image.words[2] = 1 << 21; // SPI_BOOT_CRYPT_CNT=001 at [23:21] of RD_REPEAT_DATA1
+        image.words[3] = 4; // KEY_PURPOSE_0=XTS_AES_128_KEY at [4:0] of RD_REPEAT_DATA2
+        image.words[4] = 1 << 2; // SECURE_BOOT_EN, RD_REPEAT_DATA3 bit2
+        image.words[6] = 1 << 11; // SECURE_BOOT_SHA384_EN, RD_REPEAT_DATA5 bit11
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            image.words[31 + i] = u32::from_le_bytes(*w); // KEY0 at +0xa8
+        }
+        b.periph.efuse.set_read_image(image.clone()).unwrap();
+        assert!(b.periph.flash_encryption_enabled() && b.periph.secure_boot_v2_enabled() && b.periph.secure_boot_sha384_enabled() && !b.periph.secure_boot_v1_enabled());
+        assert_eq!(b.read32(0x2071_5000 + 0x3c).unwrap() & (1 << 2), 1 << 2, "SECURE_BOOT_EN guest readback");
+        assert_eq!(b.periph.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
+        b.write32(XTS + 0x340, 1).unwrap(); // LINESIZE: 32 bytes
+        b.write32(XTS + 0x344, 0).unwrap(); // DESTINATION: flash
+        b.write32(XTS + 0x348, 0x1000).unwrap(); // PHYSICAL_ADDRESS
+        let plain: Vec<u8> = (0..32).collect();
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            b.write32(XTS + 0x300 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap();
+        }
+        assert_eq!(b.read32(XTS + 0x300), Ok(u32::from_le_bytes([0, 1, 2, 3])), "plaintext pre-trigger");
+        b.write32(XTS + 0x34c, 1).unwrap(); // TRIGGER
+        assert_eq!(b.read32(XTS + 0x358), Ok(2), "STATE RELEASE");
+        b.write32(XTS + 0x350, 1).unwrap(); // RELEASE
+        assert_eq!(b.read32(XTS + 0x358), Ok(3), "STATE USE");
+        let mut cipher = [0u8; 32];
+        for (i, slot) in cipher.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&b.read32(XTS + 0x300 + 4 * i as u32).unwrap().to_le_bytes());
+        }
+        assert_eq!(cipher.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+            "2755cc2435194803de92960f67cda56154da1a9b073f34201ae66a6aba34a2f3", "espsecure AES-XTS vector via the mount");
+        let key = b.periph.xts_flash_key().unwrap();
+        esp_periph::xts_aes_crypt(&key, 0x1000, &mut cipher, false);
+        assert_eq!(cipher.to_vec(), plain, "decrypt(encrypt(x)) == x");
+        // The rest of FLASH_SPI0 is still the MSPI model.
+        assert_eq!(b.read32(XTS + 0x178), Ok(0xfc00_0000));
+        // Even CNT parity (001 -> 011) refuses TRIGGER on the next access sync.
+        image.words[2] = 0b11 << 21;
+        b.periph.efuse.set_read_image(image).unwrap();
+        assert!(!b.periph.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
+        b.write32(XTS + 0x354, 1).unwrap(); // DESTROY
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            b.write32(XTS + 0x300 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap();
+        }
+        b.write32(XTS + 0x34c, 1).unwrap();
+        assert_eq!(b.read32(XTS + 0x358), Ok(0), "STATE stays IDLE on even parity");
+        assert_eq!(b.read32(XTS + 0x300), Ok(u32::from_le_bytes([0, 1, 2, 3])), "plaintext window unchanged");
+        // The carve-out is FLASH_SPI0 only: FLASH_SPI1 +0x300 is plain storage.
+        b.write32(0x2050_1000 + 0x300, 0xdead_beef).unwrap();
+        assert_eq!(b.read32(0x2050_1000 + 0x300), Ok(0xdead_beef));
+        assert_eq!(b.read32(XTS + 0x300), Ok(u32::from_le_bytes([0, 1, 2, 3])), "SPI1 write did not reach the XTS window");
+    }
+
+    /// KM-derived FE key through the mounts: KEY0 carries a KM_INIT_KEY
+    /// (purpose 12) block and KEY1 a direct XTS_AES_128 key, CNT odd and
+    /// FORCE_USE_KEY_MANAGER_KEY flash burned — the direct key must NOT be
+    /// selected until the KM deploys (AES mode, eFuse init key). The KM
+    /// register sequence runs at 0x2050_6000 (esp_key_mgr.c order minus its
+    /// HUK step); the deployed key and ciphertext are the IDF v6.1 HAL test
+    /// vectors (test_data_xts_aes_128, first entry at 0x160000).
+    #[test]
+    fn xts_flash_encryption_uses_km_deployed_key_when_forced() {
+        fn hx(s: &str) -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect() }
+        const XTS: u32 = 0x2050_0000;
+        const KM: u32 = 0x2050_6000;
+        let mut b = S31Bus::new();
+        b.mspi.clock_write(0x781).unwrap();
+        let mut image = crate::efuse::ReadImage::blank_development();
+        image.words[2] = (1 << 21) | (1 << 13); // CNT=001, FORCE_USE_KM flash
+        image.words[3] = 12 | (4 << 5); // KEY0=KM_INIT_KEY, KEY1=XTS_AES_128_KEY
+        let init = hx("ee8995da3c8a4383a94b255b047ef157b8e806458776ee1b4e2e55a71f25e194");
+        for (i, w) in init.as_chunks::<4>().0.iter().enumerate() { image.words[31 + i] = u32::from_le_bytes(*w); }
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() { image.words[39 + i] = u32::from_le_bytes(*w); }
+        b.periph.efuse.set_read_image(image).unwrap();
+        assert!(b.periph.flash_encryption_enabled() && b.periph.efuse.force_use_km_flash_key());
+        assert_eq!(b.periph.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>(), "direct key exists at the eFuse layer");
+        assert_eq!(b.periph.efuse.km_init_key().unwrap().to_vec(), init);
+        let plain: Vec<u8> = (1..=32).collect();
+        let drive_xts = |b: &mut S31Bus| -> Vec<u8> {
+            b.write32(XTS + 0x340, 1).unwrap(); b.write32(XTS + 0x344, 0).unwrap(); b.write32(XTS + 0x348, 0x160000).unwrap();
+            for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() { b.write32(XTS + 0x300 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap(); }
+            b.write32(XTS + 0x34c, 1).unwrap();
+            assert_eq!(b.read32(XTS + 0x358), Ok(2), "TRIGGER accepted");
+            b.write32(XTS + 0x350, 1).unwrap();
+            (0..32).map(|i| (b.read32(XTS + 0x300 + 4 * (i as u32 / 4)).unwrap() >> (8 * (i as u32 % 4))) as u8).collect()
+        };
+        // Forced KM key not yet deployed: no direct fallback, TRIGGER refused.
+        b.write32(XTS + 0x340, 1).unwrap(); b.write32(XTS + 0x348, 0x160000).unwrap();
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() { b.write32(XTS + 0x300 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap(); }
+        b.write32(XTS + 0x34c, 1).unwrap();
+        assert_eq!(b.read32(XTS + 0x358), Ok(0), "forced KM path: direct key is not used pre-deploy");
+        // KM AES deploy (eFuse init key, STATIC bit10 resets 0).
+        b.write32(KM + 0x20, 1 | 5 << 3).unwrap();
+        b.write32(KM + 0x24, 1).unwrap();
+        assert_eq!(b.read32(KM + 0x28), Ok(1), "KM LOAD");
+        for (i, w) in hx("8f963347e1a557e92a51a9be4884254e6f501c45dbb6faeb35d227913f6757d9cb55e42b1816e7ce6cf2587117762a8605e737457134caaf6007dff4d2ee3d4b").as_chunks::<4>().0.iter().enumerate() {
+            b.write32(KM + 0x100 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap();
+        }
+        for (i, w) in hx("37cf5b9e08263631d7513c330d5d03ad486ebe82cea9c8d5981124cc83f8f953").as_chunks::<4>().0.iter().enumerate() {
+            b.write32(KM + 0x140 + 4 * i as u32, u32::from_le_bytes(*w)).unwrap();
+        }
+        b.write32(KM + 0x24, 2).unwrap();
+        assert_eq!(b.read32(KM + 0x28), Ok(2), "KM GAIN");
+        assert_eq!(b.read32(KM + 0x2c), Ok(1), "RESULT success");
+        assert_eq!(b.read32(KM + 0x30).unwrap() & 4, 4, "KEY_VLD flash");
+        b.write32(KM + 0x24, 2).unwrap();
+        assert_eq!(b.read32(KM + 0x28), Ok(0), "KM IDLE");
+        assert_eq!(b.key_manager.flash_key_km().unwrap(), hx("35e46d5e695a2333f83091b9eb9617255987f7afcb9ad8c9ba7d9c2227478003"), "deployed key is the KAT k1");
+        assert_eq!(drive_xts(&mut b), hx("baa3a48f77acb596c29c76c30f0ec5f1a8444e05790ea41f720aa5a9d87ce8f5"), "IDF v6.1 XTS-AES-128 KAT ciphertext via the KM key (not the direct key)");
     }
 }

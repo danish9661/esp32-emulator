@@ -23,6 +23,16 @@ impl Soc for C3 {
     fn function_hooks(bus: &SocBus) -> &[u32] { &bus.ble.hooks }
     fn function_hook(core: &mut Cpu, bus: &mut SocBus) -> bool { crate::ble::intercept(core, bus) }
     fn reset_core(c: &mut Cpu, _i: usize) { Cpu::reset(c); }
+    fn reset_core_with_bus(c: &mut Cpu, bus: &mut SocBus, i: usize) {
+        Self::reset_core(c, i);
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP { c.waiting = true; c.irq = None; }
+    }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Deep sleep only (sleep.rs, as S3/classic): park the core on the existing idle path.
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP {
+            for core in cores { core.waiting = true; core.irq = None; }
+        }
+    }
     fn boot_core(c: &mut Cpu, entry: u32) {
         Cpu::reset(c);
         c.pc = entry;
@@ -144,7 +154,7 @@ impl esp_soc::SocBus for SocBus {
         };
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let timer = if self.uart_busy { timer.into_iter().chain(self.uart_deadline()).min() } else { timer };
-        if self.periph.i2s_rx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
+        if self.periph.i2s_rx || self.periph.i2s_tx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
@@ -199,6 +209,7 @@ impl esp_soc::SocBus for SocBus {
     }
     /// Digital peripherals re-created, SRAM kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.sleep_mode = 0;
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.reset_cause;
@@ -212,11 +223,13 @@ impl esp_soc::SocBus for SocBus {
         p.refresh_work();
         p.efuse = old.efuse;
         p.i2s0.keep_rx_input(&mut old.i2s0);
+        p.i2s0.take_capture(&mut old.i2s0);   // host TX capture is not chip state
         p.adc.analog = old.adc.analog;
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
         p.usb.rx_dropped = old.usb.rx_dropped;
+        p.rtc.ram = old.rtc.ram; p.rtc.slow_ticks = old.rtc.slow_ticks; // RTC ram (incl. WAKEUP_CAUSE) + slow clock survive reset
         p.rtc.reset_cause = cause;
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         // (Real silicon reported 4 MB on every boot; without this the emulator re-detected the
@@ -269,6 +282,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.gpio_wake(); // gated on sleep_mode inside
         self.periph.gpio.input_changes.clear();
         if let Some(ev) = &mut self.gpio_events { ev.push((self.cycles, pin, level)); }
     }
@@ -307,7 +321,9 @@ impl esp_soc::SocBus for SocBus {
         self.flush_ticks();
         Some(esp_soc::soc::attach_pcm_sources(self.periph.i2s0.pcm_bank(), self.cycles, periph::CPU_HZ))
     }
-    fn audio(&self) -> (&[i16], u32) { (&[], 44100) }
+    fn audio(&self) -> (&[i16], u32) { let a = &self.periph.i2s0; (&a.pcm, a.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.periph.i2s0.frames_out }
+    fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; }
     fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intc.map[s] == line).collect() }
 }
 

@@ -113,6 +113,15 @@ impl Soc for S31 {
             CoreState::Reset
         }
     }
+
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Deep sleep only (sleep.rs, as S3/C3/C6/C5): park the cores on the idle
+        // path, so no HP instruction retires while asleep. Light sleep keeps the
+        // poll loop `pmu_sleep_start` spins in on silicon.
+        if bus.inner.sleep_mode == crate::sleep::SLEEP_DEEP {
+            for core in cores { core.waiting = true; core.irq = None; }
+        }
+    }
 }
 
 /// Machine-facing bus: flash + Misc + cycle/IRQ bookkeeping around the existing `S31Bus`.
@@ -148,6 +157,11 @@ pub struct SocBus {
     /// Pins the GPIO matrix routes from an LEDC channel (`routed_signal` + `ledc_output`), kept
     /// at every pad write so an LEDC write re-evaluates only these.
     ledc_pins: u64,
+    /// Pad input levels sampled at the last matrix-edge step (`Pads::input_word`
+    /// banks), None until the first step establishes the baseline.
+    sampled: Option<[u32; 2]>,
+    /// Pins the GPIO matrix routes from an MCPWM generator (`mcpwm_pins` beside `ledc_pins`).
+    mcpwm_pins: u64,
     /// Device state may differ from what the last interrupt refresh saw: set at every dispatch
     /// (`select_core`) and by every access that is not plain memory or that faults; cleared by a
     /// refresh. See `memory_written`.
@@ -282,6 +296,8 @@ impl SocBus {
             board_inputs: None,
             pin_levels: !0,
             ledc_pins: 0,
+            sampled: None,
+            mcpwm_pins: 0,
         }
     }
 
@@ -358,6 +374,17 @@ impl SocBus {
         if address & !3 == TSF_LATCH { self.latch_tsf(); }
         if crate::pads::Pads::is_mmio(address) { self.deliver_pin_levels(); self.irq_dirty = true; }
         else if crate::ledc::group(address).is_some() && self.ledc_pins != 0 { self.deliver_ledc_levels(); }
+        // MCPWM PCR clock words are unmodelled storage; sync the group clock
+        // (RST_EN resets it first), and refresh routed generator pins after a
+        // compare/action write.
+        if let Some(n) = crate::counters::MCPWM_CTRL.iter().position(|&c| address & !3 == c) {
+            let ctrl = self.inner.unmodelled.get(&(address & !3)).copied().unwrap_or(0);
+            if ctrl & 2 != 0 { self.inner.mcpwm[n] = Default::default(); }
+            self.inner.mcpwm[n].sync_clock(ctrl, self.inner.clocks.rc_fast_hz());
+            self.deliver_pin_levels(); // the routed mask depends on the clock being on
+        } else if crate::counters::MCPWM.iter().any(|&b| (b..b + 0x1000).contains(&address)) && self.mcpwm_pins != 0 {
+            self.deliver_mcpwm_levels();
+        }
         self.deliver_spi();
     }
 
@@ -379,6 +406,143 @@ impl SocBus {
             let spi = if host == 2 { &mut self.inner.spi2 } else { &mut self.inner.spi3 };
             if let Some(data) = spi.dma_rx.take() { self.spi_dma_rx(host, &data); }
         }
+    }
+
+    /// LCD_CAM i80 burst delivery (`lcdcam.rs`, mirroring the S3 `dma_lcd_i80_step`
+    /// including its DMA topping on the AXI-GDMA trigger LCD0=0): emit each pending
+    /// command byte once (DC=0, before any data byte of this step), top the FIFO
+    /// from the trigger-0 OUT channel (`S31Bus::lcd_dma_top`), then clock FIFO
+    /// bytes out as data (DC=1) via the board's `lcd_i80` hook at the panel
+    /// cadence: bytes due from `lcd_acc` and the panel geometry leave in
+    /// 512-byte batches, at most `due` per batch. Caller gates on the i80
+    /// running state, so an idle LCD costs a couple of flag reads per tick.
+    fn lcdcam_i80_step(&mut self, cycles: u64) {
+        while self.inner.periph.lcdcam.lcd_cmd_sent < self.inner.periph.lcdcam.lcd_cmds.len() {
+            let sent = self.inner.periph.lcdcam.lcd_cmd_sent;
+            let byte = self.inner.periph.lcdcam.lcd_cmds[sent];
+            self.inner.periph.lcdcam.lcd_cmd_sent += 1;
+            self.board.lcd_i80(byte, false);
+        }
+        self.inner.periph.lcdcam.lcd_cmd_phase = false;
+        let (ha, va, bpp, frame_cycles) = self.inner.periph.lcdcam.lcd_geometry();
+        let frame_bytes = (ha * va * bpp) as usize;
+        if frame_bytes == 0 {
+            return;
+        }
+        self.inner.periph.lcdcam.lcd_acc += cycles;
+        let due = (self.inner.periph.lcdcam.lcd_acc as u128 * frame_bytes as u128 / frame_cycles.max(1) as u128) as usize;
+        if due < 512 {
+            return;
+        }
+        self.inner.periph.lcdcam.lcd_acc = 0;
+        // Top the FIFO up from DMA so that it holds `due` + lookahead bytes, as RGB.
+        const FIFO_BYTES: usize = 17 * 2;
+        let want = (due + FIFO_BYTES).saturating_sub(self.inner.periph.lcdcam.lcd_fifo.len());
+        if self.inner.lcd_dma_top(want) { self.irq_dirty = true; }
+        let n = due.min(self.inner.periph.lcdcam.lcd_fifo.len());
+        for _ in 0..n {
+            let b = self.inner.periph.lcdcam.lcd_fifo.pop_front().unwrap();
+            self.board.lcd_i80(b, true);
+        }
+    }
+
+    /// LCD_CAM RGB output (`lcdcam.rs`, mirroring the S3 RGB branch of
+    /// `dma_lcd_step` including its trigger-0 DMA topping): top the FIFO up
+    /// from DMA, consume `due` FIFO bytes at the panel cadence into the line
+    /// buffer, publish each completed frame to the board via `lcd_frame`, and
+    /// raise LCD_VSYNC (INT_RAW bit 0) per frame.
+    fn lcdcam_rgb_step(&mut self, cycles: u64) {
+        let (ha, va, bpp, frame_cycles) = self.inner.periph.lcdcam.lcd_geometry();
+        let frame_bytes = (ha * va * bpp) as usize;
+        if frame_bytes == 0 {
+            return;
+        }
+        self.inner.periph.lcdcam.lcd_acc += cycles;
+        let due = (self.inner.periph.lcdcam.lcd_acc as u128 * frame_bytes as u128 / frame_cycles.max(1) as u128) as usize;
+        if due < 512 {
+            return;
+        }
+        self.inner.periph.lcdcam.lcd_acc = 0;
+        // Top the FIFO up from DMA so that it holds `due` + lookahead bytes, as i80.
+        const FIFO_BYTES: usize = 17 * 2;
+        let want = (due + FIFO_BYTES).saturating_sub(self.inner.periph.lcdcam.lcd_fifo.len());
+        if self.inner.lcd_dma_top(want) { self.irq_dirty = true; }
+        let n = due.min(self.inner.periph.lcdcam.lcd_fifo.len());
+        for _ in 0..n {
+            let b = self.inner.periph.lcdcam.lcd_fifo.pop_front().unwrap();
+            self.inner.periph.lcdcam.lcd_line.push(b);
+        }
+        while self.inner.periph.lcdcam.lcd_line.len() >= frame_bytes {
+            let frame = std::mem::take(&mut self.inner.periph.lcdcam.lcd_line);
+            self.board.lcd_frame(ha, va, &frame[..frame_bytes]);
+            if frame.len() > frame_bytes {
+                self.inner.periph.lcdcam.lcd_line.extend_from_slice(&frame[frame_bytes..]);
+            }
+            self.inner.periph.lcdcam.lcd_frames += 1;
+            self.inner.periph.lcdcam.int_raw |= 1; // LCD_VSYNC_INT
+            self.irq_dirty = true;
+        }
+    }
+
+    /// DVP camera delivery (`lcdcam.rs`, mirroring the S3 `dma_cam_step`):
+    /// sensor VSYNC precedes capture, so the driver can arm GDMA during
+    /// blanking. On each frame period (`frame_due`) the board's next frame is
+    /// staged and CAM_VSYNC (INT_RAW bit 2) raised; while running, the staged
+    /// frame scatters into the AXI-GDMA IN channel of trigger 0 (CAM0,
+    /// gdma_channel.h:27,59) at the DVP cadence (5% blanking, then half a
+    /// period of active pixels). Field semantics are the S3-identical S31
+    /// positions: BIT_ORDER (CAM_CTRL bit 6, lcd_cam_reg.h:114-118),
+    /// VS_EOF_EN (bit 8, :129-133), REC_DATA_BYTELEN[15:0] (CAM_CTRL1,
+    /// :170-173, encoded length - 1), 2BYTE_EN (bit 24, :198-201) and
+    /// VH_DE_MODE_EN (bit 28, :226-230, unsupported orderings drop the frame).
+    /// Caller gates on `cam_clock_active`, so an idle camera costs one flag
+    /// read per tick and the board is never queried while untouched.
+    fn cam_step(&mut self, cycles: u64) {
+        if !self.inner.periph.lcdcam.cam_clock_active() { return; }
+        let before = self.inner.periph.lcdcam.acc;
+        if self.inner.periph.lcdcam.frame_due(cycles) {
+            if self.inner.periph.lcdcam.cam_ctrl & (1 << 8) != 0 {
+                if let Some(ch) = self.inner.axi_dma.gdma.in_channel_for(0) {
+                    if self.inner.camera_dma_in(ch, &[], None, true) { self.irq_dirty = true; }
+                }
+            }
+            let frame = if self.inner.periph.lcdcam.cam_active() { self.board.camera_frame().map(|(_, _, f)| f) } else { None };
+            let cam = &mut self.inner.periph.lcdcam;
+            cam.set_cam_frame(frame);
+            cam.frame_dropped = false;
+            if cam.cam_frame().is_some() {
+                cam.int_raw |= 1 << 2; // CAM_VSYNC_INT
+                cam.frames += 1;
+                self.irq_dirty = true;
+            }
+            return;
+        }
+        if !self.inner.periph.lcdcam.running() { return; }
+        let Some(frame) = self.inner.periph.lcdcam.cam_frame().cloned() else { return };
+        let (cam_ctrl, cam_ctrl1, frame_cycles, frame_start, acc) = {
+            let cam = &self.inner.periph.lcdcam;
+            (cam.cam_ctrl, cam.cam_ctrl1, cam.frame_cycles, cam.frame_start, cam.acc)
+        };
+        // Approximate DVP: 5% blanking, then half a period of active pixels.
+        let position = |phase: u64| ((phase.saturating_sub(frame_start.saturating_add(frame_cycles / 20)) as u128 * frame.len() as u128 * 2) / frame_cycles.max(1) as u128).min(frame.len() as u128) as usize;
+        let end = position(acc);
+        // `before` is monotonic in `acc` (frame_due only wraps on the early
+        // return above), so start already cannot exceed end.
+        let start = position(before).min(end);
+        if start == end { return; }
+        let ch = self.inner.axi_dma.gdma.in_channel_for(0);
+        if cam_ctrl1 & ((1 << 24) | (1 << 28)) != 0 || ch.is_none() {
+            let cam = &mut self.inner.periph.lcdcam;
+            if !cam.frame_dropped { cam.dropped += 1; cam.frame_dropped = true; }
+            return;
+        }
+        let eof = (cam_ctrl & (1 << 8) == 0).then_some((cam_ctrl1 & 0xffff) + 1);
+        let reversed;
+        let bytes = if cam_ctrl & (1 << 6) != 0 {
+            reversed = frame[start..end].iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
+            &reversed[..]
+        } else { &frame[start..end] };
+        if self.inner.camera_dma_in(ch.unwrap(), bytes, eof, false) { self.irq_dirty = true; }
     }
 
     /// MISO bytes of a DMA-receiving GP-SPI transfer into its AXI-GDMA IN channel (SPI2 trigger 1,
@@ -485,10 +649,70 @@ impl SocBus {
         self.inner.unmodelled.insert(TSF_LATCH + 0x10, (us >> 32) as u32);
     }
 
+    /// The pads' sampled input levels (both banks); a bank that cannot be
+    /// sampled (contention/unresolved) keeps its previous word, so it yields
+    /// no edges this step.
+    fn sampled_words(&self) -> [u32; 2] {
+        let prev = self.sampled.unwrap_or([0; 2]);
+        std::array::from_fn(|bank| self.inner.pads.input_word(bank).unwrap_or(prev[bank]))
+    }
+    /// Replay pad-input changes since the last tick into the PCNT matrix
+    /// inputs, in pin order, each edge seeing the other pins as of its replay
+    /// point (the C6 matrix drain's contract, at tick granularity).
+    fn matrix_edges_step(&mut self) {
+        let now = self.sampled_words();
+        let Some(prev) = self.sampled else { self.sampled = Some(now); return };
+        let mut at = prev;
+        for pin in 0..62usize {
+            let (bank, bit) = (pin / 32, 1u32 << (pin % 32));
+            if prev[bank] & bit == now[bank] & bit { continue; }
+            at[bank] = (at[bank] & !bit) | (now[bank] & bit);
+            if self.inner.pcnt_edge(pin as u8, now[bank] & bit != 0, &at) { self.irq_dirty = true; }
+        }
+        self.sampled = Some(now);
+    }
+    /// The level an MCPWM generator puts on its matrix output, in the S31
+    /// LEDC convention (soc.rs `ledc_output`): a shared-model duty (counters
+    /// `output`) above zero reads high, zero reads low; the waveform itself is
+    /// not modelled. None for other signals.
+    fn mcpwm_output(&self, signal: u32, invert: bool) -> Option<bool> {
+        let (inst, ch) = crate::counters::mcpwm_channel(signal)?;
+        self.inner.mcpwm[inst].output(ch, invert).map(|(_, duty)| duty > 0)
+    }
+    fn mcpwm_levels(&self, mut levels: u64) -> u64 {
+        let mut pins = self.mcpwm_pins;
+        while pins != 0 {
+            let pin = pins.trailing_zeros() as usize; pins &= pins - 1;
+            let Some((signal, invert)) = self.inner.pads.routed_signal(pin) else { continue };
+            let Some(level) = self.mcpwm_output(signal, invert) else { continue };
+            if level { levels |= 1 << pin; } else { levels &= !(1u64 << pin); }
+        }
+        levels
+    }
+    /// After an MCPWM write or tick: only the MCPWM-routed pins can change.
+    fn deliver_mcpwm_levels(&mut self) { self.apply_pin_levels(self.mcpwm_levels(self.ledc_levels(self.pin_levels))); }
+    /// Every routed pin of a completed RMT transmitter receives its frame
+    /// (mirrored strips), through the matrix output invert when set.
+    fn deliver_rmt_frames(&mut self) {
+        for (ch, bits) in std::mem::take(&mut self.inner.rmt.done) {
+            for pin in 0..62usize {
+                let Some((signal, invert)) = self.inner.pads.routed_signal(pin) else { continue };
+                if signal != crate::counters::RMT_SIG0 + ch as u32 { continue; }
+                if invert {
+                    let flipped: Vec<bool> = bits.iter().map(|b| !b).collect();
+                    self.board.rmt_frame(pin as u8, &flipped);
+                } else {
+                    self.board.rmt_frame(pin as u8, &bits);
+                }
+            }
+        }
+        self.irq_dirty = true;
+    }
     fn deliver_pin_levels(&mut self) {
         let levels = self.inner.pads.board_levels(self.board.pull_downs());
         self.ledc_pins = (0..62).filter(|&p| self.inner.pads.routed_signal(p).is_some_and(|(s, _)| self.ledc_output(s).is_some())).fold(0, |m, p| m | 1 << p);
-        self.apply_pin_levels(self.ledc_levels(levels));
+        self.mcpwm_pins = (0..62).filter(|&p| self.inner.pads.routed_signal(p).is_some_and(|(s, inv)| self.mcpwm_output(s, inv).is_some())).fold(0, |m, p| m | 1 << p);
+        self.apply_pin_levels(self.mcpwm_levels(self.ledc_levels(levels)));
     }
     /// After an LEDC write: only the LEDC-routed pins can change (`ledc_pins`).
     fn deliver_ledc_levels(&mut self) { self.apply_pin_levels(self.ledc_levels(self.pin_levels)); }
@@ -574,7 +798,11 @@ impl SocBus {
         // Machine consumes `sw_reset`. Soft reboot (esp_restart → esp_cpu_reset →
         // LP_AONCLKRST_HPCOREn_SW_RESET) must report RESET_REASON_CPU_SW (0x0c),
         // matching silicon — not POWERON.
-        if self.inner.reset.request.is_some() {
+        if self.inner.deep_wake {
+            self.inner.deep_wake = false;
+            self.reset_cause = 5; // RESET_REASON_CORE_DEEP_SLEEP (sleep.rs)
+            self.sw_reset = true;
+        } else if self.inner.reset.request.is_some() {
             self.reset_cause = esp_periph::RST_SW_CPU;
             self.sw_reset = true;
         } else if self.inner.power.reset_request.is_some() {
@@ -641,6 +869,29 @@ impl esp_soc::SocBus for SocBus {
         self.inner.wifi_mac.link.set_tap(tap);
         Ok(())
     }
+    fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
+        self.inner.wifi_mac.link.set_relay(enabled);
+        self.inner.emac.relay = enabled;
+        Ok(())
+    }
+    fn take_ethernet_frames(&mut self) -> Vec<Vec<u8>> {
+        // One host seam for both relay sources, as on classic: Wi-Fi station
+        // frames, plus GMAC TX frames (`eth.rs`).
+        let mut frames = self.inner.wifi_mac.link.take_relay_frames();
+        frames.extend(self.inner.emac.take_tx());
+        frames
+    }
+    fn receive_ethernet_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        // A running GMAC RX DMA takes the frame itself; otherwise the Wi-Fi relay
+        // path keeps its existing behaviour and errors.
+        if self.inner.emac.rx_armed_pub() {
+            if self.inner.emac.push_rx(frame) {
+                return Ok(());
+            }
+            return Err("Ethernet receive queue full or frame outside 14..=1518 bytes".into());
+        }
+        self.inner.wifi_mac.link.receive_relay_frame(frame)
+    }
     fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
         self.inner.wifi_mac.link.add_ap(cfg, &self.debug)
     }
@@ -668,6 +919,45 @@ impl esp_soc::SocBus for SocBus {
         self.inner.wifi_mac.link.set_radius_client(Some(client))
     }
     fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.inner.wifi_mac.link.set_nat(nat, local_ntp) }
+    // ESP-NOW rides the same StationLink queues as the classic ESP32's
+    // (`esp32/src/soc.rs`): action frames the guest sends land in
+    // `espnow_tx`, host frames queue into `espnow_rx` for the RX ring.
+    fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> { self.inner.wifi_mac.link.take_espnow_frames() }
+    fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.inner.wifi_mac.link.receive_espnow_frame(frame)
+    }
+    // Bluetooth host side, by way of the shared session (`ble.rs`), the C6 mount's
+    // overrides modulo its guest hooks: the S31 has no guest transport hook
+    // wired yet, so enabling only arms the session (see `ble.rs`).
+    fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> {
+        self.inner.ble.enable(elf.by_name.contains_key("esp_bt_controller_init"))
+    }
+    fn ble_enabled(&self) -> bool { self.inner.ble.enabled }
+    fn ble_pending_commands(&self) -> usize { self.inner.ble.session.pending_commands() }
+    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.inner.ble.command(command, self.cycles) }
+    fn ble_keep_log(&mut self) { self.inner.ble.lines.keep(); }
+    fn ble_log_take(&mut self) -> Option<String> { self.inner.ble.lines.take() }
+    fn ble_att_claim(&mut self) { self.inner.ble.session.claim_att(); }
+    fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.inner.ble.session.deliver_att(deliver) }
+    fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.inner.ble.set_nearby(list, self.cycles) }
+    fn ble_hci_forward(&mut self, enabled: bool) -> Result<(), String> {
+        if !self.inner.ble.enabled { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
+        if enabled { self.inner.ble.session.forward_hci(); } else { self.inner.ble.session.stop_forwarding(); }
+        Ok(())
+    }
+    fn ble_hci_forward_mode(&mut self, mode: u32) -> Result<(), String> {
+        if !self.inner.ble.enabled { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
+        match mode {
+            0 => self.inner.ble.session.stop_forwarding(),
+            1 | 2 => self.inner.ble.session.forward_hci_mode(mode - 1),
+            _ => return Err(format!("BLE HCI forwarding mode {mode} is not supported")),
+        }
+        Ok(())
+    }
+    fn ble_hci_forwarding(&self) -> bool { self.inner.ble.session.is_forwarding() }
+    fn ble_hci_take(&mut self) -> Vec<Vec<u8>> { self.inner.ble.session.take_hci() }
+    fn ble_hci_rx_push(&mut self, packet: &[u8]) -> Result<(), String> { self.inner.ble.session.push_hci(packet) }
+    fn ble_hci_rx_fragments(&self) -> u64 { self.inner.ble.session.hci_rx_fragments() }
     /// The host on the other end of the high-speed USB-OTG port (DR_REG_USB_OTGHS_BASE).
     fn attach_usb_host(&mut self, timing: esp_periph::usb_otg::UsbTiming) -> Result<(), String> {
         let now = self.cycles;
@@ -771,6 +1061,9 @@ impl esp_soc::SocBus for SocBus {
         inner.spi2.log = self.inner.spi2.log;
         // Publish the cause the ROM reads (HPCOREn_RESET_CAUSE[6:1]).
         inner.interrupts.reset_cause = [cause << 1; 2];
+        // The deep-sleep wakeup cause survives the reboot it triggered: STATUS0
+        // is carried across (sleep.rs), as firmware reads it via WAKEUP_CAUSE.
+        inner.power.policy.set_wakeup_cause(self.inner.power.policy.wakeup_cause());
         // Non-volatile across a chip reset: NOR contents (with guest writes), mask ROM, PCB.
         let nor = self.inner.cache.take_flash();
         if !nor.is_empty() { self.flash = nor; }
@@ -784,6 +1077,11 @@ impl esp_soc::SocBus for SocBus {
         for (i, old) in inner.i2s.iter_mut().zip(self.inner.i2s.iter_mut()) { i.take_capture(old); }
         // The virtual AP is outside the chip: it survives the reset, as on the C6 (surviving_reboot).
         inner.wifi_mac.link = std::mem::take(&mut self.inner.wifi_mac.link).surviving_reboot();
+        // The Bluetooth mount survives like the C6 mount's hooks: the host's
+        // `--ble` stays armed, the session's links end (`Ble::reset`).
+        { let mut ble = std::mem::take(&mut self.inner.ble); let cycles = self.cycles; ble.reset(cycles); inner.ble = ble; }
+        // The Ethernet relay selection is host-side too (classic EMAC reset keeps it).
+        inner.emac.relay = self.inner.emac.relay;
         self.inner = inner;
         self.timed = 0;
         self.board.guest_reset(self.board_ns, cause);    // the board's clock here is emulated ns
@@ -872,8 +1170,8 @@ impl esp_soc::SocBus for SocBus {
     }
 
     fn gpio_state(&self, pin: u8) -> Option<GpioState> {
-        let _ = pin;
-        None
+        let (output, enable, pull_up, pull_down) = self.inner.pads.programmed_state(pin as usize)?;
+        Some(GpioState::new(output, enable, pull_up, pull_down))
     }
 
     fn observe_gpio(&mut self, on: bool) {
@@ -1105,6 +1403,10 @@ impl Bus for SocBus {
             for i in &mut self.inner.i2c { if i.is_active() { esp_periph::Device::tick(i, ticks); } }
             self.irq_dirty = true;
         }
+        if self.inner.adc.timer_on() { self.inner.adc.tick(u64::from(cycles)); self.irq_dirty = true; }
+        // DIGI words queued by this tick (or an earlier START pass) move into SRAM in the
+        // same round when a trigger-0 LP-GDMA IN channel runs (empty FIFO: one length test).
+        if self.inner.adc.digi_fifo_len() != 0 { self.inner.adc_dma_step(); }
         if self.inner.spi2.dma_tx_pending.is_some() || self.inner.spi3.dma_tx_pending.is_some() { self.deliver_spi(); }
         for n in 0..2 {
             if self.inner.i2s[n].poll_active() {
@@ -1114,6 +1416,12 @@ impl Bus for SocBus {
             }
         }
         if self.timed != 0 { self.advance_timed(u64::from(cycles)); }
+        if self.inner.mcpwm.iter().any(|m| m.clock_on()) {
+            let before: [bool; 4] = std::array::from_fn(|n| self.inner.mcpwm[n].irq());
+            for m in &mut self.inner.mcpwm { m.advance(u64::from(cycles), hz); }
+            if std::array::from_fn(|n| self.inner.mcpwm[n].irq()) != before { self.irq_dirty = true; }
+            if self.mcpwm_pins != 0 { self.deliver_mcpwm_levels(); }
+        }
         // Emulated time for the board (TE), in nanoseconds.
         let t = u128::from(cycles) * 1_000_000_000 + u128::from(self.board_ns_frac);
         self.board_ns += (t / u128::from(hz)) as u64; self.board_ns_frac = (t % u128::from(hz)) as u64;
@@ -1123,6 +1431,25 @@ impl Bus for SocBus {
             for e in edges { let _ = self.inner.pads.set_input(usize::from(e.pin), Some(e.level)); }
             self.irq_dirty = true;
         }
+        // Matrix input edges (PCNT pulse/control, sampled here because `Pads`
+        // keeps no input-change queue): once firmware routes a FUNC_IN_SEL_CFG,
+        // each tick compares the pads' sampled input levels with the last
+        // tick's and replays every change in pin order.
+        if self.inner.matrix_in { self.matrix_edges_step(); }
+        // RMT: RX channels sample their routed matrix inputs over the ticks
+        // about to advance (the C6 bus seam); TX completions go to the board
+        // pins the matrix routes them to.
+        if self.inner.rmt.is_running() || self.inner.rmt.rx_active() {
+            if self.inner.rmt.rx_active() {
+                let sampled = self.sampled_words();
+                let levels = std::array::from_fn(|i| crate::counters::route_level(&self.inner.unmodelled, crate::counters::RMT_SIG0 + i as u32, &sampled).map(|(_, l)| l));
+                self.inner.rmt.set_rx_levels(levels);
+            }
+            let before = self.inner.rmt.irq();
+            self.inner.rmt.tick(u64::from(cycles));
+            if self.inner.rmt.irq() != before { self.irq_dirty = true; }
+            if !self.inner.rmt.done.is_empty() { self.deliver_rmt_frames(); }
+        }
         // USB Serial/JTAG: the attached host's SOF. IDF's connection monitor clears SOF_INT_RAW on
         // every FreeRTOS tick and stops console output once it has seen none for 3 ms.
         esp_periph::Device::tick(&mut self.inner.periph.usb, u64::from(cycles));
@@ -1131,11 +1458,55 @@ impl Bus for SocBus {
         // Machine time drives the RTC domains (timer + calibration) that were formerly opt-in:
         // TIMG0 RTC_CALI counter both count from the modeled source rates.
         self.inner.rtc_timer.advance_cpu_cycles(cycles as u64, hz, self.inner.clocks.rtc_slow_hz());
+        if self.inner.sleep_mode != 0 { self.inner.timer_wake(); } // sleep.rs: no HP wake while awake
+        // The LP core runs on the device time this tick just delivered (alarms
+        // latched above are visible to it; anything it raises reaches the HP
+        // cores through the irq_dirty check at the end of the tick).
+        self.inner.pump_lp(u64::from(cycles));
         self.inner.check_psram_fetch();
         let source = self.inner.clocks.calibration_hz(self.inner.rtc_calibration.source());
         let group = self.inner.periph.timg[0].wdt.clock_read();
         self.inner.rtc_calibration.advance_cpu(cycles as u64, hz, source, group);
         self.wifi_step();
+        // The Bluetooth session's paced completions (BR/EDR paging and inquiry,
+        // `ble.rs`) fire on the machine clock, as its deadlines are counted.
+        if self.inner.ble.enabled { self.inner.ble.advance_to(self.cycles); }
+        // The 802.15.4 radio's air-time countdowns (gated inside: an idle
+        // radio is not ticked at all).
+        self.inner.radio_tick(u64::from(cycles));
+        // GMAC descriptor walks, only while its clock gate is on and a DMA
+        // direction runs (one opmode read otherwise, as the timed set gates LEDC).
+        if self.inner.emac.clock_on() && self.inner.emac.active() {
+            let before = self.inner.emac.irq();
+            self.inner.eth_step();
+            if before != self.inner.emac.irq() {
+                self.irq_dirty = true;
+            }
+        }
+        // ETM: fire this round's timer/systimer/GPIO events at the tasks wired to
+        // them (the C6 `etm_dispatch` placement). A task may start a stopped timer,
+        // so renew the timed set afterwards.
+        if self.inner.periph.etm.any_enabled() {
+            if self.inner.etm_dispatch() {
+                self.irq_dirty = true;
+            }
+            // A start task may have begun a stopped timer (`changed` only reports
+            // GPIO output moves), so refresh the timed set whenever ETM ran.
+            self.renew_timed();
+        }
+        // DVP camera frames scatter into guest buffers (see `cam_step`); gated
+        // on the cached clock+select+run enable so an idle camera is one read.
+        if self.inner.periph.lcdcam.clock_on() && self.inner.periph.lcdcam.cam_clock_active() {
+            self.cam_step(u64::from(cycles));
+        }
+        // LCD_CAM i80 bursts / RGB frames clock out to the board (see
+        // `lcdcam_i80_step` / `lcdcam_rgb_step`); gated on the running state so an
+        // idle LCD costs nothing per round.
+        if self.inner.periph.lcdcam.clock_on() && self.inner.periph.lcdcam.lcd_i80_running() {
+            self.lcdcam_i80_step(u64::from(cycles));
+        } else if self.inner.periph.lcdcam.clock_on() && self.inner.periph.lcdcam.lcd_running() {
+            self.lcdcam_rgb_step(u64::from(cycles));
+        }
         self.poll_chip_reset();
         // Non-zero only when an interrupt line may have moved (emu_core Bus::tick): every other
         // change sets `irq_dirty`, which the machine checks too. Returning 1 unconditionally made
@@ -1188,6 +1559,52 @@ mod tests {
         assert!(b.irq_dirty, "a device store still ends the dispatch");
     }
 
+    #[test]
+    fn deep_sleep_wake_reboots_with_cause_5_and_status0_survives() {
+        use emu_core::Bus as _;
+        const PMU: u32 = 0x2070_4000;
+        const RTCT: u32 = 0x2080_0000;
+        let mut m = machine([0; 6], 1 << 20);
+        let b = &mut m.bus;
+        b.write32(RTCT, 100).unwrap();
+        b.write32(RTCT + 4, 1 << 31).unwrap(); // TAR0_EN
+        b.write32(PMU + 0x158, 1 << 13).unwrap(); // CNTL2 RTC_TIMER
+        b.write32(0x2070_004c, 1).unwrap(); // LP_STORE8: deep
+        b.write32(PMU + 0x150, 1 << 31).unwrap(); // CNTL0.SLEEP_REQ
+        assert_eq!(b.inner.sleep_mode, crate::sleep::SLEEP_DEEP);
+        // Deep-parked: the machine's peripheral event holds the cores idle.
+        S31::peripheral_event(b, &mut m.cores);
+        assert!(m.cores.iter().all(|c| c.waiting && c.irq.is_none()), "no HP work while deep");
+        // Alarm crosses, timer wake fires, the next tick latches cause 5.
+        b.inner.rtc_timer.advance(200);
+        b.inner.timer_wake();
+        assert!(b.inner.deep_wake);
+        emu_core::Bus::tick(b, 1);
+        assert!(b.sw_reset && b.reset_cause == 5);
+        assert_eq!(esp_soc::SocBus::reboot(b, [0; 6]), 5);
+        assert_eq!(b.inner.sleep_mode, 0);
+        assert_eq!(b.read32(PMU + 0x170).unwrap(), 1 << 13, "WAKEUP_CAUSE survives deep reboot");
+        assert_eq!(b.read32(crate::interrupts::RESET_CAUSE0).unwrap(), 5 << 1);
+    }
+
+    #[test]
+    fn espnow_host_seam_delegates_to_the_s31_link_queues() {
+        // The SocBus ESP-NOW host seam (classic shape): frames the guest
+        // sends drain through `take_espnow_frames`, host frames queue
+        // through `receive_espnow_frame` onto the same link.
+        let mut m = machine([0; 6], 1 << 20);
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[0x10, 0x00, 0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        m.bus.inner.wifi_mac.link.station_tx(&frame, 0);
+        assert_eq!(m.bus.take_espnow_frames(), vec![frame.clone()]);
+        assert!(m.bus.take_espnow_frames().is_empty());
+        m.bus.receive_espnow_frame(&frame).unwrap();
+        assert_eq!(m.bus.inner.wifi_mac.link.next_rx(1_000_000, false), Some(frame));
+        assert!(m.bus.receive_espnow_frame(&[0xd0, 0x00]).is_err(), "short frame refused by the link");
+    }
     #[test]
     fn machine_constructs_loads_sram_and_steps() {
         let mut m = machine([0; 6], 1 << 20);
@@ -1266,6 +1683,133 @@ mod tests {
         assert!(pin(&bus));
         bus.write32(GPIO_BASE + 0xaf4 + 8 * 4, 126 | 1 << 9).unwrap(); // OUT_INV_SEL
         assert!(!pin(&bus));
+    }
+
+    /// A board that records the RMT frames delivered to it.
+    type RmtFrames = std::sync::Arc<std::sync::Mutex<Vec<(u8, Vec<bool>)>>>;
+    struct RmtBoard(RmtFrames);
+    impl esp_soc::BoardModel for RmtBoard {
+        fn name(&self) -> &'static str { "rmt-test" }
+        fn rmt_frame(&mut self, pin: u8, bits: &[bool]) { self.0.lock().unwrap().push((pin, bits.to_vec())); }
+    }
+
+    /// RMT TX channel 0 symbols {35 high,15 low} then {15 high,35 low} decode
+    /// to bits [1,0] at the board pin the matrix routes RMT_SIG_OUT0 (246) to,
+    /// with TX_END on source 22.
+    #[test]
+    fn rmt_tx_frame_reaches_the_routed_board_pin() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        bus.board = Box::new(RmtBoard(frames.clone()));
+        let rmt = crate::counters::RMT;
+        bus.write32(IO_MUX_BASE + 5 * 4, 0x1200).unwrap();
+        bus.write32(GPIO_BASE + 0x38, 1 << 5).unwrap();
+        bus.write32(GPIO_BASE + 0xaf4 + 5 * 4, crate::counters::RMT_SIG0).unwrap();
+        bus.write32(rmt + 0x800, (15 << 16) | 0x8000 | 35).unwrap(); // 35 high, 15 low: bit 1
+        bus.write32(rmt + 0x804, (35 << 16) | 0x8000 | 15).unwrap(); // 15 high, 35 low: bit 0
+        bus.write32(rmt + 0x78, 1).unwrap();                         // INT_ENA TX_END CH0
+        bus.write32(rmt + 0x20, 1 << 16 | 1).unwrap();               // CH0: one block, TX_START
+        bus.tick(2000);
+        assert_eq!(*frames.lock().unwrap(), [(5, vec![true, false])]);
+        assert_eq!(bus.read32(rmt + 0x70).unwrap() & 1, 1, "INT_RAW TX_END_CH0");
+        assert!(bus.inner.peripheral_irqs().sources().contains(&(crate::counters::RMT_SOURCE, true)));
+    }
+
+    /// RMT RX channel 0 (hardware CH4) on GPIO6 through the matrix
+    /// (RMT_SIG_IN0_IDX 246): an idle-high baseline, a 3-tick low pulse and a
+    /// 2-tick high pulse pack one symbol at the idle timeout, with RX_END.
+    #[test]
+    fn rmt_rx_pulse_packs_a_symbol_and_ends() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let rmt = crate::counters::RMT;
+        // One RMT tick is cpu_per_apb (320/80) * div 1 = 4 CPU cycles here.
+        bus.write32(IO_MUX_BASE + 6 * 4, 0x200).unwrap(); // GPIO6 input enabled
+        bus.write32(GPIO_BASE + 0x2f4 + 4 * crate::counters::RMT_SIG0, 6 | 1 << 9).unwrap();
+        bus.write32(rmt + 0x30, 1 << 24 | 10 << 8 | 1).unwrap(); // CH4: 1 block, idle thres 10, div 1
+        bus.write32(rmt + 0x78, 1 << 16).unwrap();               // INT_ENA RX_END_CH0
+        bus.write32(rmt + 0x34, 1 << 3 | 1).unwrap();            // MEM_OWNER HW, RX_EN
+        let feed = |bus: &mut SocBus, level: bool, ticks: u32| {
+            bus.inner.pads.set_input(6, Some(level)).unwrap();
+            bus.tick(4 * ticks);
+        };
+        feed(&mut bus, true, 2);
+        feed(&mut bus, false, 3);
+        feed(&mut bus, true, 2);
+        assert_eq!(bus.inner.rmt.int_raw & (1 << 16), 0, "not yet idle-timed-out");
+        feed(&mut bus, true, 8);
+        assert_eq!(bus.inner.rmt.mem[esp_periph::rmt::RX_MEM_BASE], 3 | (10 << 16) | (1 << 31), "low 3, high timed out at 10");
+        assert_ne!(bus.inner.rmt.int_raw & (1 << 16), 0, "RX_END");
+        assert!(bus.inner.peripheral_irqs().sources().contains(&(crate::counters::RMT_SOURCE, true)));
+    }
+
+    /// PCNT0 unit 0 channel 0 on GPIO8 through the matrix (FUNC_IN_SEL_CFG for
+    /// PCNT0_SIG_CH0_IN0_IDX 141, gpio_sig_map.h:291): falling edges increment
+    /// (NEG_MODE 1), the third reaches H_LIM 3, clears the count and raises
+    /// the unit interrupt on source 114.
+    #[test]
+    fn pcnt_counts_matrix_pulses_to_the_high_limit() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let pcnt0 = crate::counters::PCNT[0];
+        bus.write32(IO_MUX_BASE + 8 * 4, 0x200).unwrap(); // GPIO8 input enabled
+        bus.write32(GPIO_BASE + 0x2f4 + 4 * 141, 8 | 1 << 9).unwrap();
+        bus.write32(pcnt0, (1 << 16) | (1 << 12)).unwrap(); // U0 CH0 NEG_MODE inc, H_LIM_EN
+        bus.write32(pcnt0 + 8, 3).unwrap();                  // U0_CONF2: H_LIM 3
+        bus.write32(pcnt0 + 0x58, 1).unwrap();               // INT_ENA U0
+        bus.inner.pads.set_input(8, Some(true)).unwrap();
+        bus.tick(16);
+        for fall in 1..=3u32 {
+            bus.inner.pads.set_input(8, Some(false)).unwrap();
+            bus.tick(16);
+            if fall < 3 {
+                assert_eq!(bus.read32(pcnt0 + 0x40), Ok(fall), "count after {fall} pulses");
+                assert!(!bus.inner.pcnt[0].irq());
+            }
+            bus.inner.pads.set_input(8, Some(true)).unwrap();
+            bus.tick(16);
+        }
+        assert_eq!(bus.read32(pcnt0 + 0x40), Ok(0), "H_LIM clears the count");
+        assert_eq!(bus.read32(pcnt0 + 0x50), Ok(1), "INT_RAW U0");
+        assert_eq!(bus.read32(pcnt0 + 0x60), Ok(1 << 5), "STATUS H_LIM_LAT");
+        assert!(bus.inner.peripheral_irqs().sources().contains(&(crate::counters::PCNT_SOURCE[0], true)));
+        bus.write32(pcnt0 + 0x5c, 1).unwrap();
+        assert!(!bus.inner.pcnt[0].irq(), "INT_CLR clears");
+    }
+
+    /// MCPWM0 timer 0 (prescale 159, period 19999) from PLL_F160M with
+    /// operator 0 generator A comparing at 1500: the duty is 0 until the
+    /// first wrap latches the compare, then 1500/20000 (4915/65535) at 50 Hz,
+    /// the routed pin follows, and the compare interrupt (source 14) rises.
+    #[test]
+    fn mcpwm_compare_latches_at_wrap_and_drives_the_pin() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let pwm = crate::counters::MCPWM[0];
+        assert_eq!(bus.inner.mcpwm[0].output(0, false), None, "unclocked");
+        bus.write32(crate::counters::MCPWM_CTRL[0], 1 | 1 << 5 | 2 << 3).unwrap(); // APB+CLK_EN, PLL_F160M
+        assert!(bus.inner.mcpwm[0].clock_on());
+        bus.write32(pwm, 159 | 19999 << 8).unwrap();        // TIMER0_CFG0
+        bus.write32(pwm + 4, 2 | 1 << 3).unwrap();          // TIMER0_CFG1: start up-count, MOD up
+        bus.write32(pwm + 0x38, 1).unwrap();                // GEN0_STMP_CFG: cmpA update on TEZ
+        bus.write32(pwm + 0x3c, 1500).unwrap();             // GEN0_TSTMP_A
+        bus.write32(pwm + 0x4c, 2 | 1 << 4).unwrap();       // GEN0_A: empty set, cmpA clear->high ticks
+        bus.write32(pwm + 0x10c, 1 << 15).unwrap();         // INT_ENA: operator0 cmpA
+        assert_eq!(bus.inner.mcpwm[0].output(0, false), Some((50.0, 0)), "compare not latched yet");
+        // Route PWM0_CH0_A (signal 89) to GPIO4 and switch its clock on first.
+        bus.write32(IO_MUX_BASE + 4 * 4, 0x1200).unwrap();
+        bus.write32(GPIO_BASE + 0x38, 1 << 4).unwrap();
+        bus.write32(GPIO_BASE + 0xaf4 + 4 * 4, 89).unwrap();
+        assert_eq!(bus.pin_levels >> 4 & 1, 0, "duty 0: pin low");
+        bus.tick(6_400_000); // one period: 160 * 20000 source cycles at 160 MHz
+        assert_eq!(bus.inner.mcpwm[0].output(0, false), Some((50.0, 4915)), "compare latched at the wrap");
+        assert_ne!(bus.pin_levels >> 4 & 1, 0, "duty above zero: pin high");
+        assert!(bus.inner.peripheral_irqs().sources().contains(&(crate::counters::MCPWM_SOURCE[0], true)));
     }
 
     /// A duty change started with a byte store runs on the machine's rounds: it bounds the idle
@@ -1383,6 +1927,35 @@ mod tests {
         bus.write32(GPIO_BASE + 0x14, 1 << (60 - 32)).unwrap();
         send(&mut bus, 0x32, 0x2c, &[0x12, 0x34]);
         assert_eq!(bus.board.display().unwrap().3, 0, "an unpowered panel lost its RAM");
+    }
+
+    /// TIMER_EN-paced DIGI conversions drain into the LP-AHB-GDMA IN chain on trigger 0
+    /// in the tick that queued them: 4 words fill the SUC_EOF descriptor (IN_DONE|SUC_EOF).
+    #[test]
+    fn digi_timer_words_drain_to_lp_gdma_in_the_same_tick() {
+        use emu_core::Bus;
+        use esp_periph::AnalogSource;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let (desc, buf) = (bus::SRAM_BASE + 0x1000, bus::SRAM_BASE + 0x1100);
+        bus.write32(desc, (1 << 31) | (1 << 30) | 16).unwrap();
+        bus.write32(desc + 4, buf).unwrap();
+        bus.write32(desc + 8, 0).unwrap();
+        let c = &mut bus.inner.lp_dma.gdma.inp[0];
+        (c.peri_sel, c.conf1, c.desc, c.running) = (0, 1 << 12, desc, true); // ADC0 trigger 0, CHECK_OWNER
+        bus.inner.adc.analog.set(42, AnalogSource::Const(3.3)); // ADC1 ch0
+        let adc = crate::analog_sensors::ADC_BASE;
+        bus.write32(adc + 0x1c, 0).unwrap(); // item0: ch0
+        bus.write32(adc, 1 << 25).unwrap(); // CONTINUE on, PATT_LEN 0, no START pass
+        bus.write32(adc + 0x08, (1 << 24) | (2 << 12)).unwrap(); // CTRL2 TIMER_EN, TARGET 2
+        bus.tick(8); // 4 paced conversions, drained by the tick's adc_dma_step
+        for i in 0..4 {
+            assert_eq!(bus.read32(buf + 4 * i).unwrap(), 0xfff, "word {i} timed DIGI conversion in SRAM");
+        }
+        let c = &bus.inner.lp_dma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF");
+        assert_eq!(c.eof_desc, desc);
+        assert!(!c.running, "the chain ends at the null link");
+        assert_eq!(bus.inner.adc.digi_fifo_len(), 0, "the FIFO drained");
     }
 
     /// MISO by DMA fills the AXI-GDMA IN chain of SPI2's trigger 1; only the descriptor holding the

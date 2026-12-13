@@ -20,8 +20,11 @@ pub fn symbol_bit(sym: u32) -> bool {
     ws2812_bit!(d0, l0, d1, l1)
 }
 
-// ------------------------------------------------------------------ RMT (TX channels 0-3) — enough for WS2812 via the legacy driver
+// ------------------------------------------------------------------ RMT (TX channels 0-3, RX channels 4-7 on the S3 map) — enough for WS2812 via the legacy driver
 pub const RMT_MEM_WORDS: usize = 48;
+/// First word of the RX half of the shared RAM window: TX channels own words 0..192,
+/// RX channels 4-7 own 192..384 (S3 rmt_reg.h:285 SOC_RMT_MEM_WORDS_PER_CHANNEL=48).
+pub const RX_MEM_BASE: usize = RMT_MEM_WORDS * 4;
 /// Longest transmission handed to the board: 4096 WS2812 pixels, the S3's RMT DMA limit
 /// (`esp32s3/src/bus/dma.rs`). A wrap-mode or DMA stream with no end marker never completes, so
 /// capture stops one bit past the limit to keep host memory bounded. A longer transmission still
@@ -39,14 +42,40 @@ pub struct RmtTxCh {
     pub acc_cycles: i64,
     pub bits: Vec<bool>,
 }
+/// One S3 RX channel (hardware 4-7, index 0-3 here). Registers are stored in S3 layout:
+/// CONF0 div_cnt [7:0], idle_thres [22:8], mem_size [27:24] (esp32s3/register/soc/rmt_reg.h:593-615);
+/// CONF1 rx_en bit0, mem_wr_rst bit1, apb_mem_rst bit2, mem_owner bit3, rx_filter_en bit4,
+/// rx_filter_thres [12:5] (glitch pulses narrower than thres are absorbed into
+/// the surrounding half), mem_rx_wrap_en bit13 (rmt_reg.h:639-708).
+/// `cur` is the level of the half being timed; the baseline level sampled at enable is
+/// discarded at the first edge, so the idle line before a frame is not recorded.
+#[derive(Clone, Default)]
+pub struct RmtRxCh {
+    pub conf0: u32, pub conf1: u32, pub rx_lim: u32, pub carrier_rm: u32,
+    pub running: bool, pub wr: usize, pub apb_rd: usize,
+    acc: u64, idle: u64, dur: u64, cur: Option<bool>, seen: bool, phase: u8, since_lim: u32, full: bool, cand: u64,
+}
+/// Pack one elapsed half into its symbol word: duration [14:0], level bit15, then
+/// duration [30:16], level bit31. Durations saturate at 15 bits.
+fn rx_pack(mem: &mut [u32], base: usize, wr: usize, phase: u8, dur: u64, level: bool) {
+    let Some(slot) = mem.get_mut(base + wr) else { return };
+    let d = dur.min(0x7fff) as u32;
+    if phase == 0 { *slot = d | ((level as u32) << 15); } else { *slot |= (d << 16) | ((level as u32) << 31); }
+}
 pub struct Rmt {
     pub ch: [RmtTxCh; 4],
+    /// RX channels 4-7 (index 0-3); their symbols are packed into `mem[RX_MEM_BASE..]`.
+    pub rx: [RmtRxCh; 4],
+    /// Latest pin level per RX channel fed by the SoC level seam; `None` = unrouted,
+    /// no sampling progress (an unmounted bus simply never feeds these).
+    rx_levels: [Option<bool>; 4],
     pub mem: [u32; RMT_MEM_WORDS * 8],
     pub int_raw: u32, pub int_ena: u32, pub sys_conf: u32,
     ram: RegRam,
     /// completed transmissions: (channel, bits)
     pub done: Vec<(usize, Vec<bool>)>,
     pub tx_count: u64,
+    pub rx_count: u64,
     /// S3 TX3 DMA symbols staged at MMIO boundaries; allocated on first use. It takes the
     /// slot of the former `i64` clock ratio (now a `u8` after `running`), so `Rmt` keeps its layout.
     dma_fifo: Option<Box<DmaQueue>>,
@@ -54,17 +83,32 @@ pub struct Rmt {
     cpu_per_apb: u8,
 }
 impl Rmt {
-    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0 } }
+    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), rx: Default::default(), rx_levels: [None; 4], mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0, rx_count: 0 } }
     pub fn is_running(&self) -> bool { self.running != 0 }
+    /// Any RX channel enabled (its bit shares the TX `running` mask at bit 4+n).
+    pub fn rx_active(&self) -> bool { self.rx.iter().any(|c| c.running) }
+    /// Feed the current routed-pin level per RX channel (index 0 = hardware channel 4).
+    /// SoC buses call this before `tick`; model tests may use `tick_with_rx_levels`.
+    pub fn set_rx_levels(&mut self, levels: [Option<bool>; 4]) { self.rx_levels = levels; }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     pub fn read(&self, off: u32) -> u32 {
         match off {
             // TX_START / MEM_RD_RST / APB_MEM_RST / TX_STOP / AFIFO_RST / CONF_UPDATE are self-clearing command bits: they read as 0
             0x20..=0x2c => { let c = &self.ch[((off - 0x20) / 4) as usize]; c.conf0 & !(1 << 0) & !(1 << 1) & !(1 << 2) & !(1 << 7) & !(1 << 23) & !(1 << 24) }
             0x50..=0x5c => { let n = ((off - 0x50) / 4) as usize; let c = &self.ch[n]; ((c.wr as u32 + (n as u32) * 48) << 11) | ((c.mem_empty as u32) << 25) | if c.running { 2 << 22 } else { 0 } }
+            // RX DATA (S3 CH4DATA 0x10, rmt_reg.h:62-72) is read-only; guests normally read the
+            // RAM window. This peeks the APB cursor word (the inherent read takes &self).
+            0x10..=0x1c => { let n = ((off - 0x10) / 4) as usize; let c = &self.rx[n]; self.mem.get(RX_MEM_BASE + n * RMT_MEM_WORDS + c.apb_rd).copied().unwrap_or(0) }
+            // RX CONF0/CONF1 pairs at 0x30/0x34 .. 0x48/0x4c (rmt_reg.h:593,639); CONF1 strobes read 0.
+            0x30..=0x4c => { let n = ((off - 0x30) / 8) as usize; if (off - 0x30).is_multiple_of(8) { self.rx[n].conf0 } else { self.rx[n].conf1 & !((1 << 1) | (1 << 2) | (1 << 14) | (1 << 15)) } }
+            // RX STATUS (rmt_reg.h:1245-1289): mem_waddr_ex [9:0] (global), apb_mem_raddr [20:11],
+            // state [24:22] (3 = receive, cf. classic rmt_reg.h:1029-1031), owner_err bit25, mem_full bit26.
+            0x60..=0x6c => { let n = ((off - 0x60) / 4) as usize; let c = &self.rx[n]; let base = (RX_MEM_BASE + n * RMT_MEM_WORDS) as u32; let alloc = ((((c.conf0 >> 24) & 0xf).max(1) as usize) * RMT_MEM_WORDS).min(self.mem.len() - RX_MEM_BASE - n * RMT_MEM_WORDS); (base + c.wr.min(alloc) as u32) | ((base + c.apb_rd.min(alloc) as u32) << 11) | if c.running { 3 << 22 } else { 0 } | if c.running && c.conf1 & (1 << 3) == 0 { 1 << 25 } else { 0 } | ((c.full as u32) << 26) }
             0x70 => self.int_raw, 0x74 => self.int_raw & self.int_ena, 0x78 => self.int_ena,
             0x80..=0x8c => self.ch[((off - 0x80) / 4) as usize].carrier,
+            0x90..=0x9c => self.rx[((off - 0x90) / 4) as usize].carrier_rm,
             0xa0..=0xac => self.ch[((off - 0xa0) / 4) as usize].tx_lim,
+            0xb0..=0xbc => self.rx[((off - 0xb0) / 4) as usize].rx_lim,
             0xc0 => self.sys_conf, 0xcc => 0x2101271,
             0x800..=0xbfc => self.mem[((off - 0x800) / 4) as usize],
             _ => self.ram.read(off),
@@ -86,14 +130,112 @@ impl Rmt {
             0x78 => self.int_ena = v, 0x7c => self.int_raw &= !v,
             0x80..=0x8c => self.ch[((off - 0x80) / 4) as usize].carrier = v,
             0xa0..=0xac => { let c = &mut self.ch[((off - 0xa0) / 4) as usize]; c.tx_lim = v & !(1 << 20); if v & (1 << 20) != 0 { c.loop_count = 0; } },
+            0x10..=0x1c => {} // RX DATA is read-only (rmt_reg.h:66)
+            0x30..=0x4c => self.rx_conf_write(off, v),
+            0x90..=0x9c => self.rx[((off - 0x90) / 4) as usize].carrier_rm = v,
+            // RX_LIM [8:0] (rmt_reg.h:2649-2656); 0 disables the limit end.
+            0xb0..=0xbc => { let c = &mut self.rx[((off - 0xb0) / 4) as usize]; c.rx_lim = v & 0x1ff; },
             0xc0 => self.sys_conf = v,
             0x800..=0xbfc => self.mem[((off - 0x800) / 4) as usize] = v,
             _ => self.ram.write(off, v),
         }
     }
-    /// Advance transmitters by CPU cycles; symbols are consumed at their programmed duration.
+    /// RX CONF0/CONF1 write (S3 rmt_reg.h:593-708). RX_EN (CONF1 bit0) starts reception
+    /// fresh; clearing it stops without RX_END. MEM_WR_RST/APB_MEM_RST (bits1-2) rewind
+    /// the hardware/APB cursors. Reception proceeds even when MEM_OWNER (bit3) is 0;
+    /// STATUS then raises the owner-error bit (rmt_reg.h:1268-1274).
+    fn rx_conf_write(&mut self, off: u32, v: u32) {
+        let n = ((off - 0x30) / 8) as usize;
+        if (off - 0x30).is_multiple_of(8) { self.rx[n].conf0 = v; return; }
+        let c = &mut self.rx[n];
+        c.conf1 = v & !((1 << 1) | (1 << 2) | (1 << 14) | (1 << 15));
+        if v & (1 << 1) != 0 { c.wr = 0; c.phase = 0; c.dur = 0; c.cur = None; c.seen = false; c.idle = 0; c.since_lim = 0; }
+        if v & (1 << 2) != 0 { c.apb_rd = 0; c.wr = 0; c.phase = 0; c.dur = 0; c.cur = None; c.seen = false; c.idle = 0; c.since_lim = 0; }
+        if v & 1 != 0 && !c.running {
+            c.running = true; c.wr = 0; c.apb_rd = 0; c.phase = 0; c.dur = 0; c.cur = None; c.seen = false; c.idle = 0; c.acc = 0; c.since_lim = 0; c.full = false;
+            self.running |= 1 << (4 + n);
+        } else if v & 1 == 0 && c.running {
+            c.running = false;
+            self.running &= !(1 << (4 + n));
+        }
+    }
+    /// Advance transmitters and receivers by CPU cycles; symbols are consumed at their
+    /// programmed duration, RX halves are timed from the fed pin levels.
     pub fn tick(&mut self, cycles: u64) {
-        self.tick_tx::<false>(cycles);
+        self.tick_all::<false>(cycles);
+    }
+    /// Feed one level snapshot per RX channel, then advance everything (model-test seam).
+    pub fn tick_with_rx_levels(&mut self, cycles: u64, levels: [Option<bool>; 4]) {
+        self.set_rx_levels(levels);
+        self.tick_all::<false>(cycles);
+    }
+    fn tick_all<const DMA: bool>(&mut self, cycles: u64) {
+        self.tick_tx::<DMA>(cycles);
+        self.tick_rx(cycles);
+    }
+    /// Sample RX pins: the level held over this call is one snapshot, so at most one
+    /// edge per channel is seen and whole RMT ticks are added in bulk — O(channels)
+    /// compares per call, no per-tick loop, no allocation. Ends: idle_thres ticks
+    /// without an edge (pack the final half, rmt_reg.h:601-608), rx_lim symbols without
+    /// wrap (RX_THR + RX_END, rmt_reg.h:1618-1649,2649-2656), or a full memory block
+    /// (RX_END + RX_ERR, rmt_reg.h:1590-1617). With wrap, rx_lim is only the RX_THR
+    /// threshold and the block wraps (rmt_reg.h:687-694).
+    fn tick_rx(&mut self, cycles: u64) {
+        for n in 0..4 {
+            if !self.rx[n].running { continue; }
+            let Some(level) = self.rx_levels[n] else { continue };
+            let conf0 = self.rx[n].conf0;
+            let step = u64::from(self.cpu_per_apb) * u64::from((conf0 & 0xff).max(1));
+            let base = RX_MEM_BASE + n * RMT_MEM_WORDS;
+            let alloc = ((((conf0 >> 24) & 0xf).max(1) as usize) * RMT_MEM_WORDS).min(self.mem.len() - base);
+            let thres = ((conf0 >> 8) & 0x7fff) as u64;
+            let lim = self.rx[n].rx_lim as usize;
+            let wrap = self.rx[n].conf1 & (1 << 13) != 0;
+            let whole = { let c = &mut self.rx[n]; c.acc += cycles; let w = c.acc / step; c.acc %= step; w };
+            if whole == 0 { continue; }
+            let (mut cur, mut dur, mut idle, mut seen, mut phase, mut wr, mut since_lim, mut cand) = { let c = &self.rx[n]; (c.cur, c.dur, c.idle, c.seen, c.phase, c.wr, c.since_lim, c.cand) };
+            let mut finished: Option<bool> = None; // Some(full)
+            match cur {
+                None => { cur = Some(level); dur = whole; idle = whole; }
+                Some(prev) if prev == level => { dur += whole; idle += whole; cand = 0; }
+                Some(prev) => {
+                    let filt = self.rx[n].conf1 & (1 << 4) != 0;
+                    let fthres = ((self.rx[n].conf1 >> 5) & 0xff) as u64;
+                    if filt && cand + whole < fthres {
+                        // Glitch pulse narrower than the filter threshold: absorb
+                        // it into the current half; the accepted level never changed.
+                        cand += whole; dur += whole; idle += whole;
+                    } else {
+                    cand = 0;
+                    if seen {
+                        rx_pack(&mut self.mem, base, wr, phase, dur, prev);
+                        if phase == 1 {
+                            phase = 0; wr += 1; since_lim += 1;
+                            if wrap {
+                                if wr >= alloc { wr = 0; }
+                                if lim != 0 && (since_lim as usize) >= lim { self.int_raw |= 1 << (24 + n); since_lim = 0; }
+                            } else if lim != 0 && wr >= lim { self.int_raw |= 1 << (24 + n); finished = Some(false); }
+                            else if wr >= alloc { finished = Some(true); }
+                        } else { phase = 1; }
+                    }
+                    if finished.is_none() { seen = true; cur = Some(level); dur = whole; idle = whole; }
+                    }
+                }
+            }
+            if finished.is_none() && thres != 0 && idle >= thres {
+                if seen { rx_pack(&mut self.mem, base, wr, phase, dur, cur.unwrap()); if phase == 1 { wr += 1; } }
+                finished = Some(false);
+            }
+            if let Some(full) = finished {
+                self.running &= !(1 << (4 + n));
+                self.int_raw |= 1 << (16 + n);
+                if full { self.int_raw |= 1 << (20 + n); }
+                self.rx_count += 1;
+            }
+            let c = &mut self.rx[n];
+            c.cur = cur; c.dur = dur; c.idle = idle; c.seen = seen; c.phase = phase; c.wr = wr; c.since_lim = since_lim; c.cand = cand;
+            if let Some(full) = finished { c.running = false; c.full = full; c.conf1 &= !1; }
+        }
     }
     #[inline(always)]
     fn tick_tx<const DMA: bool>(&mut self, cycles: u64) {
@@ -211,7 +353,7 @@ impl RmtDma {
     }
     /// Out of line like `Rmt::tick`, so the SoC tick loop keeps one call per round.
     #[inline(never)]
-    pub fn tick(&mut self, cycles: u64) { self.0.tick_tx::<true>(cycles); }
+    pub fn tick(&mut self, cycles: u64) { self.0.tick_all::<true>(cycles); }
 }
 impl Device for RmtDma {
     fn read(&mut self, off: u32) -> u32 { self.0.read(off) }
@@ -311,5 +453,96 @@ mod dma_tests {
             assert_eq!(r.tx_count, 1);
             assert_eq!(r.done.first().map(|(_, b)| b.len()), delivered.then_some(bits));
         }
+    }
+}
+
+#[cfg(test)]
+mod rx_tests {
+    use super::*;
+    // 160 MHz CPU = 2 cycles per APB tick; RX divider 1, so 2 CPU cycles = 1 RMT tick.
+    fn rx_model(thres: u32, lim: u32) -> Rmt {
+        let mut r = Rmt::new(160_000_000);
+        r.write(0x30, (1 << 24) | (thres << 8) | 1); // CH4: 1 block, idle thres, div 1
+        r.write(0xb0, lim);                          // CH4 RX_LIM
+        r.write(0x34, (1 << 3) | 1);                 // MEM_OWNER=HW, RX_EN
+        r
+    }
+    fn feed(r: &mut Rmt, level: bool, ticks: u64) { r.tick_with_rx_levels(ticks * 2, [Some(level), None, None, None]); }
+    #[test]
+    fn idle_high_low_high_idle_timeout_packs_symbol_and_raises_rx_end() {
+        let mut r = rx_model(10, 0);
+        r.write(0x78, 1 << 16); // RX_END ena
+        feed(&mut r, true, 2);  // idle-high baseline, discarded at the first edge
+        feed(&mut r, false, 3); // low pulse
+        feed(&mut r, true, 2);  // high pulse closes the low half
+        assert_eq!(r.int_raw, 0);
+        feed(&mut r, true, 8); // idle reaches the threshold of 10 from the last edge
+        assert_eq!(r.mem[RX_MEM_BASE], 3 | (10 << 16) | (1 << 31), "low 3, high timed out at 10");
+        assert_eq!(r.int_raw, 1 << 16);
+        assert!(r.irq());
+        assert_eq!(r.rx_count, 1);
+        assert!(!r.rx[0].running && r.read(0x34) & 1 == 0, "RX_EN cleared at the end");
+        assert_eq!(r.read(0x60) & 0x3ff, RX_MEM_BASE as u32 + 1, "STATUS waddr past one word");
+        assert_eq!(r.read(0x60) >> 22 & 7, 0, "state idle");
+        feed(&mut r, false, 5);
+        assert_eq!(r.mem[RX_MEM_BASE + 1], 0, "stopped channel records nothing more");
+    }
+    #[test]
+    fn idle_threshold_edge_and_unfed_levels_make_no_progress() {
+        let mut r = rx_model(5, 0);
+        r.tick_with_rx_levels(1000, [None, None, None, None]);
+        assert!(r.rx[0].running && r.int_raw == 0, "no level fed: no spurious end");
+        feed(&mut r, true, 4);
+        assert_eq!(r.int_raw, 0);
+        feed(&mut r, true, 1);
+        assert_eq!(r.int_raw, 1 << 16, "the fifth idle tick ends reception");
+        assert_eq!(r.rx[0].wr, 0, "no edge, no symbols");
+        assert_eq!(r.mem[RX_MEM_BASE], 0);
+    }
+    #[test]
+    fn rx_lim_truncates_and_raises_thr_and_end() {
+        let mut r = rx_model(1000, 1);
+        feed(&mut r, true, 1);
+        feed(&mut r, false, 3);
+        feed(&mut r, true, 2);
+        assert_eq!(r.int_raw, 0, "one half is not yet a symbol");
+        feed(&mut r, false, 4); // closing the high half completes symbol 0 = the limit
+        assert_eq!(r.mem[RX_MEM_BASE], 3 | (2 << 16) | (1 << 31));
+        assert_eq!(r.int_raw, (1 << 24) | (1 << 16), "RX_THR and RX_END");
+        assert!(!r.rx[0].running);
+        feed(&mut r, true, 10);
+        assert_eq!(r.rx[0].wr, 1);
+    }
+    #[test]
+    fn stop_clears_without_rx_end_and_restart_rewinds() {
+        let mut r = rx_model(1000, 0);
+        feed(&mut r, true, 1);
+        feed(&mut r, false, 3);
+        r.write(0x34, 1 << 3); // RX_EN cleared
+        assert!(!r.rx_active() && !r.is_running());
+        feed(&mut r, true, 9);
+        assert_eq!(r.int_raw, 0);
+        assert_eq!(r.mem[RX_MEM_BASE], 0, "the open low half was never closed");
+        r.write(0x34, (1 << 3) | 1); // restart
+        assert!(r.rx[0].running && r.rx[0].wr == 0);
+        feed(&mut r, false, 2); // baseline, discarded at the first edge
+        feed(&mut r, true, 3);
+        feed(&mut r, false, 2); // closes the high half (3)
+        feed(&mut r, true, 2);  // closes the low half (2), completing word 0
+        assert_eq!(r.mem[RX_MEM_BASE], 3 | (1 << 15) | (2 << 16));
+    }
+
+    #[test]
+    fn rx_glitch_filter_absorbs_pulses_narrower_than_thres() {
+        let mut r = rx_model(30, 0);
+        r.write(0x34, (1 << 3) | (1 << 4) | (5 << 5) | 1); // owner HW, filter en, thres 5, RX_EN
+        r.write(0x78, 1 << 16); // RX_END ena
+        feed(&mut r, true, 2);  // baseline, discarded at first edge
+        feed(&mut r, false, 10); // low 10: first real half
+        feed(&mut r, true, 2);   // glitch high 2 < 5: absorbed into low
+        feed(&mut r, false, 10); // low continues: total low 22
+        feed(&mut r, true, 30);  // real edge + idle timeout at 30
+        assert_eq!(r.mem[RX_MEM_BASE], 22 | (30 << 16) | (1 << 31), "glitch absorbed into the low half");
+        assert_eq!(r.int_raw, 1 << 16);
     }
 }

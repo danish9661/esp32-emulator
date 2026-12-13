@@ -49,6 +49,15 @@ const H4_ACL: u8 = 2;
 const H4_HEADER: usize = 1;
 const ACL_HEADER: usize = 4;
 const PB_CONTINUE: u8 = 0x10;
+/// Guest CPU cycles from HCI Inquiry to its result event (~1 ms at 240 MHz):
+/// model pacing on the controller's `advance_to` cycle model, mirroring how
+/// LE reports wait for an `advance_to`, not radio/inquiry timing validation.
+pub const INQUIRY_RESULT_DELAY: u64 = 240_000;
+/// Guest CPU cycles from HCI Create Connection to its Connection Complete
+/// (~1 ms at 240 MHz, the same model-pacing pattern as inquiry): Command
+/// Status is immediate and the completion waits for `advance_to` to reach
+/// the due cycle. Model pacing, not radio/paging timing validation.
+pub const PAGING_DELAY: u64 = 240_000;
 
 /// Opt-in external controller: guest H4 packets go to `tx` for the page instead of the
 /// built-in controller, and H4 packets the page puts in `rx` are delivered to the guest.
@@ -104,8 +113,17 @@ impl HciController for ForwardingController {
         self.local.clear();
         if let Some(controller) = &mut self.answers { controller.reset(); }
     }
-    fn advance_to(&mut self, _cycles: u64) {}
-    fn next_deadline(&self) -> Option<u64> { None }
+    fn advance_to(&mut self, cycles: u64) {
+        // Forward the cycle model to the compat answers controller so its
+        // paced events (e.g. the BR/EDR inquiry result) fire; plain mode has none.
+        if let Some(controller) = &mut self.answers {
+            controller.advance_to(cycles);
+            while let Some(reply) = controller.pop_packet() { self.local.push_back(reply); }
+        }
+    }
+    fn next_deadline(&self) -> Option<u64> {
+        self.answers.as_ref().and_then(|c| c.next_deadline())
+    }
 }
 
 /// Put back the flash bytes a controller adapter patched (VHCI on classic/S3/C3, NimBLE on C6).
@@ -143,6 +161,8 @@ pub enum LinkEvent {
     Reset,
     /// ACL payload arrived on this connection handle: (handle, CID, payload).
     Data(u16, u16, Vec<u8>),
+    /// SCO payload the guest sent on this connection handle: (handle, payload).
+    Sco(u16, Vec<u8>),
     Invalid(LinkError),
     Unsupported(u16),
 }
@@ -151,6 +171,7 @@ pub enum LinkError {
     AclLength,
     AclContinuation,
     L2capLength,
+    ScoLength,
 }
 pub enum LinkAction {
     Connect,
@@ -160,6 +181,9 @@ pub enum LinkAction {
     Advertisement(Vec<u8>, bool),
     /// ACL payload for this connection handle: (handle, CID, payload).
     Data(u16, u16, Vec<u8>),
+    /// SCO payload for this connection handle: (handle, payload). The
+    /// controller delivers it to the guest as an H4 type-3 packet.
+    Sco(u16, Vec<u8>),
     /// A device around the station (`peer::Nearby`) in the guest's scan: an LE Advertising Report,
     /// scannable and not connectable.
     Report { addr: [u8; 6], addr_type: u8, data: Vec<u8>, scan_response: Vec<u8>, rssi: i8, active: bool },
@@ -194,6 +218,14 @@ pub struct Controller {
     default_link_policy: u16,
     /// LL Privacy's resolving list: the peers' identity addresses (type, address in HCI order).
     resolving: Vec<(u8, [u8; 6])>,
+    /// Cycle at which a pending BR/EDR inquiry result is due (`INQUIRY_RESULT_DELAY`).
+    inquiry_due: Option<u64>,
+    /// Pending BR/EDR paging completions: (reserved handle, due cycle). The
+    /// handle's `Conn` is reserved at Create Connection (so a Disconnect of
+    /// it before the due cycle cancels the entry in `disconnected`), but the
+    /// peer is told `Connected` and the guest gets Connection Complete only
+    /// when `advance_to` reaches the due cycle (`PAGING_DELAY`).
+    paging: Vec<(u16, u64)>,
 }
 
 /// One live ACL link's controller-side state: its reassembly buffer and the ACL packets
@@ -202,6 +234,8 @@ struct Conn {
     handle: u16,
     fragments: Vec<u8>,
     withheld: u16,
+    /// SCO packets carried on this link, either direction.
+    sco_packets: u64,
 }
 
 impl Default for Controller { fn default() -> Self { Self::new(Link::default()) } }
@@ -220,6 +254,8 @@ impl Controller {
             local_name: [0; 248],
             default_link_policy: 0,
             resolving: Vec::new(),
+            inquiry_due: None,
+            paging: Vec::new(),
         }
     }
     pub fn pop_packet(&mut self) -> Option<Vec<u8>> {
@@ -247,6 +283,10 @@ impl Controller {
         (HANDLE..HANDLE + MAX_LINKS as u16).find(|h| !self.conns.iter().any(|c| c.handle == *h))
     }
     fn live(&self, handle: u16) -> bool { self.conns.iter().any(|c| c.handle == handle) }
+    /// Live and its paging (if any) completed: ACL/SCO flow only on an
+    /// established link, while Disconnect still finds the reserved handle of
+    /// a link still paging so it can cancel the pending completion.
+    fn established(&self, handle: u16) -> bool { self.live(handle) && !self.paging.iter().any(|&(h, _)| h == handle) }
     fn l2cap(&mut self, handle: u16, cid: u16, pdu: &[u8]) {
         let mut data = Vec::with_capacity(pdu.len() + 4);
         data.extend_from_slice(&(pdu.len() as u16).to_le_bytes());
@@ -270,18 +310,33 @@ impl Controller {
         // Part E 4.3); a later credit for them would overcount its buffers. The other
         // live link is untouched.
         if let Some(i) = self.conns.iter().position(|c| c.handle == handle) { self.conns.remove(i); }
+        // A disconnect during paging cancels the pending Connection Complete.
+        self.paging.retain(|&(h, _)| h != handle);
         self.emit(LinkEvent::Disconnected(handle));
+    }
+    /// Register a live link on the lowest free handle and tell the peer;
+    /// `None` at `MAX_LINKS` live links. The caller emits its own completion
+    /// event (LE 0x3e here, BR/EDR 0x03 in `CREATE_CONNECTION`).
+    fn link_up(&mut self, guest_central: bool) -> Option<u16> {
+        let handle = self.reserve_link()?;
+        self.emit(LinkEvent::Connected(handle, guest_central));
+        Some(handle)
+    }
+    /// Reserve the lowest free handle and its `Conn` without telling the peer
+    /// yet; BR/EDR paging defers Connected + completion to the due cycle.
+    fn reserve_link(&mut self) -> Option<u16> {
+        let handle = self.free_handle()?;
+        self.conns.push(Conn { handle, fragments: Vec::new(), withheld: 0, sco_packets: 0 });
+        self.advertising = false;
+        Some(handle)
     }
     /// Bring a link up on the lowest free handle; `None` at `MAX_LINKS` live links.
     fn connect(&mut self, guest_central: bool) -> Option<u16> {
-        let handle = self.free_handle()?;
-        self.conns.push(Conn { handle, fragments: Vec::new(), withheld: 0 });
-        self.advertising = false;
+        let handle = self.link_up(guest_central)?;
         let mut e = vec![1, 0, handle as u8, (handle >> 8) as u8, if guest_central { 0 } else { 1 }, 0];
         e.extend_from_slice(&PEER);
         e.extend_from_slice(&[24, 0, 0, 0, 0xf4, 1, 0]);
         self.event(0x3e, &e);
-        self.emit(LinkEvent::Connected(handle, guest_central));
         Some(handle)
     }
     fn advertisement(&mut self) { self.emit(LinkEvent::Advertising(self.adv.clone(), self.scan_response.clone())); }
@@ -296,6 +351,17 @@ impl Controller {
                 self.hci(op, &packet[4..]);
             }
             Some(2) if packet.len() >= 5 => self.acl(packet),
+            // SCO (H4 type 3): routed to the peer (`LinkEvent::Sco`) on an
+            // established link; the reverse direction is `LinkAction::Sco`,
+            // queued to the guest as a type-3 packet by `advance_to`. The
+            // VHCI guest task delivers any queued H4 packet through its
+            // receive callback, so peer SCO reaches the guest task exactly
+            // as ACL does. No codec/clocking is modelled: payloads pass
+            // through with handle and length intact, and no host script or
+            // page feeds `LinkAction::Sco` yet (forwarding hosts push type 3
+            // via `push_hci`, which already passed it through unchanged).
+            Some(3) if packet.len() >= 4 => self.sco(packet),
+            Some(3) => self.emit(LinkEvent::Invalid(LinkError::ScoLength)),
             _ => self.emit(LinkEvent::Invalid(LinkError::H4)),
         }
     }
@@ -368,24 +434,36 @@ impl Controller {
         }
         match op {
             INQUIRY => {
-                // One BR/EDR inquiry result for the virtual peer, then a
-                // Command Status. No radio or inquiry timing is modelled.
+                // Command Status now; the virtual peer's result is paced to
+                // `inquiry_due` and emitted by `advance_to` (see the constant).
                 self.status(op, 0);
-                let mut result = vec![1];
-                result.extend_from_slice(&PEER);
-                result.extend_from_slice(&[0, 0, 0, 0, 0x60, 0x00]);
-                self.event(0x02, &result);
+                self.inquiry_due = Some(self.cycles.saturating_add(INQUIRY_RESULT_DELAY));
             }
-            INQUIRY_CANCEL => self.complete(op, &[0]),
+            INQUIRY_CANCEL => {
+                self.inquiry_due = None;
+                self.complete(op, &[0]);
+            }
             CREATE_CONNECTION => {
-                self.status(op, 0);
-                let mut complete = vec![0, HANDLE as u8, 0];
-                complete.extend_from_slice(&PEER);
-                complete.extend_from_slice(&[1, 0, 0, 0]);
-                self.event(0x03, &complete);
+                // Command Status now; Connection Complete is paced like the
+                // inquiry result, to `PAGING_DELAY` past this cycle in
+                // `advance_to`. The handle/`Conn` is reserved now (a second
+                // create takes the next handle, a DISCONNECT of the reserved
+                // handle before the due cycle answers status 0 and cancels
+                // the pending completion) but the peer/Connected and the
+                // completion event wait for the due cycle. The requested
+                // BD_ADDR is ignored: the virtual peer answers.
+                match self.reserve_link() {
+                    Some(handle) => {
+                        self.status(op, 0);
+                        self.paging.push((handle, self.cycles.saturating_add(PAGING_DELAY)));
+                    }
+                    None => self.status(op, 0x0c),
+                }
             }
             RESET => {
                 self.advertising = false;
+                self.inquiry_due = None;
+                self.paging.clear();
                 self.conns.clear();
                 self.emit(LinkEvent::Reset);
                 self.adv.clear();
@@ -637,7 +715,7 @@ impl Controller {
     fn acl(&mut self, packet: &[u8]) {
         let header = word(&packet[1..]);
         let handle = header & 0xfff;
-        if packet.len() != 5 + word(&packet[3..]) as usize || !self.live(handle) {
+        if packet.len() != 5 + word(&packet[3..]) as usize || !self.established(handle) {
             self.emit(LinkEvent::Invalid(LinkError::AclLength));
             return;
         }
@@ -662,6 +740,19 @@ impl Controller {
         let data = std::mem::take(&mut self.conns[i].fragments);
         self.emit(LinkEvent::Data(handle, word(&data[2..]), data[4..].to_vec()));
     }
+    /// An SCO packet from the guest: `[3, handle|flags, length, payload]`
+    /// (the length is one octet, unlike ACL's two). Only an established
+    /// link's packet of exactly that length is routed to the peer.
+    fn sco(&mut self, packet: &[u8]) {
+        let handle = word(&packet[1..]) & 0xfff;
+        if packet.len() != 4 + packet[3] as usize || !self.established(handle) {
+            self.emit(LinkEvent::Invalid(LinkError::ScoLength));
+            return;
+        }
+        let i = self.conns.iter().position(|c| c.handle == handle).unwrap();
+        self.conns[i].sco_packets = self.conns[i].sco_packets.saturating_add(1);
+        self.emit(LinkEvent::Sco(handle, packet[4..].to_vec()));
+    }
 }
 impl HciController for Controller {
     fn send_h4(&mut self, packet: &[u8]) { self.send(packet); }
@@ -672,6 +763,29 @@ impl HciController for Controller {
     }
     fn advance_to(&mut self, cycles: u64) {
         self.cycles = cycles;
+        if self.inquiry_due.is_some_and(|due| cycles >= due) {
+            self.inquiry_due = None;
+            let mut result = vec![1];
+            result.extend_from_slice(&PEER);
+            result.extend_from_slice(&[0, 0, 0, 0, 0x60, 0x00]);
+            self.event(0x02, &result);
+        }
+        // Paging completions due by now, in create order: tell the peer the
+        // link is up and give the guest its Connection Complete. A handle
+        // disconnected during paging was removed from `paging` already.
+        let mut due = Vec::new();
+        let mut pending = Vec::new();
+        for (handle, at) in std::mem::take(&mut self.paging) {
+            if cycles >= at && self.live(handle) { due.push(handle); } else if self.live(handle) { pending.push((handle, at)); }
+        }
+        self.paging = pending;
+        for handle in due {
+            self.emit(LinkEvent::Connected(handle, true));
+            let mut complete = vec![0, handle as u8, (handle >> 8) as u8];
+            complete.extend_from_slice(&PEER);
+            complete.extend_from_slice(&[1, 0, 0, 0]);
+            self.event(0x03, &complete);
+        }
         loop {
             let action = self.link.borrow_mut().to_controller.pop_front();
             let Some(action) = action else { break };
@@ -690,7 +804,14 @@ impl HciController for Controller {
                         self.event(0x3e, &e);
                     }
                 }
-                LinkAction::Data(handle, cid, pdu) if self.live(handle) => self.l2cap(handle, cid, &pdu),
+                LinkAction::Data(handle, cid, pdu) if self.established(handle) => self.l2cap(handle, cid, &pdu),
+                LinkAction::Sco(handle, payload) if self.established(handle) && payload.len() <= u8::MAX as usize => {
+                    let i = self.conns.iter().position(|c| c.handle == handle).unwrap();
+                    self.conns[i].sco_packets = self.conns[i].sco_packets.saturating_add(1);
+                    let mut p = vec![3, handle as u8, ((handle >> 8) & 0xf) as u8, payload.len() as u8];
+                    p.extend_from_slice(&payload);
+                    self.packets.push_back(p);
+                }
                 LinkAction::Report { addr, addr_type, data, scan_response, rssi, active } => {
                     // LE Advertising Report (Bluetooth Core 5.4, Vol 4 Part E 7.7.65.2): ADV_SCAN_IND
                     // (0x02, scannable, not connectable: Vol 6 Part B 2.3.1.4), and for an active scan
@@ -721,6 +842,13 @@ impl HciController for Controller {
     }
     fn next_deadline(&self) -> Option<u64> {
         let link = self.link.borrow();
-        (!link.to_controller.is_empty() || (self.conns.iter().any(|c| c.withheld > 0) && !link.peer_busy)).then_some(self.cycles)
+        let now = (!link.to_controller.is_empty() || (self.conns.iter().any(|c| c.withheld > 0) && !link.peer_busy)).then_some(self.cycles);
+        let mut paced = self.inquiry_due;
+        for &(_, at) in &self.paging { paced = Some(paced.map_or(at, |due| due.min(at))); }
+        match (now, paced) {
+            (Some(t), Some(due)) => Some(t.min(due)),
+            (Some(t), None) => Some(t),
+            (None, due) => due,
+        }
     }
 }

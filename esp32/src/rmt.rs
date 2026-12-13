@@ -1,5 +1,9 @@
-//! Original ESP32 RMT transmitter: eight channels sharing 512 words of RAM.
-//! ESP-IDF v5.5.4 components/soc/esp32/register/soc/rmt_reg.h:79-138 (idle, clock and continuous bits); 0xa0-0xac interrupt banks and 0x800 RAM window.
+//! Original ESP32 RMT: eight channels sharing 512 words of RAM, each channel a transmitter
+//! or a receiver (MEM_OWNER_CHn CONF1 bit5, rmt_reg.h:123-129).
+//! ESP-IDF v5.5.4 components/soc/esp32/register/soc/rmt_reg.h:30-76 (CONF0: idle_thres [23:8],
+//! div_cnt [7:0], mem_size [27:24]), 78-159 (CONF1: rx_filter, mem_wr_rst bit2, rx_en bit1,
+//! tx_start bit0), 987-1047 (STATUS), 1611-1624 (RX_END at 3n+1), 2499-2569 (TX_LIM; classic
+//! has no RX_LIM), 0xa0-0xac interrupt banks and 0x800 RAM window.
 //! Transaction completion and timing behavior are inferred, not hardware-validated.
 use emu_core::ClockDomain;
 use esp_periph::{Device, RegRam, WriteEffect};
@@ -7,6 +11,8 @@ use esp_periph::{Device, RegRam, WriteEffect};
 const CHANNELS: usize = 8;
 const WORDS: usize = 64;
 pub const SIGNAL0: usize = 87;
+/// RMT_SIG_IN0_IDX (gpio_sig_map.h:177); RX channel n samples signal 83+n, TX drives 87+n.
+pub const SIGNAL_IN0: usize = 83;
 const CONTINUOUS: u32 = 1 << 6;
 const APB_SOURCE: u32 = 1 << 17;
 const IDLE_LEVEL: u32 = 1 << 18;
@@ -26,6 +32,17 @@ struct Channel {
     errors: u32,
     level: bool,
     bits: Vec<bool>,
+    // RX state (the channel is an RX channel while rx_mode, latched at RX_EN).
+    rx_running: bool,
+    rx_mode: bool,
+    rx_wr: usize,
+    rx_phase: u8,
+    rx_acc: u64,
+    rx_idle: u64,
+    rx_dur: u64,
+    rx_cur: Option<bool>,
+    rx_seen: bool,
+    rx_full: bool,
 }
 
 pub struct ClassicRmt {
@@ -44,6 +61,9 @@ pub struct ClassicRmt {
     stamp: u64,
     pub done: Vec<(usize, Vec<bool>)>,
     pub tx_count: u64,
+    pub rx_count: u64,
+    /// Latest routed-pin level per channel fed by the bus seam; `None` = unrouted.
+    rx_levels: [Option<bool>; CHANNELS],
     #[cfg(test)]
     pub(crate) tick_calls: u64,
 }
@@ -77,6 +97,8 @@ impl ClassicRmt {
             stamp: 0,
             done: Vec::new(),
             tx_count: 0,
+            rx_count: 0,
+            rx_levels: [None; CHANNELS],
             #[cfg(test)] tick_calls: 0,
         }
     }
@@ -98,6 +120,118 @@ impl ClassicRmt {
     }
     fn powered(&self) -> bool {
         self.clock_enabled && self.regs.read(0x20) & (1 << 30) == 0
+    }
+    pub fn rx_active(&self) -> bool {
+        self.ch.iter().any(|c| c.rx_running)
+    }
+    /// Feed the current routed-pin level per channel (the bus seam: ClassicGpio
+    /// `signal_input(SIGNAL_IN0 + n)` sampled before each tick).
+    pub fn set_rx_levels(&mut self, levels: [Option<bool>; CHANNELS]) {
+        self.rx_levels = levels;
+    }
+    fn pack_rx(&mut self, n: usize, wr: usize, phase: u8, dur: u64, level: bool) {
+        let idx = n * WORDS + wr;
+        if idx >= self.mem.len() {
+            return;
+        }
+        let d = dur.min(0x7fff) as u32;
+        if phase == 0 {
+            self.mem[idx] = d | ((level as u32) << 15);
+        } else {
+            self.mem[idx] |= (d << 16) | ((level as u32) << 31);
+        }
+    }
+    /// Sample RX pins in bulk like the shared model: one level snapshot per tick call, so
+    /// at most one edge per channel and O(channels) compares. Ends on idle_thres
+    /// (CONF0 [23:8], rmt_reg.h:64-70; 0 disables) or a full block (RX_END + ERR +
+    /// STATUS mem_full, rmt_reg.h:1015-1021). Classic has no RX_LIM.
+    fn tick_rx(&mut self, ticks: u64) {
+        for n in 0..CHANNELS {
+            if !self.ch[n].rx_running {
+                continue;
+            }
+            let Some(level) = self.rx_levels[n] else { continue };
+            let conf0 = self.regs.read(0x20 + n as u32 * 8);
+            let thres = ((conf0 >> 8) & 0xffff) as u64;
+            let step = self.divider(n);
+            let alloc = self.words(n).max(WORDS).min(self.mem.len() - n * WORDS);
+            let whole = {
+                let c = &mut self.ch[n];
+                c.rx_acc += ticks;
+                let w = c.rx_acc / step;
+                c.rx_acc %= step;
+                w
+            };
+            if whole == 0 {
+                continue;
+            }
+            let c = &self.ch[n];
+            let (mut cur, mut dur, mut idle, mut seen, mut phase, mut wr) =
+                (c.rx_cur, c.rx_dur, c.rx_idle, c.rx_seen, c.rx_phase, c.rx_wr);
+            let mut finished: Option<bool> = None; // Some(full)
+            match cur {
+                None => {
+                    cur = Some(level);
+                    dur = whole;
+                    idle = whole;
+                }
+                Some(prev) if prev == level => {
+                    dur += whole;
+                    idle += whole;
+                }
+                Some(prev) => {
+                    if seen {
+                        self.pack_rx(n, wr, phase, dur, prev);
+                        if phase == 1 {
+                            phase = 0;
+                            wr += 1;
+                            if wr >= alloc {
+                                finished = Some(true);
+                            }
+                        } else {
+                            phase = 1;
+                        }
+                    }
+                    if finished.is_none() {
+                        seen = true;
+                        cur = Some(level);
+                        dur = whole;
+                        idle = whole;
+                    }
+                }
+            }
+            if finished.is_none() && thres != 0 && idle >= thres {
+                if seen {
+                    self.pack_rx(n, wr, phase, dur, cur.unwrap());
+                    if phase == 1 {
+                        wr += 1;
+                    }
+                }
+                finished = Some(false);
+            }
+            if let Some(full) = finished {
+                self.raw |= 1 << (3 * n + 1); // RX_END (rmt_reg.h:1611-1617 pattern)
+                if full {
+                    self.raw |= 1 << (3 * n + 2);
+                    self.ch[n].errors |= 1 << 28; // MEM_FULL (rmt_reg.h:1015-1021)
+                }
+                self.rx_count += 1;
+                let off = 0x24 + n as u32 * 8;
+                let v = self.regs.read(off);
+                self.regs.write(off, v & !(1 << 1)); // RX_EN cleared at the end
+            }
+            let c = &mut self.ch[n];
+            c.rx_cur = cur;
+            c.rx_dur = dur;
+            c.rx_idle = idle;
+            c.rx_seen = seen;
+            c.rx_phase = phase;
+            c.rx_wr = wr;
+            if let Some(full) = finished {
+                c.rx_running = false;
+                c.rx_full = full;
+            }
+        }
     }
     fn level(&mut self, n: usize, level: bool) {
         if self.ch[n].level != level {
@@ -199,10 +333,21 @@ impl Device for ClassicRmt {
             0x60..=0x7c => {
                 let n = ((off - 0x60) / 4) as usize;
                 let c = &self.ch[n];
-                c.errors
-                    | (u32::from(c.running) << 24)
-                    | (((n * WORDS + c.rd) as u32 & 0x3ff) << 12)
-                    | (n * WORDS) as u32
+                if c.rx_mode {
+                    // RX STATUS: waddr_ex [9:0] is the receiver cursor, raddr_ex [21:12]
+                    // the APB cursor (rmt_reg.h:1036-1047); owner_err bit27 while the
+                    // receiver runs without MEM_OWNER (rmt_reg.h:1022-1028).
+                    let owner_err = if self.conf1(n) & (1 << 5) == 0 { 1 << 27 } else { 0 };
+                    c.errors | owner_err
+                        | (u32::from(c.rx_running) << 24)
+                        | (((n * WORDS + c.rd) as u32 & 0x3ff) << 12)
+                        | ((n * WORDS + c.rx_wr) as u32 & 0x3ff)
+                } else {
+                    c.errors
+                        | (u32::from(c.running) << 24)
+                        | (((n * WORDS + c.rd) as u32 & 0x3ff) << 12)
+                        | (n * WORDS) as u32
+                }
             }
             0x00..=0x1c | 0x80..=0x9c => 0,
             0xa0 => self.raw,
@@ -226,14 +371,47 @@ impl Device for ClassicRmt {
                     c.remaining = 0;
                     c.errors &= !(1 << 29);
                 }
+                if value & (1 << 2) != 0 {
+                    // MEM_WR_RST: receiver write cursor (rmt_reg.h:142-147)
+                    c.rx_wr = 0;
+                    c.rx_phase = 0;
+                    c.rx_dur = 0;
+                    c.rx_cur = None;
+                    c.rx_seen = false;
+                    c.rx_idle = 0;
+                }
+                if value & (1 << 4) != 0 {
+                    // APB_MEM_RST (rmt_reg.h:130-135): both cursors
+                    c.rd = 0;
+                    c.rx_wr = 0;
+                }
+                if value & (1 << 1) != 0 && !c.rx_running {
+                    // RX_EN (rmt_reg.h:148-153): start receiving fresh on this channel
+                    c.rx_running = true;
+                    c.rx_mode = true;
+                    c.running = false;
+                    c.rx_wr = 0;
+                    c.rd = 0;
+                    c.rx_phase = 0;
+                    c.rx_dur = 0;
+                    c.rx_cur = None;
+                    c.rx_seen = false;
+                    c.rx_idle = 0;
+                    c.rx_acc = 0;
+                    c.rx_full = false;
+                } else if value & (1 << 1) == 0 && c.rx_running {
+                    c.rx_running = false; // RX_EN cleared: stop without RX_END
+                }
                 if value & 1 != 0 {
                     c.running = true;
+                    c.rx_running = false;
+                    c.rx_mode = false;
                     c.phase = 0;
                     c.remaining = 0;
                     c.since_threshold = 0;
                     c.bits.clear();
                 }
-                if !self.ch[n].running {
+                if !self.ch[n].running && !self.ch[n].rx_running {
                     self.idle(n);
                 }
                 if self.powered() {
@@ -254,7 +432,7 @@ impl Device for ClassicRmt {
         u64::from(self.raw & self.ena != 0)
     }
     fn clock(&self) -> Option<ClockDomain> {
-        (self.powered() && self.ch.iter().any(|c| c.running)).then_some(ClockDomain::Apb)
+        (self.powered() && self.ch.iter().any(|c| c.running || c.rx_running)).then_some(ClockDomain::Apb)
     }
     fn tick(&mut self, ticks: u64) {
         #[cfg(test)] { self.tick_calls += 1; }
@@ -263,6 +441,7 @@ impl Device for ClassicRmt {
             for n in 0..CHANNELS {
                 self.advance(n, ticks);
             }
+            self.tick_rx(ticks);
         }
         self.now += ticks;
     }
@@ -273,11 +452,18 @@ impl Device for ClassicRmt {
         if !self.powered() {
             return None;
         }
-        self.ch
-            .iter()
-            .filter(|c| c.running)
-            .map(|c| c.remaining.max(1))
-            .min()
+        let tx = self.ch.iter().filter(|c| c.running).map(|c| c.remaining.max(1));
+        // RX: APB ticks until the idle threshold ends reception (the next level the
+        // bus must deliver is due by then at the latest).
+        let rx = self.ch.iter().enumerate().filter(|(_, c)| c.rx_running).map(|(n, c)| {
+            let thres = ((self.regs.read(0x20 + n as u32 * 8) >> 8) & 0xffff) as u64;
+            if thres == 0 {
+                1
+            } else {
+                (thres.saturating_sub(c.rx_idle).max(1) * self.divider(n)).saturating_sub(c.rx_acc).max(1)
+            }
+        });
+        tx.chain(rx).min()
     }
 }
 
@@ -536,5 +722,83 @@ mod tests {
         assert_eq!(r.read(0xa0), 0);
         r.tick(1);
         assert_eq!(r.read(0xa0), 1);
+    }
+
+    fn start_rx(r: &mut ClassicRmt, n: u32, thres: u32) {
+        // CONF0: 1 block, idle_thres, div 1 (APB source below, so 1 APB tick per RMT tick).
+        r.write(0x20 + 8 * n, (1 << 24) | (thres << 8) | 1);
+        r.write(conf1(n), APB | OWNER | (1 << 1) | (1 << 2)); // RX_EN | MEM_WR_RST
+        r.write(0xa8, 1 << (3 * n + 1));
+    }
+    fn feed_rx(r: &mut ClassicRmt, level: bool, ticks: u64) {
+        let mut lv = [None; 8];
+        lv[0] = Some(level);
+        r.set_rx_levels(lv);
+        r.tick(ticks);
+    }
+
+    #[test]
+    fn rx_idle_high_low_high_idle_timeout_packs_symbol_and_raises_rx_end() {
+        let mut r = model();
+        start_rx(&mut r, 0, 10);
+        assert_eq!(r.clock(), Some(emu_core::ClockDomain::Apb), "RX alone gates the APB clock on");
+        feed_rx(&mut r, true, 2);
+        feed_rx(&mut r, false, 3);
+        feed_rx(&mut r, true, 2);
+        assert_eq!(r.read(0xa0), 0);
+        assert_eq!(r.next_deadline(), Some(8), "8 APB ticks to the idle threshold");
+        feed_rx(&mut r, true, 8);
+        assert_eq!(r.read(ram(0)), 3 | (10 << 16) | (1 << 31));
+        assert_eq!(r.read(0xa0), 1 << 1, "RX_END ch0");
+        assert_eq!(r.irq_sources(), 1);
+        assert_eq!(r.rx_count, 1);
+        assert_eq!(r.read(0x60) & 0x3ff, 1, "STATUS waddr past one word");
+        assert_eq!(r.read(conf1(0)) & (1 << 1), 0, "RX_EN cleared at the end");
+        assert_eq!(r.next_deadline(), None);
+        feed_rx(&mut r, false, 5);
+        assert_eq!(r.read(ram(1)), 0);
+    }
+
+    #[test]
+    fn rx_idle_threshold_edge_stop_clears_and_unfed_levels_wait() {
+        let mut r = model();
+        start_rx(&mut r, 0, 5);
+        r.tick(1000);
+        assert!(r.rx_active() && r.read(0xa0) == 0, "no level fed: no spurious end");
+        feed_rx(&mut r, true, 4);
+        assert_eq!(r.read(0xa0), 0);
+        feed_rx(&mut r, true, 1);
+        assert_eq!(r.read(0xa0), 1 << 1, "the fifth idle tick ends reception");
+        assert_eq!(r.read(ram(0)), 0, "no edge, no symbols");
+
+        let mut r = model();
+        start_rx(&mut r, 0, 1000);
+        feed_rx(&mut r, true, 1);
+        feed_rx(&mut r, false, 3);
+        r.write(conf1(0), APB | OWNER); // RX_EN cleared
+        assert!(!r.rx_active());
+        feed_rx(&mut r, true, 9);
+        assert_eq!(r.read(0xa0), 0, "stop raises no RX_END");
+        assert_eq!(r.read(ram(0)), 0, "the open low half was never closed");
+    }
+
+    #[test]
+    fn rx_full_block_ends_with_error_and_mem_full_status() {
+        let mut r = model();
+        start_rx(&mut r, 0, 0); // idle timeout disabled; the 64-word block is the limit
+        feed_rx(&mut r, true, 1); // baseline
+        let mut level = false;
+        for _ in 0..200 {
+            if r.rx_count == 1 {
+                break;
+            }
+            feed_rx(&mut r, level, 1);
+            level = !level;
+        }
+        assert_eq!(r.rx_count, 1);
+        assert_eq!(r.read(ram(0)), 1 | (1 << 16) | (1 << 31), "low 1, high 1");
+        assert_eq!(r.read(0xa0), (1 << 1) | (1 << 2), "RX_END and ERR");
+        assert_ne!(r.read(0x60) & (1 << 28), 0, "MEM_FULL");
+        assert_eq!(r.read(0x60) & 0x3ff, 64, "writer stopped at the block end");
     }
 }

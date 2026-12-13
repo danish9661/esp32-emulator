@@ -109,8 +109,11 @@ impl I2s {
         self.ram.write(0x38, div);
     }
     /// PCM at the DMA boundary, not a pin-level serializer or a PDM filter simulation.
-    /// Supports standard 16/24/32-bit mono/stereo and S3 I2S0 converted PDM16.
-    /// Raw PDM, TDM >2 slots, slave clocks, endian/bit-order/companding modes do not advance.
+    /// Supports standard 16/24/32-bit mono/stereo, TDM frames of 1..=16 slots, and converted
+    /// PDM16. PDM-to-PCM is a sample-level approximation: the (already converted) PCM source
+    /// seam is resampled at the BCK-derived output rate (`rx_rate`: 64 or 128 BCK per PCM
+    /// frame); no sinc/high-pass filter or bit-stream decode is simulated.
+    /// Raw PDM, slave clocks, endian/bit-order/companding modes do not advance.
     pub fn receive(&mut self, cycles: u64, now: u64, pdm2pcm: bool,
         gpio: &crate::Gpio, signals: super::RxSignals, sources: Option<&mut super::PcmSources>) -> Vec<u8> {
         if let Some(rx) = &mut self.rx { rx.selected_source = 0; }
@@ -140,25 +143,33 @@ impl I2s {
         bytes
     }
 
+    /// Stereo seam: slots 0/1 carry the frame, slots 2.. are silence (see `rx_data_tdm`).
     pub fn rx_data(&mut self, cycles: u64, pdm2pcm: bool, mut next_frame: impl FnMut(u64) -> [i16; 2]) -> Vec<u8> {
+        self.rx_data_tdm(cycles, pdm2pcm, |off, frame| frame[..2].copy_from_slice(&next_frame(off)))
+    }
+    /// Multi-slot seam: `next_frame` fills samples by slot index (up to 16, clamped from
+    /// RX_TDM_CTRL.TOT_CHAN_NUM [19:16]; i2s_reg.h:686ff). Inactive slots are masked out of
+    /// the DMA buffer. Allocation-free per frame beyond the reused RX buffer.
+    pub fn rx_data_tdm(&mut self, cycles: u64, pdm2pcm: bool, mut next_frame: impl FnMut(u64, &mut [i16; 16])) -> Vec<u8> {
         // v2 (P4/S31 i2s_reg.h): BITS_MOD 18:14, MONO bit 6; slave mode only as a duplex
         // slave on the shared TX clock (see `rx_rate`); no PDM-to-PCM path is modelled.
         let bits = ((self.ram.read(0x28) >> if self.v2 { 14 } else { 13 }) & 31) + 1;
         let mono = 1 << if self.v2 { 6 } else { 5 };
         let tdm = self.ram.read(0x50);
-        let mask = tdm & 0xffff;
         let pdm = self.rx_conf & (1 << 20) != 0;
+        // PDM RX always delivers left+right PCM lanes; TOT_CHAN_NUM governs TDM framing.
+        let slots = if pdm { 2 } else { ((tdm >> 16) & 15) + 1 };
+        let mask = (tdm & 0xffff) & ((1u32 << slots) - 1);
         let refused = if self.v2 { (1 << 7) | (3 << 10) | (1 << 18) } else { (1 << 3) | (1 << 7) | (3 << 10) | (1 << 18) };
         let supported = self.rx_running()
             && [16, 24, 32].contains(&bits)
             && mask != 0
-            && mask & !3 == 0
             && self.rx_conf & refused == 0
             && if pdm {
                 !self.v2 &&
                 pdm2pcm && bits == 16 && self.rx_conf & (1 << 21) != 0
             } else {
-                (tdm >> 16) & 15 == 1
+                true
             };
         let Some(rate) = self.rx_rate().filter(|_| supported) else {
             self.reset_rx_phase();
@@ -177,8 +188,9 @@ impl I2s {
         bytes.clear();
         for n in 1..=frames {
             let offset = (n * cpu_hz - previous).div_ceil(u64::from(rate));
-            let frame = next_frame(offset);
-            for (lane, sample) in frame.into_iter().enumerate() {
+            let mut frame = [0i16; 16];
+            next_frame(offset, &mut frame);
+            for (lane, &sample) in frame.iter().enumerate().take(slots as usize) {
                 if mask & (1 << lane) == 0 {
                     continue;
                 }
@@ -261,7 +273,8 @@ mod tests {
             i.write(0x20, 4);
             assert_eq!(i.receive(20000, 20000, true, &crate::Gpio::new(), SIG, None), [17, 0, 237, 255]);
         }
-        for (off, value) in [(0x28, (24 << 7) | (7 << 13) | (15 << 18)), (0x50, 0x10000), (0x50, 0x10004), (0x50, 0x20003), (0x30, 0)] {
+        // (0x50, 0x20003) is no longer unsupported: 3-slot TDM is modelled (see below).
+        for (off, value) in [(0x28, (24 << 7) | (7 << 13) | (15 << 18)), (0x50, 0x10000), (0x50, 0x10004), (0x30, 0)] {
             let mut i = receiver();
             i.write(off, value);
             assert!(i.receive(20000, 20000, true, &crate::Gpio::new(), SIG, None).is_empty());
@@ -321,6 +334,42 @@ mod tests {
         i.write(0x24, 4);
         assert!(i.poll_active());
         assert_eq!(i.frames_due(1000), 0);
+    }
+
+    /// TDM 4-slot receive: TOT_CHAN_NUM=3 (4 slots), CHAN0..3_EN set; samples land by slot
+    /// index, masked slots drop out, and the stereo seam zero-fills slots 2+.
+    #[test]
+    fn tdm_four_slots_pack_and_mask() {
+        let mut i = receiver();
+        i.write(0x50, (3 << 16) | 0b1111);
+        assert_eq!(i.rx_tdm_slots(), 4);
+        assert_eq!(i.receive_input(20_000, false), [0; 8], "silence fills all 4 slots");
+        let bytes = i.rx_data_tdm(20_000, false, |_, f| f[..4].copy_from_slice(&[10, -20, 30, -40]));
+        let want: Vec<u8> = [10i16, -20, 30, -40].into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(bytes, want);
+        i.write(0x50, (3 << 16) | 0b0101);
+        let bytes = i.rx_data_tdm(20_000, false, |_, f| f[..4].copy_from_slice(&[1, 2, 3, 4]));
+        let want: Vec<u8> = [1i16, 3].into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(bytes, want, "inactive slots consume no DMA space on RX");
+        i.write(0x50, (3 << 16) | 0b1111);
+        i.rx_input().push(&[[7, 8]]);
+        assert_eq!(i.receive_input(20_000, false), [7, 0, 8, 0, 0, 0, 0, 0], "stereo seam zero-fills slots 2,3");
+    }
+
+    /// PDM RX at the PCM seam: PDM_EN+PDM2PCM_EN converts at the decimated rate (64 BCK/frame
+    /// here), fed by the existing PCM source; without the converter enable nothing advances.
+    #[test]
+    fn pdm_rx_pcm_conversion_at_the_seam() {
+        let mut i = receiver();
+        i.write(0x28, (24 << 7) | (15 << 13));
+        i.write(0x20, 4 | (1 << 20) | (1 << 21));
+        assert_eq!(i.rx_rate(), Some(4000));
+        i.rx_input().push(&[[11, 22], [33, 44]]);
+        assert!(i.receive_input(40_000, false).is_empty(), "no conversion without pdm2pcm seam");
+        let want: Vec<u8> = [11i16, 22, 33, 44].into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(i.receive_input(80_000, true), want);
+        i.write(0x20, 4 | (1 << 20));
+        assert!(i.receive_input(40_000, true).is_empty(), "PDM_EN without PDM2PCM_EN does not convert");
     }
 
     #[test]

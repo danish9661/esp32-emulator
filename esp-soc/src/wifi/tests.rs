@@ -319,6 +319,31 @@ fn enterprise_ap_relays_eap_and_accepts_the_delivered_pmk() {
     assert!(plain.set_radius_enabled(true).is_err());
 }
 
+/// Standard 802.11 channel numbering: 2.4 GHz 1..=14 at 2407+5*ch MHz (ch14 2484), 5 GHz
+/// 32..=177 at 5000+5*ch MHz; 15..=31 and the rest stay rejected (see `channel_band`).
+#[test]
+fn wifi_channels_carry_their_band_and_frequency() {
+    let cfg = ApConfig::parse("ssid=x,channel=6").unwrap();
+    assert_eq!((cfg.band(), cfg.freq_mhz()), (WifiBand::Ghz24, 2437), "2.4 GHz channel 6");
+    assert_eq!(channel_freq_mhz(14), Some(2484), "2.4 GHz channel 14 is the offset one");
+    assert_eq!(channel_freq_mhz(1), Some(2412));
+    let cfg = ApConfig::parse("ssid=x,channel=36").unwrap();
+    assert_eq!((cfg.band(), cfg.freq_mhz()), (WifiBand::Ghz5, 5180), "5 GHz channel 36");
+    let near = BeaconAp::parse("ssid=Home,chan=36").unwrap();
+    assert_eq!((near.band(), near.freq_mhz()), (WifiBand::Ghz5, 5180), "a nearby 5 GHz network");
+    let near = BeaconAp::parse("ssid=Home,chan=6").unwrap();
+    assert_eq!((near.band(), near.freq_mhz()), (WifiBand::Ghz24, 2437));
+    for channel in [0u8, 15, 31, 178, 255] {
+        assert_eq!(channel_band(channel), None, "channel {channel} has no band");
+        assert_eq!(channel_freq_mhz(channel), None, "channel {channel} has no frequency");
+        assert!(!valid_wifi_channel(channel));
+    }
+    assert!(channel_band(32).is_some() && channel_band(177).is_some(), "the 5 GHz range ends");
+    assert_eq!(channel_freq_mhz(177), Some(5885));
+    assert!(ApConfig::parse("channel=15").is_err(), "15 stays rejected between the bands");
+    assert!(BeaconAp::parse("ssid=Home,chan=15").is_err(), "and for a nearby network");
+}
+
 #[test]
 fn ap_configuration_rejects_unknown_options_and_invalid_values() {
     for spec in [
@@ -2262,4 +2287,77 @@ fn the_stations_air_queue_drops_past_its_limit() {
     assert!(s.report().ends_with(", 300 data frames dropped: air queue full"), "{}", s.report());
     s.restart();
     assert_eq!(s.air_dropped, 300, "the count survives the guest's reboot, as the others do");
+}
+
+/// A minimal ESP-NOW action frame: the 24-byte management header (FC 0xd0:
+/// action), the vendor-specific category 0x7f and the Espressif OUI the
+/// classifier at `is_espnow_action` keys on, then the ESP-NOW body.
+fn espnow_frame(body: &[u8]) -> Vec<u8> {
+    let mut f = vec![0xd0, 0x00, 0x00, 0x00];
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 8]);   // Addr1: the peer
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);   // Addr2: the station
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);   // Addr3
+    f.extend_from_slice(&[0x10, 0x00]);         // sequence control
+    f.push(0x7f);                               // vendor-specific category
+    f.extend_from_slice(&[0x18, 0xfe, 0x34]);   // Espressif OUI
+    f.extend_from_slice(body);
+    f
+}
+
+#[test]
+fn espnow_action_from_the_guest_lands_in_the_espnow_tx_queue() {
+    let frame = espnow_frame(&[0x01, b'h', b'i']);
+    assert!(is_espnow_action(&frame));
+    // the same frame with another vendor's OUI, or in another category, is not ESP-NOW
+    let mut wrong_oui = frame.clone();
+    wrong_oui[25..28].copy_from_slice(&[0x00, 0x11, 0x22]);
+    let mut wrong_category = frame.clone();
+    wrong_category[24] = 0x04;
+    assert!(!is_espnow_action(&wrong_oui));
+    assert!(!is_espnow_action(&wrong_category));
+
+    let mut link = StationLink::default();
+    link.station_tx(&wrong_oui, 0);
+    assert!(link.take_espnow_frames().is_empty() && link.tx_dropped() == 0, "not ESP-NOW: neither queued nor counted dropped");
+
+    link.station_tx(&frame, 0);
+    assert_eq!(link.take_espnow_frames(), vec![frame.clone()]);
+
+    // a frame carrying the vendor IE at offset 32 plus the 4-byte FCS slot the
+    // guest descriptor appends is relayed without either (`station_tx`'s trim)
+    let mut ie_frame = espnow_frame(&[0x01, 0x02, 0x03, 0x04, 0xdd, 4, b'd', b'a', b't', b'a']);
+    ie_frame.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    link.station_tx(&ie_frame, 0);
+    assert_eq!(link.take_espnow_frames(), vec![ie_frame[..ie_frame.len() - 4].to_vec()]);
+}
+
+#[test]
+fn espnow_peer_frame_is_delivered_on_the_guest_receive_path() {
+    let frame = espnow_frame(&[0x01, b'h', b'i']);
+    let mut link = StationLink::default();
+    assert!(link.receive_espnow_frame(&frame[..23]).is_err(), "shorter than a MAC header");
+    link.receive_espnow_frame(&frame).unwrap();
+    assert!(!link.nothing_due(1_000_000), "a queued ESP-NOW frame is due at once");
+    assert_eq!(link.next_rx(1_000_000, false), Some(frame));
+    assert!(link.next_rx(1_000_400, false).is_none(), "delivered once, in order");
+}
+
+#[test]
+fn espnow_queues_stop_at_the_relay_depth() {
+    let frame = espnow_frame(&[0x01, b'x']);
+    let mut link = StationLink::default();
+    for _ in 0..RELAY_QUEUE { link.station_tx(&frame, 0); }
+    link.station_tx(&frame, 0);
+    assert_eq!(link.take_espnow_frames().len(), RELAY_QUEUE);
+    assert_eq!(link.tx_dropped(), 1, "the frame past the queue depth is dropped and counted");
+
+    let mut oversize = espnow_frame(&[0x01]);
+    oversize.resize(RELAY_FRAME_MAX + 1, 0x5a);
+    let mut link = StationLink::default();
+    link.station_tx(&oversize, 0);
+    assert!(link.take_espnow_frames().is_empty() && link.tx_dropped() == 1, "past RELAY_FRAME_MAX");
+
+    let mut link = StationLink::default();
+    for _ in 0..RELAY_QUEUE { link.receive_espnow_frame(&frame).unwrap(); }
+    assert!(link.receive_espnow_frame(&frame).unwrap_err().contains("queue full"));
 }

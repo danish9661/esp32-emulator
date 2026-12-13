@@ -70,6 +70,8 @@ pub struct SocBus {
     pub(crate) pins_active: bool,
     pub ble: esp_soc::ble::vhci::Ble,
     pub(crate) deep_sleep: bool,
+    // ULP FSM hook (ulp.rs): fixed-size state, stepped only from tick().
+    pub(crate) ulp: crate::ulp::Ulp,
     // One allocation shared by CPU translation and the command adapter (no flat CPU window).
     pub(crate) psram: Vec<u8>,
     /// Line re-derivations left before newly enabled UART interrupt bits reach the core (see `periph_write`).
@@ -121,6 +123,7 @@ impl SocBus {
             ena_hold: 0,
             dec_block: None,
             deep_sleep: false,
+            ulp: Default::default(),
             psram: Vec::new(),
         }
     }
@@ -393,6 +396,9 @@ impl SocBus {
             self.run_spi();
         }
         self.run_gp_spi();
+        // SLC DMA hook (flagged, minimal): a START/RESTART write takes effect at this same
+        // config horizon (the guest polls INT_RAW right after), gated off unless pending.
+        if self.periph.slc.dma_pending() { self.slc_step(); }
         self.flush_rmt();
         self.flush_gpio();
         // Clock, matrix and SCCB writes can start/stop autonomous sensor inputs
@@ -435,8 +441,16 @@ impl SocBus {
             // pulses (OneWire slots measured lowUs=0). Fall back to the
             // flush stamp only if the parallel vec ever desyncs.
             if stamped {
-                for (i, &(pin, level)) in changes.iter().enumerate() {
-                    self.board.gpio_output_at(cycles[i], &[(pin, level)], self.periph.gpio.gpio.enable, self.periph.gpio.gpio.out);
+                // Group consecutive changes sharing a cycle: the board
+                // contract batches by stamp, so same-cycle edges arrive
+                // together while sub-slice pulses (distinct cycles) stay
+                // separate and timed.
+                let mut i = 0;
+                while i < changes.len() {
+                    let mut j = i + 1;
+                    while j < changes.len() && cycles[j] == cycles[i] { j += 1; }
+                    self.board.gpio_output_at(cycles[i], &changes[i..j], self.periph.gpio.gpio.enable, self.periph.gpio.gpio.out);
+                    i = j;
                 }
             } else {
                 self.board.gpio_output_at(self.cycles, &changes, self.periph.gpio.gpio.enable, self.periph.gpio.gpio.out);
@@ -587,7 +601,7 @@ impl SocBus {
         }
         Ok(())
     }
-    fn dma_read_chain(&mut self, desc: u32, wanted: usize) -> Option<(Vec<u8>, u32)> {
+    pub(crate) fn dma_read_chain(&mut self, desc: u32, wanted: usize) -> Option<(Vec<u8>, u32)> {
         if wanted == 0 { return Some((Vec::new(), 0)); }
         let mut data = Vec::with_capacity(wanted);
         let mut last = 0;
@@ -605,7 +619,7 @@ impl SocBus {
         }).ok()?;
         (data.len() == wanted).then_some((data, last))
     }
-    fn dma_write_chain(&mut self, desc: u32, data: &[u8]) -> Option<u32> {
+    pub(crate) fn dma_write_chain(&mut self, desc: u32, data: &[u8]) -> Option<u32> {
         if data.is_empty() { return Some(0); }
         let mut pos = 0;
         let mut last = 0;
@@ -627,6 +641,9 @@ impl SocBus {
         (pos == data.len()).then_some(last)
     }
     fn run_gp_spi(&mut self) {
+        // GP-SPI slave DMA hook (flagged, minimal): stage OUTLINK presets at USR arm and
+        // drain staged MOSI after a frame; no-op unless a slave DMA link is started.
+        self.spi_slave_dma_step();
         for index in 0..2 {
             let Some((dma_len, rx_len, dma_rx)) = self.periph.spi[index]
                 .pending()
@@ -770,14 +787,27 @@ impl Bus for SocBus {
             self.deliver_board_inputs();
             for input in self.board.uart_rx(self.cycles) { self.periph.uart_pin_input(&input); self.irq_dirty = true; }
         }
+        // RMT RX sampling seam (hook only): an enabled RX channel samples its routed
+        // GPIO-matrix input (RMT_SIG_IN0+n, gpio_sig_map.h:177-191) over the APB ticks
+        // `periph.tick` is about to advance. Gated on rx_active: no RX, no work.
+        if self.periph.rmt.rx_active() {
+            let levels = std::array::from_fn(|n| self.periph.gpio.signal_input(crate::rmt::SIGNAL_IN0 + n));
+            self.periph.rmt.set_rx_levels(levels);
+        }
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
         if self.deep_sleep { self.timer_wake(); }
+        // ULP FSM hook (ulp.rs): restart timer + slices run here, after the
+        // RTC slow clock advanced, awake or in deep sleep alike.
+        self.ulp_tick();
         self.i2s_step(elapsed);
         self.flush_rmt();
         self.flush_gpio();
 
         if self.periph.wifi.clock_enabled { self.wifi_step(); }
+        if self.periph.emac.clock_enabled { self.eth_step(); }
+        if self.periph.slc.dma_pending() { self.slc_step(); }
+        if self.periph.spi[0].slave_dma_busy() || self.periph.spi[1].slave_dma_busy() { self.spi_slave_dma_step(); }
         u32::from(self.irq_dirty)
     }
 }
@@ -1347,6 +1377,41 @@ mod tests {
         assert_eq!(b.periph.cpu_lines(0), 0);
         b.write32(0x3ff0_00c4, 0).unwrap();
         assert!(b.periph.rmt.clock_enabled);
+    }
+
+    /// Classic RMT RX end to end through MMIO: GPIO4 routed to RMT_SIG_IN0 (signal 83)
+    /// is sampled by the bus hook; idle-high, a 3-tick low pulse and a high pulse that
+    /// idles out at the threshold of 10 pack one symbol and raise RX_END (bit 1).
+    /// At PLL 240 MHz one APB tick is 3 CPU cycles (the neighbor TX test's setup).
+    #[test]
+    fn classic_rmt_rx_samples_gpio4_through_mmio_and_raises_rx_end() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write32(0x3ff4_8070, 1 << 27).unwrap(); // rtc: APB = CPU/3 selection
+        b.write32(0x3ff0_003c, 2).unwrap(); // PLL 240 MHz
+        let rmt = 0x3ff5_6000;
+        b.write32(0x3ff4_9048, (2 << 12) | (1 << 9)).unwrap(); // GPIO4 IO_MUX: function + input enable
+        b.write32(0x3ff4_4130 + 4 * crate::rmt::SIGNAL_IN0 as u32, (1 << 7) | 4).unwrap(); // FUNC_IN_SEL: pin 4
+        b.write32(0x3ff0_00c0, 1 << 9).unwrap(); // RMT clock enable
+        b.write32(rmt + 0x20, (1 << 24) | (10 << 8) | 1).unwrap(); // CH0: 1 block, idle 10, div 1
+        b.write32(rmt + 0x24, (1 << 17) | (1 << 5) | (1 << 1) | (1 << 2)).unwrap(); // APB src, owner, RX_EN, MEM_WR_RST
+        b.write32(rmt + 0xa8, 1 << 1).unwrap(); // RX_END ch0 enable
+        assert!(b.periph.rmt.rx_active());
+        let feed = |b: &mut SocBus, level: bool, apb_ticks: u32| {
+            b.periph.gpio.set_input(4, level);
+            b.tick(apb_ticks * 3);
+        };
+        feed(&mut b, true, 2);
+        feed(&mut b, false, 3);
+        feed(&mut b, true, 2);
+        assert_eq!(b.read32(rmt + 0xa0), Ok(0), "no RX_END before the idle threshold");
+        feed(&mut b, true, 8);
+        assert_eq!(b.read32(rmt + 0x800), Ok(3 | (10 << 16) | (1 << 31)), "low 3, high 10 (idle timeout)");
+        assert_eq!(b.read32(rmt + 0xa0), Ok(1 << 1), "RX_END ch0");
+        assert_eq!(b.periph.rmt.irq_sources(), 1);
+        assert_eq!(b.periph.rmt.rx_count, 1);
+        assert_eq!(b.read32(rmt + 0x60).unwrap() & 0x3ff, 1, "STATUS waddr past one word");
+        b.write32(rmt + 0xac, 1 << 1).unwrap();
+        assert_eq!(b.periph.rmt.irq_sources(), 0);
     }
 
     /// Flash-cache decryption: with FLASH_CRYPT_CNT odd, a DROM-mapped

@@ -7,8 +7,9 @@ use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffec
 use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
 use esp_periph::usb_otg::{Dwc2, Dwc2Config};
 pub use esp_periph::rmt::RmtDma as Rmt;
-pub use esp_periph::{read_desc, reset_cause_name, Aes, DirtyMem, DmaDesc, Efuse, Gdma, GdmaInCh, GdmaOutCh, Gpio, I2s, RegRam, RmtTxCh, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, Timer, TimerGroup, Uart, UartLayout, UsbSerialJtag,
+pub use esp_periph::{read_desc, reset_cause_name, Aes, DirtyMem, DmaDesc, Efuse, FlashEncrypt, Gdma, GdmaInCh, GdmaOutCh, Gpio, I2s, RegRam, RmtTxCh, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, Timer, TimerGroup, Uart, UartLayout, UsbSerialJtag,
                     APB_HZ, DMA_ADDR_BASE, GDMA_CHANNELS, GDMA_CH_STRIDE, RMT_MEM_WORDS, RST_POWERON, RST_RTCWDT_CPU, RST_RTCWDT_RTC, RST_RTCWDT_SYS, RST_SW_CPU, RST_SW_SYS, RTC_SLOW_HZ, SYSTIMER_HZ, XTAL_HZ};
+use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_4BIT, XTS_LAYOUT_STANDALONE_64};
 use std::collections::HashMap;
 
 pub const PERIPH_BASE: u32 = 0x6000_0000;
@@ -43,6 +44,10 @@ pub const SRC_TG1_WDT: usize = 55;
 pub const SRC_SYSTIMER_T0: usize = 57;
 pub const SRC_SYSTIMER_T1: usize = 58;
 pub const SRC_SYSTIMER_T2: usize = 59;
+/// ETS_APB_ADC_INTR_SOURCE (IDF v5.5.4 components/soc/esp32s3/include/soc/interrupts.h:84,
+/// counted from ETS_SPI_MEM_REJECT_CACHE_INTR_SOURCE=60 at :79; ETS_DMA_IN_CH0=66 at :85
+/// cross-checks the count).
+pub const SRC_APB_ADC: usize = 65;
 pub const SRC_DMA_IN_CH0: usize = 66;
 pub const SRC_DMA_OUT_CH0: usize = 71;
 pub const SRC_FROM_CPU0: usize = 79;
@@ -98,16 +103,34 @@ pub struct LcdCam { pub ram: RegRam, cam_ctrl: u32, pub cam_ctrl1: u32, pub int_
                     pub frame_cycles: u64, pub acc: u64, pub frames: u64, pub dropped: u64,
                     // LCD side (RGB / DPI mode): the panel is refreshed from a GDMA out-channel on trigger 5
                     pub lcd_clock: u32, pub lcd_user: u32, pub lcd_ctrl: u32, pub lcd_ctrl1: u32, pub lcd_acc: u64, pub lcd_frames: u64, pub lcd_line: Vec<u8>, pub lcd_fifo: std::collections::VecDeque<u8>, pub lcd_log: bool,
+                    // LCD i80 command phase (below): CMD_VAL, emitted cmd bytes, phase state
+                    pub lcd_cmd_val: u32, pub lcd_cmds: Vec<u8>, pub lcd_cmd_sent: usize, pub lcd_cmd_phase: bool, pub lcd_cmd_cycles: u8,
                     cam_frame: Option<std::sync::Arc<Vec<u8>>>, cam_active: bool, cam_clock_active: bool,
                     clock_enabled: bool, pub frame_dropped: bool, pub frame_start: u64 }
 impl Default for LcdCam { fn default() -> Self { Self::new() } }
 
 impl LcdCam {
     pub fn new() -> Self { LcdCam { ram: RegRam::new(), cam_ctrl: 0, cam_ctrl1: 0, int_raw: 0, int_ena: 0, running: false, cam_active: false, cam_clock_active: false, cam_frame: None, clock_enabled: false, frame_dropped: false, frame_start: 0, frame_cycles: CPU_HZ / 10, acc: 0, frames: 0, dropped: 0,
-                                    lcd_clock: 0, lcd_user: 0, lcd_ctrl: 0, lcd_ctrl1: 0, lcd_acc: 0, lcd_frames: 0, lcd_line: Vec::new(), lcd_fifo: std::collections::VecDeque::new(), lcd_log: false } }
+                                    lcd_clock: 0, lcd_user: 0, lcd_ctrl: 0, lcd_ctrl1: 0, lcd_acc: 0, lcd_frames: 0, lcd_line: Vec::new(), lcd_fifo: std::collections::VecDeque::new(), lcd_log: false,
+                                    lcd_cmd_val: 0, lcd_cmds: Vec::new(), lcd_cmd_sent: 0, lcd_cmd_phase: false, lcd_cmd_cycles: 0 } }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     /// LCD RGB mode running: LCD_START (USER bit 27) with LCD_RGB_MODE_EN (CTRL bit 31).
     pub fn lcd_running(&self) -> bool { self.lcd_user & (1 << 27) != 0 && self.lcd_ctrl & (1 << 31) != 0 }
+    /// LCD i80 mode running: LCD_START (USER bit 27) with LCD_CMD (bit 26): "Be able to
+    /// send command in LCD sequence when LCD starts" (IDF v5.5.4 soc/lcd_cam_reg.h:493-499).
+    pub fn lcd_i80_running(&self) -> bool { self.lcd_user & (1 << 27) != 0 && self.lcd_user & (1 << 26) != 0 }
+    /// Data phase: i80 running and the command phase has been emitted/consumed.
+    pub fn lcd_data_phase(&self) -> bool { self.lcd_i80_running() && !self.lcd_cmd_phase }
+    /// First data byte ends the command phase and lands in the same `lcd_fifo` the RGB
+    /// path streams through (clamped so a guest burst cannot grow it without bound).
+    /// `dma_lcd_step` (bus/dma.rs) emits each pending `lcd_cmds` byte once (DC=0,
+    /// tracked by `lcd_cmd_sent`, so a data byte pushed before the first tick still
+    /// follows its command) before draining `lcd_fifo` bytes as data (DC=1) to the
+    /// board's `lcd_i80` hook at the RGB cadence, instead of RGB frames.
+    pub fn lcd_push_data_byte(&mut self, b: u8) {
+        self.lcd_cmd_phase = false;
+        if self.lcd_fifo.len() < 65536 { self.lcd_fifo.push_back(b); }
+    }
     /// (active width, active height, bytes per pixel, CPU cycles per frame) from the timing registers.
     pub fn lcd_geometry(&self) -> (u32, u32, u32, u64) {
         // the registers hold (value - 1): lcd_ll_set_horizontal/vertical_timing
@@ -124,16 +147,27 @@ impl LcdCam {
         (ha, va, bpp, frame_px * CPU_HZ / pclk)
     }
     pub fn read(&self, off: u32) -> u32 {
-        match off { 0x00 => self.lcd_clock, 0x04 => self.cam_ctrl, 0x08 => self.cam_ctrl1, 0x14 => self.lcd_user & !((1 << 20) | (1 << 28)), 0x1c => self.lcd_ctrl, 0x20 => self.lcd_ctrl1,
+        match off { 0x00 => self.lcd_clock, 0x04 => self.cam_ctrl, 0x08 => self.cam_ctrl1, 0x14 => self.lcd_user & !((1 << 20) | (1 << 28)), 0x1c => self.lcd_ctrl, 0x20 => self.lcd_ctrl1, 0x28 => self.lcd_cmd_val,
                     0x64 => self.int_ena, 0x68 => self.int_raw, 0x6c => self.int_raw & self.int_ena, _ => self.ram.read(off) }
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
             0x00 => self.lcd_clock = v,
-            0x14 => { let was = self.lcd_running(); self.lcd_user = v;
-                      if v & (1 << 28) != 0 { self.lcd_line.clear(); self.lcd_fifo.clear(); self.lcd_acc = 0; }                       // LCD_RESET
+            0x14 => { let was = self.lcd_running(); let was_i80 = self.lcd_i80_running(); self.lcd_user = v;
+                      if v & (1 << 28) != 0 { self.lcd_line.clear(); self.lcd_fifo.clear(); self.lcd_acc = 0; self.lcd_cmd_phase = false; self.lcd_cmds.clear(); self.lcd_cmd_sent = 0; } // LCD_RESET
                       if !was && self.lcd_running() { self.lcd_line.clear(); self.lcd_acc = 0; }
+                      // i80 command phase (lcd_cam_reg.h:493-527,726-736): the START&CMD
+                      // rising edge emits CMD_VAL's low byte for 1 cycle, or 2 with
+                      // CMD_2_CYCLE_EN (bit 31); the first data byte ends the phase.
+                      if !was_i80 && self.lcd_i80_running() && v & (1 << 28) == 0 {
+                          self.lcd_cmd_phase = true;
+                          self.lcd_cmd_cycles = if v & (1 << 31) != 0 { 2 } else { 1 };
+                          if self.lcd_cmds.len() < 65536 { self.lcd_cmds.push((self.lcd_cmd_val & 0xff) as u8); }
+                          if self.lcd_log { eprintln!("[lcd] i80 cmd {:#04x} ({} cycles)", self.lcd_cmd_val & 0xff, self.lcd_cmd_cycles); }
+                      }
+                      if !self.lcd_i80_running() { self.lcd_cmd_phase = false; }
                       if self.lcd_log { eprintln!("[lcd] USER <- {:#010x} (start {} reset {} update {})", v, v >> 27 & 1, v >> 28 & 1, v >> 20 & 1); } }
+            0x28 => self.lcd_cmd_val = v, // LCD_CMD_VAL
             0x18 => { if v & (1 << 27) != 0 { self.lcd_fifo.clear(); if self.lcd_log { eprintln!("[lcd] AFIFO reset"); } } self.ram.write(off, v); }   // LCD_MISC.AFIFO_RESET
             0x1c => self.lcd_ctrl = v, 0x20 => self.lcd_ctrl1 = v,
             0x04 => { self.cam_ctrl = v & !(1 << 4); self.refresh_cam_active(); }                                                                          // CAM_UPDATE (self-clearing)
@@ -284,6 +318,11 @@ pub struct Peripherals {
     pub wdev: Wdev,
     pub i2c_mst: I2cMst,
     pub gdma: Gdma,
+    /// APB SARADC (block 0x40 at DR_REG_APB_SARADC_BASE 0x60040000, IDF v5.5.4
+    /// components/soc/esp32s3/register/soc/reg_base.h:57): DIGI continuous model at the S3
+    /// layout. The GDMA trigger-8 bus hook is not wired on this chip yet (the C3/C6 buses
+    /// drain it; `esp32s3/src/bus/dma.rs` is where the mirror step belongs).
+    pub adc: esp_periph::sar_adc::SarAdc,
     pub i2s0: I2s,
     pub i2s1: I2s,
     pub rmt: Rmt,
@@ -307,6 +346,10 @@ pub struct Peripherals {
     pub sdmmc: Box<Sdmmc>,
     /// CPU cycles before this peripheral set was built: the card's time runs on through a chip reset
     pub sd_cycle_base: u64,
+    /// Manual flash encryption (XTS-AES at DR_REG_EXT_MEM_ENC 0x600CC000,
+    /// IDF v5.5.4 `soc/esp32s3/include/soc/soc.h:27`); key/enable synced from
+    /// eFuse in `pre_access`. Not the RF "FE" block (0x60006000) above.
+    pub flash_enc: FlashEncrypt,
 }
 
 /// The USB-OTG and SDMMC blocks, whose entries in the table below are optional.
@@ -321,6 +364,15 @@ pub const SIG_SDHOST_CARD_WRITE_PRT: [usize; SLOTS] = [196, 197];
 
 // Every peripheral, where it sits, and its interrupt source numbers. Entries for one block are
 // tried in order: a range-limited entry goes before the full-block one behind it.
+// The SDIO slave (blocks 0x0b HINF / 0x15 SLCHOST / 0x18 SLC, named in `block_name` below) is
+// deliberately unmounted — BLOCKED on an unsourced SLC register map, see `esp_periph::sdio`:
+// IDF v5.5.4 sources the bases (soc/esp32s3/register/soc/reg_base.h:19,26,29), the SLCHOST map
+// (register/soc/host_reg.h:55,1157; offsets identical to the shared core's) and source 12
+// (include/soc/interrupts.h:30, interrupts.c:22), but has no sdio_slc_reg.h/sdio_slc_struct.h
+// and no hal/esp32s3 sdio_slave_ll.h, and soc_caps.h defines no SOC_SDIO_SLAVE_SUPPORTED.
+// Unblock: that header pair (or an S3 TRM SDIO-slave chapter) plus ll semantics; the mount is
+// then three aliases here (0x0b/0x15/0x18 into the core's offset space, source 12) and a bus
+// DMA adapter mirroring `esp32c6::sdio`.
 device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), (ClockDomain::Apb, 3), (ClockDomain::RtcSlow, 1600), (ClockDomain::Cpu, 1)];
     0x00 "UART0" (uart[0]) => [SRC_UART0];
     0x10 "UART1" (uart[1]) => [SRC_UART1];
@@ -351,6 +403,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x13 "I2C0" optional (i2c[0]) => [SRC_I2C0];
     0x27 "I2C1" optional (i2c[1]) => [SRC_I2C1];
     0x41 "LCD_CAM" (lcd_cam) => [SRC_LCD_CAM];
+    0x40 "APB_SARADC" (adc) => [SRC_APB_ADC];
     0x24 "SPI2" (spi2) => [SRC_SPI2];
     0x25 "SPI3" (spi3) => [SRC_SPI3];
     0x17 "PCNT" (pcnt) => [SRC_PCNT];
@@ -364,6 +417,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), 
     0x35 "WDEV" (wdev) => [];
     0x3a "AES" (aes) => [SRC_AES];
     0x3c "RSA" (rsa) => [SRC_RSA];
+    0xcc "XTS_AES" (flash_enc) => [];
     0x06 "FE" (fe) @ 0x174..=0x177 => [];
     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
     // the data FIFOs (0x1000..0xffff) alias-dispatch into the same core: fifo[ep] at +0x1000 ep
@@ -395,8 +449,10 @@ impl DeviceSet for Peripherals {
         match block {
             0xc2 if !write => self.intmatrix.status = self.source_status(),   // INTERRUPT_*_STATUS reads the live sources
             0x35 => self.wifi.now_cycles = self.clock.cycles(),               // TSF timestamps
+            0x40 => self.adc.now_cycles = self.clock.cycles(),                // APB_SARADC samples analog sources at this time
             0x08 => self.rtc.now_cycles = self.clock.cycles(),                // SENS ADC samples analog sources at this time
             SDMMC_BLOCK => self.sdmmc_pre_access(),
+            0xcc => self.flash_enc.sync_from_efuse(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT),
             _ => {}
         }
     }
@@ -411,11 +467,12 @@ impl Peripherals {
             timg: [TimerGroup::new(), TimerGroup::new()], intmatrix: IntMatrix::new(), gpio: Gpio::new(), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), twai: Twai::new(false), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
-            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
+            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), adc: esp_periph::sar_adc::SarAdc::new_s3(CPU_HZ), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
             io_mux: RegRam::new(), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
             clock: Self::new_clock(),
             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
             usb_otg: Self::new_usb_otg(), sdmmc: Box::new(Sdmmc::new(SdmmcLayout::Esp32)), sd_cycle_base: 0,
+            flash_enc: FlashEncrypt::new(XTS_LAYOUT_STANDALONE_64),
         }
     }
 
@@ -429,6 +486,35 @@ impl Peripherals {
     /// components/soc/esp32s3/register/soc/rtc_cntl_reg.h:3071-3077, efuse_reg.h:510-516, and
     /// hal/esp32s3/include/hal/usb_wrap_ll.h:56-67 (`usb_wrap_ll_phy_enable_external`, which
     /// TinyUSB's PHY setup calls with `false`).
+    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [20:18] in
+    /// RD_REPEAT_DATA1 (efuse +0x34) has odd parity (IDF v5.5.4
+    /// `soc/esp32s3/register/soc/efuse_reg.h:391-398`). Seeded from the same
+    /// eFuse register image the classic/`--efuse-regs` paths load (the
+    /// shared `esp_periph::Efuse` RAM); boot-path enforcement itself is
+    /// guest-ROM territory.
+    pub fn flash_encryption_enabled(&self) -> bool {
+        efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    /// SECURE_BOOT_EN: RD_REPEAT_DATA2 (+0x38) bit 20
+    /// (`efuse_reg.h:474-480`). On the S3 this is the Secure Boot V2 enable;
+    /// there is no V1 enable field (SBV1 is a classic-ESP32 mechanism), so
+    /// `secure_boot_v1_enabled` below is permanently false — the SBV1
+    /// digest derivation remains a library-level helper
+    /// (`esp_periph::sbv1_abstract`, pinned in `esp-periph/src/efuse.rs`).
+    pub fn secure_boot_v2_enabled(&self) -> bool {
+        efuse_secure_boot_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    pub fn secure_boot_v1_enabled(&self) -> bool { false }
+
+    /// Hardware XTS key from the KEY block whose purpose is
+    /// XTS_AES_128_KEY (or the XTS_AES_256_KEY_1/_2 pair), storage-reversed;
+    /// see `esp_periph::efuse_xts_key`.
+    pub fn xts_flash_key(&self) -> Option<Vec<u8>> {
+        efuse_xts_key(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
     pub fn usb_phy_to_otg(&self) -> bool {
         let conf = self.rtc.ram.read(0x120);
         if conf & (1 << 20) != 0 { conf & (1 << 19) != 0 } else { self.efuse.read(0x34) & (1 << 25) != 0 }
@@ -486,7 +572,7 @@ impl Peripherals {
             0x18 => "SLC", 0x19 => "LEDC", 0x1c => "NRX", 0x1d => "BB", 0x1e => "PWM0", 0x1f => "TIMG0", 0x20 => "TIMG1", 0x21 => "RTC_SLOWMEM", 0x23 => "SYSTIMER",
             0x24 => "SPI2", 0x25 => "SPI3", 0x26 => "APB_CTRL", 0x27 => "I2C1", 0x28 => "SDMMC", 0x2a => "PERI_BACKUP", 0x2b => "TWAI", 0x2c => "PWM1", 0x2d => "I2S1", 0x2e => "UART2", 0x33 => "WIFI_MAC", 0x34 => "WIFI_MAC2", 0x35 => "WDEV", 0x0e => "I2C_MST",
             0x38 => "USB_SERIAL_JTAG", 0x39 => "USB_WRAP", 0x3a => "AES", 0x3b => "SHA", 0x3c => "RSA", 0x3d => "DS", 0x3e => "HMAC", 0x3f => "GDMA", 0x40 => "APB_SARADC", 0x41 => "LCD_CAM", 0x80 => "USB_OTG",
-            0xc0 => "SYSTEM", 0xc1 => "SENSITIVE", 0xc2 => "INTERRUPT", 0xc4 => "EXTMEM", 0xc5 => "MMU", 0xce => "ASSIST_DEBUG", 0xcf => "ASSIST_DEBUG2", 0xd0 => "WCL",
+            0xc0 => "SYSTEM", 0xc1 => "SENSITIVE", 0xc2 => "INTERRUPT", 0xc4 => "EXTMEM", 0xc5 => "MMU", 0xcc => "XTS_AES", 0xce => "ASSIST_DEBUG", 0xcf => "ASSIST_DEBUG2", 0xd0 => "WCL",
             _ => "?",
         }
     }
@@ -627,4 +713,145 @@ impl Peripherals {
     }
     /// SYSTEM_CORE_1_CONTROL_0: (clkgate_en, reseting, runstall)
     pub fn core1_control(&self) -> (bool, bool, bool) { let v = self.system.ram.read(0); (v & 2 != 0, v & 4 != 0, v & 1 != 0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// LCD RGB registers (IDF v5.5.4 soc/lcd_cam_reg.h): LCD_START (USER bit 27) alone does
+    /// not run, LCD_RGB_MODE_EN (CTRL bit 31) completes it; the timing words decode to the
+    /// geometry, the LCD_VSYNC raw bit reaches INT_ST/irq only through INT_ENA, and
+    /// LCD_RESET (USER bit 28) is self-clearing and drops the line/FIFO state. Register
+    /// level only: no panel, GDMA or i80 command/data phase is claimed here.
+    #[test]
+    fn lcd_rgb_registers_gate_running_geometry_and_vsync_int() {
+        let mut cam = LcdCam::new();
+        cam.write(0x00, 0x1234_5600); assert_eq!(cam.read(0x00), 0x1234_5600, "LCD_CLOCK");
+        cam.write(0x14, (1 << 27) | (1 << 23)); assert!(!cam.lcd_running(), "START without RGB mode");
+        cam.write(0x1c, (1 << 31) | (59 << 11) | (69 << 21));   // RGB en, VA 60, VT 70 (value-1 fields)
+        cam.write(0x20, (79 << 8) | (99 << 20));                // HA 80, HT 100
+        assert!(cam.lcd_running());
+        let (ha, va, bpp, cycles) = cam.lcd_geometry();
+        assert_eq!((ha, va, bpp), (80, 60, 2), "geometry from CTRL/CTRL1, 16-bit USER");
+        assert!(cycles > 0);
+        cam.write(0x64, 1); cam.int_raw |= 1;                   // INT_ENA LCD_VSYNC, raw set as a finished frame leaves it
+        assert_eq!(cam.read(0x68), 1); assert_eq!(cam.read(0x6c), 1, "INT_ST masked by INT_ENA"); assert!(cam.irq());
+        cam.write(0x70, 1); assert_eq!(cam.read(0x68), 0); assert!(!cam.irq(), "INT_CLR drops the raw bit");
+        cam.lcd_fifo.extend([1, 2, 3]); cam.lcd_line = vec![9]; cam.lcd_acc = 123;
+        cam.write(0x14, (1 << 27) | (1 << 28) | (1 << 23));     // LCD_RESET with START
+        assert_eq!(cam.read(0x14) & ((1 << 28) | (1 << 20)), 0, "RESET/UPDATE read back self-cleared");
+        assert!(cam.lcd_fifo.is_empty() && cam.lcd_line.is_empty() && cam.lcd_acc == 0, "reset drops queued bytes");
+        assert!(cam.lcd_running(), "START survives the reset bit");
+    }
+
+    /// LCD i80 command phase (IDF v5.5.4 soc/lcd_cam_reg.h:493-527,726-736): CMD_VAL
+    /// (0x28) reads back; the START+CMD rising edge emits its low byte for 2 cycles with
+    /// CMD_2_CYCLE_EN (1 without), and the first data byte lands in `lcd_fifo` (the RGB
+    /// FIFO observable) ending the phase. Panel/DMA burst delivery is the named seam on
+    /// `lcd_push_data_byte`, not claimed here.
+    #[test]
+    fn lcd_i80_command_phase_emits_cmd_then_data() {
+        let mut cam = LcdCam::new();
+        cam.write(0x28, 0x2c); assert_eq!(cam.read(0x28), 0x2c, "LCD_CMD_VAL");
+        cam.write(0x14, (1 << 26) | (1 << 31)); // CMD + 2-cycle, no START
+        assert!(!cam.lcd_i80_running() && cam.lcd_cmds.is_empty() && !cam.lcd_cmd_phase);
+        cam.write(0x14, (1 << 27) | (1 << 26) | (1 << 31)); // START+CMD rising
+        assert!(cam.lcd_i80_running() && cam.lcd_cmd_phase && !cam.lcd_data_phase());
+        assert_eq!(cam.lcd_cmd_cycles, 2); assert_eq!(cam.lcd_cmds, vec![0x2c]);
+        assert_ne!(cam.read(0x14) & (1 << 26), 0, "LCD_CMD readable");
+        cam.lcd_push_data_byte(0xab);
+        assert!(!cam.lcd_cmd_phase && cam.lcd_data_phase(), "first data byte ends cmd phase");
+        assert_eq!(cam.lcd_fifo.back(), Some(&0xab), "data byte in the RGB fifo observable");
+        cam.write(0x14, 0); assert!(!cam.lcd_i80_running() && !cam.lcd_cmd_phase);
+        cam.write(0x14, (1 << 27) | (1 << 26)); // 1-cycle variant, no 2-cycle bit
+        assert_eq!(cam.lcd_cmd_cycles, 1); assert_eq!(cam.lcd_cmds, vec![0x2c, 0x2c]);
+        cam.write(0x14, 1 << 27); assert!(!cam.lcd_i80_running()); assert_eq!(cam.lcd_cmds.len(), 2, "RGB START emits no cmd");
+    }
+
+    /// The APB_SARADC mount (block 0x40 at 0x60040000, source ETS_APB_ADC=65): a one-item
+    /// SAR1 pattern (atten3, ch0 = GPIO1) timed by TIMER_TARGET converts into the S3
+    /// ADC1 data-status register at +0x40 through the mounted device, not register RAM.
+    #[test]
+    fn apb_saradc_mount_converts_into_the_s3_data_register() {
+        let mut p = Peripherals::new([0; 6]);
+        p.adc.analog.set_raw(1, 0x800);
+        p.write32(0x6004_0018, 3 << 18);              // SAR1_PATT_TAB1: atten3 ch0
+        p.write32(0x6004_006c, (1 << 31) | 0x3fff);   // DMA_CONF at S3 0x6c
+        assert_eq!(p.read32(0x6004_006c), (1 << 31) | 0x3fff, "DMA_CONF readback through the mount");
+        p.write32(0x6004_0004, (1 << 24) | (1 << 12)); // TIMER_EN | TIMER_TARGET=1
+        p.tick(90); // 30 APB ticks at CPU/3 -> conversions of the single item
+        assert_eq!(p.read32(0x6004_0040), 0x800, "ADC1_DATA_STATUS at S3 +0x40");
+        assert_ne!(p.read32(0x6004_0060) & (1 << 31), 0, "ADC1_DONE raw at S3 INT_RAW +0x60");
+        assert_eq!(p.source_status()[65 / 32] & (1 << (65 % 32)), 0, "INT_ENA clear: source 65 stays low");
+        p.write32(0x6004_005c, 1 << 31);              // INT_ENA ADC1_DONE at S3 +0x5c
+        assert_ne!(p.source_status()[65 / 32] & (1 << (65 % 32)), 0, "ETS_APB_ADC (65) asserts masked by INT_ENA");
+
+    }
+
+    /// Mounted-path proof mirroring the classic `classic_spi_encrypt_*` test:
+    /// guest burns KEY0 (XTS_AES_128_KEY purpose) + SPI_BOOT_CRYPT_CNT +
+    /// SECURE_BOOT_EN through the eFuse PGM window at 0x60007000, then drives
+    /// the XTS-AES block at 0x600CC000 (IDF v5.5.4
+    /// `soc/esp32s3/include/soc/soc.h:27`, `hwcrypto_reg.h:115-124`); the
+    /// key/enable reach the device only via the `pre_access` eFuse sync.
+    /// Ciphertext is the espsecure AES-XTS vector for keyfile 0x00..0x1f at
+    /// 0x1000 (pinned in `esp-periph/src/flash_encrypt.rs`).
+    #[test]
+    fn xts_flash_encryption_mounts_and_secure_boot_en_reads_back() {
+        const EFUSE: u32 = 0x6000_7000;
+        const XTS: u32 = 0x600c_c000;
+        let mut p = Peripherals::new([0; 6]);
+        assert!(!p.flash_encryption_enabled() && !p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
+        assert_eq!(p.xts_flash_key(), None);
+        // Burn KEY0 (block 4) with reversed-storage keyfile bytes 0x00..0x1f.
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w)); // PGM_DATA window
+        }
+        p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // CMD: PGM_CMD block 4
+        // Burn BLK0: PGM word2 -> RD_REPEAT_DATA1 (+0x34): CNT=001, KEY_PURPOSE_0=4;
+        // PGM word3 -> RD_REPEAT_DATA2 (+0x38): SECURE_BOOT_EN bit20.
+        p.write32(EFUSE + 8, (1 << 18) | (4 << 24));
+        p.write32(EFUSE + 12, 1 << 20);
+        p.write32(EFUSE + 0x1d4, 2 /* PGM_CMD block 0 */); // CMD: PGM_CMD block 0
+        assert!(p.flash_encryption_enabled(), "odd SPI_BOOT_CRYPT_CNT parity");
+        assert!(p.secure_boot_v2_enabled());
+        assert!(!p.secure_boot_v1_enabled(), "no SBV1 field on S3");
+        assert_ne!(p.read32(EFUSE + 0x38) & (1 << 20), 0, "SECURE_BOOT_EN guest readback");
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
+        // Manual encrypt, LL order: linesize, destination, physical, plain, trigger.
+        p.write32(XTS + 0x40, 1); // LINESIZE: 32 bytes
+        p.write32(XTS + 0x44, 0); // DESTINATION: flash
+        p.write32(XTS + 0x48, 0x1000);
+        let plain: Vec<u8> = (0..32).collect();
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(XTS + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(XTS + 0x4c, 1); // TRIGGER
+        assert_eq!(p.read32(XTS + 0x58), 2, "STATE RELEASE");
+        p.write32(XTS + 0x50, 1); // RELEASE
+        assert_eq!(p.read32(XTS + 0x58), 3, "STATE USE");
+        let mut cipher = [0u8; 32];
+        for (i, slot) in cipher.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&p.read32(XTS + 4 * i as u32).to_le_bytes());
+        }
+        assert_eq!(cipher.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "2755cc2435194803de92960f67cda56154da1a9b073f34201ae66a6aba34a2f3", "espsecure AES-XTS vector via the mount");
+        let key = p.xts_flash_key().unwrap();
+        esp_periph::xts_aes_crypt(&key, 0x1000, &mut cipher, false);
+        assert_eq!(cipher.to_vec(), plain, "decrypt(encrypt(x)) == x");
+        // CNT parity flips even (001 -> 011): TRIGGER is refused.
+        p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears the PGM window
+        p.write32(EFUSE + 8, 1 << 19);
+        p.write32(EFUSE + 0x1d4, 2 /* PGM_CMD block 0 */);
+        assert!(!p.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
+        p.write32(XTS + 0x54, 1); // DESTROY
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(XTS + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(XTS + 0x4c, 1);
+        assert_eq!(p.read32(XTS + 0x58), 0, "STATE stays IDLE on even parity");
+        assert_eq!(p.read32(XTS), u32::from_le_bytes([0, 1, 2, 3]), "plaintext window unchanged");
+    }
 }

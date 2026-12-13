@@ -33,6 +33,11 @@ pub fn step<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<(), Trap> { step_outco
 /// specification's CLIC (`Cpu::clic_std`), `mintthresh`.
 pub const CLIC_IRQ_LEVEL_SHIFT: u32 = 8;
 pub const CLIC_IRQ_SHV: u32 = 1 << 16;
+/// The candidate is a core-local CLIC ID 0..15 (the CLIC specification retains the basic
+/// IDs: 3 = machine software, 7 = machine timer), so bits 4:0 hold the literal ID, not
+/// `ID - 16`. Carried through `Trap::Interrupt` so `Soc::interrupt_taken` can tell it from
+/// external line 3 (ID 19). Bit 17 is otherwise unused in the presented encoding.
+pub const CLIC_IRQ_INTERNAL: u32 = 1 << 17;
 /// IDF's CPU lines 0-31 are CLIC IDs 16-47 (ESP-IDF v5.5.3 riscv/include/esp_private/interrupt_clic.h:40-41).
 pub const CLIC_EXT_OFFSET: u32 = 16;
 
@@ -48,7 +53,8 @@ pub const CLIC_EXT_OFFSET: u32 = 16;
 fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutcome {
     use crate::state::{mcause, mstatus};
     let level = (irq >> CLIC_IRQ_LEVEL_SHIFT) & 0xff;
-    let (line, id) = (irq & 0x1f, (irq & 0x1f) + CLIC_EXT_OFFSET);
+    let raw = irq & 0x1f;
+    let id = if irq & CLIC_IRQ_INTERNAL != 0 { raw } else { raw + CLIC_EXT_OFFSET };
     cpu.insn_count += 1; cpu.cycle_count += 1;
     cpu.mepc = pc;
     cpu.mtval = 0;
@@ -70,7 +76,7 @@ fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutco
     } else {
         cpu.pc = cpu.mtvec & !0x3f;
     }
-    StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(line)), control: None }
+    StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(raw | (irq & CLIC_IRQ_INTERNAL))), control: None }
 }
 
 /// Execute one slow-path event and retain its exact fetch window and trap timing.
@@ -93,12 +99,13 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
                 // the previous one in hidden state for `mret`. mcause stays the plain ID software expects.
                 let level = (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff;
                 if cpu.mie_enabled() && level > cpu.mil.max(cpu.mintthresh) {
-                    let line = line & 0x1f;
+                    let raw = line & 0x1f;
+                    let id = if line & CLIC_IRQ_INTERNAL != 0 { raw } else { raw + CLIC_EXT_OFFSET };
                     cpu.insn_count += 1; cpu.cycle_count += 1;
-                    cpu.trap(0x8000_0000 | (line + CLIC_EXT_OFFSET), 0, pc);   // the CLIC ID: _global_interrupt_handler subtracts 16
+                    cpu.trap(0x8000_0000 | id, 0, pc);   // the CLIC ID: _global_interrupt_handler subtracts 16
                     cpu.mil = level;
                     cpu.pc = cpu.mtvec & !3;
-                    return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(line)), control: None };
+                    return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(raw | (line & CLIC_IRQ_INTERNAL))), control: None };
                 }
             } else if cpu.clic {
                 {

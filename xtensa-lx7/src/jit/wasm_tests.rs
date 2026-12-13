@@ -425,7 +425,7 @@ pub fn run_tests() -> u32 {
     scheduler::event_writers();
     tests += 5;
     tests += reboot::esp32sim_test_region_ownership();
-    tests += memory::extension_deferral() + memory::flat_ram_bounds() + regions::regions() + pie_accx::run_tests() + pie_accx::held_and_coalesced();
+    tests += memory::extension_deferral() + memory::flat_ram_bounds() + regions::regions() + pie_accx::run_tests() + pie_accx::held_and_coalesced() + pie_accx::arith32_mul() + pie_accx::misc_reg() + pie_accx::relu_prelu() + pie_accx::cmul_s16() + pie_accx::zip_unzip() + pie_accx::r2bf() + pie_accx::slc_src_i() + pie_accx::srs_accx() + pie_accx::arith_ld_st() + pie_accx::vmem_xp_usar() + pie_accx::qr_srcq_ld() + pie_accx::ldbc() + pie_accx::fft_store();
     tests += memory::code_page_flag();
     scheduler::retention();
     tests += 1;

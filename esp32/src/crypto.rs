@@ -744,4 +744,55 @@ mod dport_tests {
         assert!(p.crypto_enabled[2]);
         assert_eq!(p.read32(0x3ff0_2818), 1);
     }
+
+    /// Classic eFuse programming flow through the mounted Peripherals
+    /// (base 0x3FF5A000, esp32/src/periph.rs ClassicEfuse): burn a BLK1
+    /// key via its WDATA window + CMD PGM_CMD, verify the RDATA readback,
+    /// then burn RD_DIS/WR_DIS in BLK0 and verify the key is unreadable
+    /// via RDATA, unchangeable by a re-burn, and visible only to the
+    /// hardware-key path (`hardware_key(1)`), as on silicon.
+    #[test]
+    fn classic_efuse_blk1_burn_rd_dis_gates_readback_and_reburn() {
+        const EFUSE: u32 = 0x3ff5_a000;
+        const BLK0_WDATA: u32 = EFUSE + 0x1c;
+        const BLK1_WDATA: u32 = EFUSE + 0x98;
+        const BLK0_RDATA: u32 = EFUSE;
+        const BLK1_RDATA: u32 = EFUSE + 0x38;
+        const CMD: u32 = EFUSE + 0x104;
+        fn burn(p: &mut Peripherals, wdata: u32, words: &[u32]) {
+            for (i, w) in words.iter().enumerate() { p.write32(wdata + 4 * i as u32, *w); }
+            p.write32(CMD, 2); // CMD PGM_CMD
+        }
+        let mut p = Peripherals::new([0; 6]);
+        // Storage = reversed keyfile key 0x00..0x1f (espefuse burn pattern).
+        let storage: [u8; 32] = std::array::from_fn(|i| (31 - i) as u8);
+        let words: Vec<u32> = storage.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        burn(&mut p, BLK1_WDATA, &words);
+        assert_eq!(p.read32(CMD), 2, "CMD reads back the burn once (busy)");
+        assert_eq!(p.read32(CMD), 0);
+        for (i, w) in words.iter().enumerate() {
+            assert_eq!(p.read32(BLK1_RDATA + 4 * i as u32), *w, "BLK1 word{i} readable before RD_DIS");
+        }
+        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
+        assert_eq!(p.efuse.hardware_key(1), key);
+        // BLK0 word0 := RD_DIS bit16 (BLK1) | WR_DIS bit0 (protects the
+        // RD_DIS field) | WR_DIS bit7 (protects BLK1), in one burn.
+        burn(&mut p, BLK0_WDATA, &[(1 << 16) | (1 << 7) | 1, 0, 0, 0, 0, 0, 0]);
+        for i in 0..8 {
+            assert_eq!(p.read32(BLK1_RDATA + 4 * i as u32), 0, "BLK1 word{i} hidden by RD_DIS");
+        }
+        let blk0_w0 = p.read32(BLK0_RDATA);
+        assert_eq!((blk0_w0 >> 16) & 0xf, 0b0001, "only BLK1 RD_DIS set");
+        assert_eq!(blk0_w0 & 0xffff, (1 << 7) | 1);
+        assert_eq!(p.efuse.hardware_key(1), key, "engines still derive the key");
+        assert_eq!(p.efuse.decoded_block(1), storage.to_vec());
+        // Re-burn attempt on write-protected BLK1 changes nothing.
+        burn(&mut p, BLK1_WDATA, &[u32::MAX; 8]);
+        for i in 0..8 { assert_eq!(p.read32(BLK1_RDATA + 4 * i as u32), 0); }
+        assert_eq!(p.efuse.hardware_key(1), key, "WR_DIS BLK1 refuses the re-burn");
+        // RD_DIS field is itself write-protected now: setting its other
+        // bits in BLK0 word0 must not take effect.
+        burn(&mut p, BLK0_WDATA, &[(0xf << 16) | (1 << 7) | 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((p.read32(BLK0_RDATA) >> 16) & 0xf, 0b0001, "RD_DIS field frozen by WR_DIS bit0");
+    }
 }

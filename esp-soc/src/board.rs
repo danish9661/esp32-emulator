@@ -170,6 +170,9 @@ pub trait BoardModel {
     /// with its own supply does. Not called at power-on.
     /// Appended to preserve the existing board vtable's hot-call offsets.
     fn guest_reset(&mut self, _cycle: VirtualCycle, _cause: u32) {}
+    /// One byte of an LCD i80 burst (ESP32-S3 LCD_CAM): `dc` false selects the command
+    /// phase, true a data byte, in wire order.
+    fn lcd_i80(&mut self, _byte: u8, _dc: bool) {}
 }
 
 pub type Board = Box<dyn BoardModel>;

@@ -246,6 +246,148 @@ pub fn sbv1_abstract(key: &[u8; 32], iv: &[u8; 128], image_padded: &[u8]) -> [u8
     out
 }
 
+// ------------------------------------------------------------------ Secure Boot V2 (RSA-3072, host-side calculation)
+//
+// espsecure `sign_secure_boot_v2` / `verify_signature_v2` (esptool,
+// espsecure/__init__.py): the image is padded with 0xFF to a 4096-byte
+// sector boundary, the signed digest is SHA-256 of that padded image,
+// and the signature is RSA-PSS over the prehashed digest with MGF1-
+// SHA-256 and a 32-byte salt (`padding.PSS(mgf=MGF1(SHA256),
+// salt_length=32`, `utils.Prehashed(SHA256)`). The eFuse-burned public
+// key digest is SHA-256 of the signature-block key fields packed as
+// `<384sI384sI` (n little-endian, e, R^2 mod n little-endian with
+// R = 2^3072, and -n^-1 mod 2^32), `_digest_sbv2_public_key`. The ROM
+// verifies the same signature through the RSA accelerator on silicon;
+// these helpers are the one-shot host-side form over the shared
+// `crypto::bn_modexp` primitive (public exponent only). Byte inputs
+// are conventional big-endian; the signature block stores n and the
+// signature byte-reversed (little-endian) for the RSA peripheral.
+
+fn be_to_limbs(bytes: &[u8]) -> Vec<u32> {
+    let mut limbs = Vec::with_capacity(bytes.len().div_ceil(4));
+    for chunk in bytes.rchunks(4) {
+        let mut w = [0u8; 4];
+        w[4 - chunk.len()..].copy_from_slice(chunk);
+        limbs.push(u32::from_be_bytes(w));
+    }
+    while limbs.len() > 1 && *limbs.last().unwrap() == 0 { limbs.pop(); }
+    limbs
+}
+
+fn limbs_to_be(limbs: &[u32], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    for (i, &limb) in limbs.iter().enumerate() {
+        let end = len - 4 * i;
+        if end == 0 { break; }
+        let start = end.saturating_sub(4);
+        out[start..end].copy_from_slice(&limb.to_be_bytes()[4 - (end - start)..]);
+        if end <= 4 { break; }
+    }
+    out
+}
+
+fn mgf1_sha256(seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter = 0u32;
+    while out.len() < len {
+        let mut data = Vec::with_capacity(seed.len() + 4);
+        data.extend_from_slice(seed);
+        data.extend_from_slice(&counter.to_be_bytes());
+        out.extend_from_slice(&crate::crypto::sha256(&data));
+        counter = counter.wrapping_add(1);
+    }
+    out.truncate(len);
+    out
+}
+
+/// SBV2 image digest: SHA-256 of the sector-padded image (the caller
+/// pads with 0xFF to a 4096-byte boundary, as espsecure does before
+/// signing; this is exactly the digest stored in the signature block).
+pub fn sbv2_digest(image_sector_padded: &[u8]) -> [u8; 32] {
+    crate::crypto::sha256(image_sector_padded)
+}
+
+/// Verify an RSA-PSS-SHA256 signature (MGF1-SHA256, 32-byte salt, as
+/// espsecure signs SBV2) over a prehashed SHA-256 `digest`. `n` and
+/// `signature` are 384-byte big-endian RSA-3072 values. Any guest-
+/// supplied pattern (zero/even modulus, signature >= n, malformed
+/// padding) verifies as false, never a panic.
+pub fn rsa_pss_sha256_verify(n_be: &[u8; 384], e: u64, digest: &[u8; 32], signature_be: &[u8; 384]) -> bool {
+    if e == 0 { return false; }
+    let n = be_to_limbs(n_be);
+    if n.len() == 1 && n[0] <= 1 { return false; }
+    let sig = be_to_limbs(signature_be);
+    // bn_cmp is module-private to crypto; compare via trimmed lengths/words here.
+    let sig_t: &[u32] = { let mut end = sig.len(); while end > 1 && sig[end - 1] == 0 { end -= 1; } &sig[..end] };
+    let n_t: &[u32] = { let mut end = n.len(); while end > 1 && n[end - 1] == 0 { end -= 1; } &n[..end] };
+    if sig_t.len() > n_t.len() || (sig_t.len() == n_t.len() && sig_t.iter().rev().cmp(n_t.iter().rev()) != std::cmp::Ordering::Less) {
+        return false;
+    }
+    let mod_bits = (n_t.len() - 1) * 32 + (32 - n_t[n_t.len() - 1].leading_zeros() as usize);
+    let em_len = (mod_bits - 1).div_ceil(8);
+    const H_LEN: usize = 32;
+    const SALT_LEN: usize = 32;
+    if !(H_LEN + SALT_LEN + 2..=384).contains(&em_len) { return false; }
+    let e_limbs = vec![e as u32, (e >> 32) as u32];
+    let m = crate::crypto::bn_modexp(&sig, &e_limbs, &n);
+    let em = limbs_to_be(&m, em_len);
+    if em[em.len() - 1] != 0xbc { return false; }
+    let db_len = em_len - H_LEN - 1;
+    let (masked_db, h) = em.split_at(db_len);
+    let h = &h[..H_LEN];
+    // Leftmost 8*em_len-(mod_bits-1) bits of maskedDB must be zero.
+    let excess = 8 * em_len - (mod_bits - 1);
+    if excess > 0 && masked_db[0] >> (8 - excess) != 0 { return false; }
+    let mask = mgf1_sha256(h, db_len);
+    let mut db: Vec<u8> = masked_db.iter().zip(&mask).map(|(a, b)| a ^ b).collect();
+    if excess > 0 { db[0] &= 0xff >> excess; }
+    let ps_len = db_len - SALT_LEN - 1;
+    if db[..ps_len].iter().any(|&b| b != 0) || db[ps_len] != 1 { return false; }
+    let salt = &db[ps_len + 1..];
+    let mut mprime_input = Vec::with_capacity(8 + 32 + SALT_LEN);
+    mprime_input.extend_from_slice(&[0u8; 8]);
+    mprime_input.extend_from_slice(digest);
+    mprime_input.extend_from_slice(salt);
+    crate::crypto::sha256(&mprime_input) == h
+}
+
+/// SBV2 RSA verify over `image_sector_padded`: digest is recomputed
+/// with `sbv2_digest` and checked by `rsa_pss_sha256_verify`.
+pub fn sbv2_verify_rsa(n_be: &[u8; 384], e: u64, image_sector_padded: &[u8], signature_be: &[u8; 384]) -> bool {
+    let digest = sbv2_digest(image_sector_padded);
+    rsa_pss_sha256_verify(n_be, e, &digest, signature_be)
+}
+
+/// SBV2 verify as espsecure's `verify_signature_v2` does it: the
+/// digest stored in the signature block must equal SHA-256 of the
+/// sector-padded image, and the PSS signature must verify over it.
+pub fn sbv2_verify_rsa_with_block_digest(block_digest: &[u8; 32], n_be: &[u8; 384], e: u64, image_sector_padded: &[u8], signature_be: &[u8; 384]) -> bool {
+    *block_digest == sbv2_digest(image_sector_padded) && sbv2_verify_rsa(n_be, e, image_sector_padded, signature_be)
+}
+
+/// The SBV2 public-key digest burned into eFuse (SECURE_BOOT_DIGESTx):
+/// SHA-256 of `<384sI384sI` (n LE, e as u32 LE, R^2 mod n LE with
+/// R = 2^3072, -n^-1 mod 2^32 as u32 LE), per espsecure
+/// `_digest_sbv2_public_key`. `None` when `e` does not fit the u32
+/// field or `n` is zero/even (no modular inverse exists).
+pub fn sbv2_rsa_public_key_digest(n_be: &[u8; 384], e: u64) -> Option<[u8; 32]> {
+    let e32 = u32::try_from(e).ok()?;
+    let n = be_to_limbs(n_be);
+    if n.len() == 1 && n[0] <= 1 { return None; }
+    if n[0] & 1 == 0 { return None; }
+    // R^2 mod n, R = 2^3072: bn_modexp squares by exponent bits, 13 steps.
+    let rinv = crate::crypto::bn_modexp(&[2], &[6144], &n);
+    let mut inv = 1u32;
+    for _ in 0..5 { inv = inv.wrapping_mul(2u32.wrapping_sub(n[0].wrapping_mul(inv))); }
+    let mprime = 0u32.wrapping_sub(inv);
+    let mut packed = Vec::with_capacity(384 + 4 + 384 + 4);
+    packed.extend(n_be.iter().rev());
+    packed.extend_from_slice(&e32.to_le_bytes());
+    packed.extend(limbs_to_be(&rinv, 384).iter().rev());
+    packed.extend_from_slice(&mprime.to_le_bytes());
+    Some(crate::crypto::sha256(&packed))
+}
+
 // ------------------------------------------------------------------ shared (S3/C3/C6) eFuse controller, S3 register layout
 //
 // IDF v5.5.4 soc/esp32s3/register/soc/efuse_reg.h: PGM_DATA0..7 at 0x00
@@ -461,6 +603,73 @@ mod tests {
         let digest = sbv1_abstract(&key, &iv, &image);
         assert_eq!(digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "f6c9306d6431a96084db86e1de1338fb6e264d530e2927b68d81f639868203936fa36f80302aa7366f1af394bce9421410f61ffce84156de0182ff6503a9b723");
+    }
+
+    #[test]
+    fn secure_boot_v2_rsa_pss_matches_python_cryptography_vector() {
+        // Provenance (authoring-time, independent of this model): a
+        // 4096-byte image (0xff-filled, first 200 bytes (i*7+3) as u8)
+        // was hashed with Python hashlib SHA-256 and signed with
+        // Python `cryptography` (OpenSSL) RSA-3072, PSS(MGF1-SHA256,
+        // salt_length=32) over Prehashed(SHA256) digest, exactly the
+        // espsecure SBV2 signing call. The public-key digest was
+        // cross-checked against espsecure's own
+        // `_digest_sbv2_public_key` / `_get_sbv2_rsa_primitives`
+        // (rinv = 2^6144 mod n, m' = -n^-1 mod 2^32) at authoring time;
+        // the constants below are pinned from that run, not from Rust.
+        let n: [u8; 384] = hex(concat!(
+            "adbd15e99e366d8704ae63508961a883cf62b6cb7e5c31e6128ae90d62487921",
+            "4f543f9419954bee39fd39012d01f76e75a4f55566b912946192e9ee92885f34",
+            "285417b26693b0b43cd1aa1274d0bafc272a40403c8bd142469c6f777506d82a",
+            "f3bf56eafdfbad0b2740b15aab3b7795bc8b6f91d87b396573c3744af978ff82",
+            "69f33113fc176b2e7c93208e260f73c5ce1f499ad4b29ad75f14ff4638dbaad7",
+            "4c377e0c6b23c6630cc08fe750e5c2a8df8c35db0b0dbb6a056fb17f46bd8ab1",
+            "2dc4cf1116e14821430213644b5d15dccd5d052aa609e51b420b82d4e53e39f9",
+            "996b92cf5e96130eec03a887b04e3120457786a3b75a17a5f2831671d6275780",
+            "77e9d565f6c8bca9046c1f1c7a9e1f97b1702fa0792771bdfc30b47d166d707b",
+            "4848702371b3ed219f738559a7f3cdba3d7b7f22a4ed0728fa226b79299e84c2",
+            "40d209922209a44dd87fe2f76ab5215596c4b23d0b84059ef48b7b2bfde78659",
+            "e94fdf6f1abd47c067d784cdf914f20d5e90cf9fccbf588179b8c3e7a9ce9779",
+        )).try_into().unwrap();
+        let sig: [u8; 384] = hex(concat!(
+            "1c1d6d369424bf98acda4bfab456c8e12bc11456c7a64ea91c3bfbd72ed01931",
+            "837a5d218b32fd23bae7da0b50d3170b15d8cb0d9b3ebb9fba35827eab2baf17",
+            "58da93132e1964373cace9d628646d34ddcacaa37245f36ea9be028411157f37",
+            "fba433cdc22214731f25d989425a408f0f812ae9208aafdd7349371ebda3cec7",
+            "f65a4aef31e0ca8a95d625c18d8e629f96d3dd113099e185b6e5ccd6cebb581c",
+            "938d75eb69b73b2be76bb2e09f1e6e7594d64144ea804fae2d6f0aa504ba7447",
+            "3d28397735a7131bab5b19e6d1564a55dda2be9d4ea64051bc473ec2e236a9a2",
+            "860f1e9f96a526121ec2e51147ac86e388e60b8fd9df0a38ee684f0d95545faa",
+            "585adb004ba5f3e1f4908b2f988df9187d70ce5da8a69195ac45e1cfebbe3ec6",
+            "44f3b14a76c7a9a5b59cbc25cbd75389563be8dc4e07ca509d54c29e99406111",
+            "18d1c680a19b1b665236a7ecbfd0588a8397bef616228c6045c7f5eca449f387",
+            "8636aa10be2c8bcd78103c723f582cc178617fe3d67c1548b7929e46c35e6d1f",
+        )).try_into().unwrap();
+        let mut image = vec![0xffu8; 4096];
+        for (i, b) in image.iter_mut().take(200).enumerate() { *b = (i * 7 + 3) as u8; }
+        let digest = hex32("ee50382c9972f7f0337e49dd71eb6efd96f11adaa9d1ad2743b6b2ad90fb389a");
+        assert_eq!(sbv2_digest(&image), digest);
+        assert_eq!(sbv2_rsa_public_key_digest(&n, 65537),
+            Some(hex32("a5ec67eca6a6854e611b586145759fac0b2335269d3df087ef93a30e1c5b0e29")));
+        assert!(rsa_pss_sha256_verify(&n, 65537, &digest, &sig));
+        assert!(sbv2_verify_rsa(&n, 65537, &image, &sig));
+        assert!(sbv2_verify_rsa_with_block_digest(&digest, &n, 65537, &image, &sig));
+        // Tampering and degenerate guest patterns fail closed, no panic.
+        let mut bad_sig = sig; bad_sig[100] ^= 1;
+        assert!(!rsa_pss_sha256_verify(&n, 65537, &digest, &bad_sig));
+        let mut bad_digest = digest; bad_digest[0] ^= 1;
+        assert!(!rsa_pss_sha256_verify(&n, 65537, &bad_digest, &sig));
+        assert!(!sbv2_verify_rsa_with_block_digest(&bad_digest, &n, 65537, &image, &sig));
+        let mut bad_image = image.clone(); bad_image[10] ^= 1;
+        assert!(!sbv2_verify_rsa(&n, 65537, &bad_image, &sig));
+        assert!(!rsa_pss_sha256_verify(&[0; 384], 65537, &digest, &sig));
+        assert!(!rsa_pss_sha256_verify(&n, 0, &digest, &sig));
+        assert!(!rsa_pss_sha256_verify(&n, 65537, &digest, &[0xff; 384]));
+        assert!(!rsa_pss_sha256_verify(&[0xff; 384], 65537, &digest, &[0; 384]));
+        assert_eq!(sbv2_rsa_public_key_digest(&[0; 384], 65537), None);
+        assert_eq!(sbv2_rsa_public_key_digest(&n, 1 << 32), None);
+        let mut even_n = n; even_n[383] &= !1;
+        assert_eq!(sbv2_rsa_public_key_digest(&even_n, 65537), None);
     }
 
     #[test]

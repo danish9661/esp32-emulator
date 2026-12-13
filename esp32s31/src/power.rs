@@ -49,7 +49,7 @@ impl Power {
     pub fn read(&self, address: u32) -> Result<u32, Fault> {
         if crate::brownout::Brownout::is_mmio(address) { return self.mode0.read(address); }
         if PmuPolicy::is_mmio(address) { return self.policy.read(address); }
-        match address { HP_INT_ENA | HP_INT_CLR => Ok(0), SLEEP_LP_CK => Ok(self.sleep_lp), ACTIVE_CK => Ok(self.active), ALIVE_CK => Ok(self.alive), IMMEDIATE_CK => Ok(0),
+        match address { SLEEP_LP_CK => Ok(self.sleep_lp), ACTIVE_CK => Ok(self.active), ALIVE_CK => Ok(self.alive), IMMEDIATE_CK => Ok(0),
             a if a == BOD_BASE + 4 => Ok(self.bod1), a if a == BOD_BASE + 0x18 => Ok(self.glitch),
             a if a == BOD_BASE + 0x1c => Ok(self.fib), _ => Err(Fault::Unmapped) }
     }
@@ -57,10 +57,8 @@ impl Power {
         if crate::brownout::Brownout::is_mmio(address) { return self.mode0.write(address, value); }
         if PmuPolicy::is_mmio(address) { return self.policy.write(address, value); }
         match address {
-            // PMU sleep transitions remain unsupported. Mode0 has its own
-            // explicit comparator/edge input and separate interrupt banks.
-            HP_INT_ENA => { if value & 0xf800_0000 != 0 { return Err(Fault::Prohibited); } }
-            HP_INT_CLR => {},
+            // PMU HP_INT_ENA/CLR are claimed by PmuPolicy above (sleep interrupt
+            // latches, sleep.rs); they no longer reach this match.
             SLEEP_LP_CK => {
                 // v6.1 clk_ll_rc_fast_enable/disable uses this bit even while awake.
                 // XTAL32K/RC32K and sleep oscillator shutdown are not implemented.
@@ -116,9 +114,11 @@ mod tests {
         assert_eq!(p.write(SLEEP_LP_CK, 1 << 28), Err(Fault::Prohibited));
         p.write(SLEEP_LP_CK, 1 << 30).unwrap(); assert!(p.fosc_enabled());
         {
+            // HP_INT_ENA is PmuPolicy storage now (mask bits27..31, pmu_reg.h:3222).
             let address = HP_INT_ENA;
             assert_eq!(p.read(address), Ok(0)); p.write(address, 0).unwrap();
-            assert_eq!(p.write(address, 1 << 31), Err(Fault::Prohibited)); assert_eq!(p.read(address), Ok(0));
+            p.write(address, 1 << 31).unwrap(); assert_eq!(p.read(address), Ok(1 << 31));
+            p.write(address, 0).unwrap();
         }
         p.write(HP_INT_CLR, u32::MAX).unwrap(); p.write(BOD_BASE + 0x3c, u32::MAX).unwrap();
         assert_eq!(p.read(HP_INT_CLR), Ok(0)); assert_eq!(p.read(BOD_BASE + 0x3c), Ok(0)); assert_eq!(p.reset_request, None);

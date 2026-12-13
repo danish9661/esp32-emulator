@@ -239,8 +239,10 @@ impl<S: Soc> Machine<S> {
         match cmd {
             "start" => {
                 // the chips that describe their pins (`gpio_state`) refuse the numbers they lack
-                let described = (0..gpio_trace::PINS as u8).any(|p| self.bus.gpio_state(p).is_some());
-                let exists = |p: u8| (p as usize) < gpio_trace::PINS && (!described || self.bus.gpio_state(p).is_some());
+                // (the S31's 57..=61 trace; its 29/41 and 62+ refuse); a chip that describes none
+                // keeps the old cap
+                let valid = gpio_trace::valid_pins(|p| self.bus.gpio_state(p).is_some());
+                let exists = |p: u8| gpio_trace::permits(valid, p);
                 match (trace_capacity(cap.as_deref()), trace_pins(pins.as_deref().unwrap_or_default(), exists)) {
                     (Ok(cap), Ok(pins)) => { self.start_gpio_trace(cap, &pins); }
                     (Err(e), _) | (_, Err(e)) => w.send_text(&format!("{{\"t\":\"gpio_trace_error\",\"error\":\"{}\"}}", json_escape(&e))),

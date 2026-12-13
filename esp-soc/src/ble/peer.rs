@@ -370,10 +370,12 @@ struct PeerLink {
     raw: bool,
     guest_request: Option<u8>,
     guest_indication: bool,
+    /// SCO packets this link has carried from the guest (`LinkEvent::Sco`).
+    sco_packets: u64,
 }
 impl PeerLink {
     fn new(handle: u16, epoch: u64, guest_central: bool) -> Self {
-        Self { handle, epoch, guest_central, pending: None, discovery_start: 1, value: vec![100], raw: false, guest_request: None, guest_indication: false }
+        Self { handle, epoch, guest_central, pending: None, discovery_start: 1, value: vec![100], raw: false, guest_request: None, guest_indication: false, sco_packets: 0 }
     }
 }
 
@@ -561,6 +563,11 @@ impl Peer {
         let sent: usize = link.to_controller.iter().map(|a| if let LinkAction::Data(_, _, p) = a { acl_packets(p.len()) } else { 0 }).sum();
         link.guest_unread + sent
     }
+    /// Queue one SCO payload for the guest on `handle`; the controller only
+    /// delivers it on an established link and drops payloads over the SCO
+    /// packet's one-octet length. No script command feeds this yet: hosts
+    /// inject through `Session::send_sco` (or push type 3 while forwarding).
+    pub fn sco(&mut self, handle: u16, payload: &[u8]) { self.link.borrow_mut().to_controller.push_back(LinkAction::Sco(handle, payload.to_vec())); }
     fn att(&mut self, handle: u16, pdu: &[u8]) { self.l2cap(handle, 4, pdu); }
     fn l2cap(&mut self, handle: u16, cid: u16, pdu: &[u8]) { self.link.borrow_mut().to_controller.push_back(LinkAction::Data(handle, cid, pdu.to_vec())); }
     fn poll(&mut self) {
@@ -597,6 +604,15 @@ impl Peer {
                     let handles: Vec<u16> = self.live.iter().map(|l| l.handle).collect();
                     for handle in handles { self.link_ended(handle, true); }
                 }
+                LinkEvent::Sco(handle, payload) => {
+                    match self.link_of_mut(handle) {
+                        Some(link) => {
+                            link.sco_packets = link.sco_packets.saturating_add(1);
+                            self.log.push(format!("sco handle=0x{handle:04x} len={} data={}", payload.len(), hex(&payload)));
+                        }
+                        None => self.log.push(format!("unsolicited SCO handle=0x{handle:04x} len={}", payload.len())),
+                    }
+                }
                 LinkEvent::Data(handle, cid, p) => match cid {
                     4 => self.receive_att(handle, &p),
                     5 if p.len() >= 4 && p[0] == 0x12 => self.l2cap(handle, 5, &[0x13, p[1], 2, 0, 0, 0]),
@@ -609,6 +625,7 @@ impl Peer {
                         LinkError::AclLength => "invalid ACL length or connection handle",
                         LinkError::AclContinuation => "invalid ACL continuation",
                         LinkError::L2capLength => "invalid L2CAP length",
+                        LinkError::ScoLength => "invalid SCO length or connection handle",
                     }
                     .into(),
                 ),
@@ -1087,6 +1104,14 @@ impl Session {
     /// The lowest live link as `(handle, epoch)`. Kept for single-link callers;
     /// `conn_links` is the multi-link form.
     pub fn conn_link(&self) -> Option<(u16, u64)> { self.conn_links().into_iter().next() }
+    /// One SCO payload from the peer to the guest on `handle` (`Peer::sco`),
+    /// delivered by the controller as an H4 type-3 packet through the same
+    /// poll the guest task reads ACL on. Built-in controller only: while
+    /// forwarding, a host pushes type-3 packets with `push_hci` instead.
+    pub fn send_sco(&mut self, handle: u16, payload: &[u8]) {
+        self.peer.sco(handle, payload);
+        self.advance_to(self.cycles);
+    }
     /// `Peer::set_nearby`, then what it sent goes out.
     pub fn set_nearby(&mut self, list: Vec<Nearby>) {
         self.peer.set_nearby(list);
@@ -1385,14 +1410,19 @@ mod tests {
     #[test]
     fn br_edr_inquiry_and_connection_have_minimum_hci_events() {
         let mut c = Session::default();
-        // HCI Inquiry (0x0401): Command Status then one Inquiry Result (0x02).
+        // HCI Inquiry (0x0401): Command Status, then one Inquiry Result (0x02)
+        // paced to its controller-cycle deadline (test-only pacing adaptation).
         cmd(&mut c, 0x0401, &[0x33, 0x8b, 0x9e, 8, 10]);
+        c.advance_to(super::INQUIRY_RESULT_DELAY);
         let packets: Vec<_> = std::iter::from_fn(|| c.pop_packet()).collect();
         assert!(packets.iter().any(|p| p[1] == 15 && p[5..7] == [0x01, 0x04] && p[3] == 0), "command status for inquiry");
         let result = packets.iter().find(|p| p[1] == 0x02).expect("inquiry result");
         assert_eq!(&result[4..10], &super::PEER, "peer address in HCI order");
-        // HCI Create Connection (0x0405): Command Status then Connection Complete (0x03).
+        // HCI Create Connection (0x0405): Command Status, then Connection
+        // Complete (0x03) paced to `PAGING_DELAY` past the command, which was
+        // sent at the inquiry due cycle above.
         cmd(&mut c, 0x0405, &[2, 0, 0, 0x49, 0x53, 2, 0, 0, 0, 0, 0, 0, 0]);
+        c.advance_to(super::INQUIRY_RESULT_DELAY + super::PAGING_DELAY);
         let packets: Vec<_> = std::iter::from_fn(|| c.pop_packet()).collect();
         let complete = packets.iter().find(|p| p[1] == 0x03).expect("connection complete");
         assert_eq!(&complete[6..12], &super::PEER);
@@ -1400,6 +1430,34 @@ mod tests {
         // Inquiry Cancel has no completion parameters of its own.
         cmd(&mut c, 0x0402, &[]);
         assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x02, 0x04, 0]);
+    }
+
+    /// SCO both ways on the established BR/EDR link: a guest type-3 packet
+    /// reaches the peer (counted, logged, nothing echoed to the guest), and
+    /// a peer SCO payload reaches the guest as an intact type-3 packet.
+    /// A wrong-length packet and one for a dead handle are invalid SCO.
+    #[test]
+    fn br_edr_sco_routes_both_ways_and_rejects_bad_packets() {
+        let mut c = Session::default();
+        cmd(&mut c, 0x0405, &[2, 0, 0, 0x49, 0x53, 2, 0, 0, 0, 0, 0, 0, 0]);
+        c.send(&[3, 1, 0, 3, 9, 9, 9]);
+        assert!(c.drain_log().iter().any(|l| l.contains("invalid SCO")), "SCO while paging is not established");
+        c.advance_to(super::PAGING_DELAY);
+        while c.pop_packet().is_some() {}
+        c.drain_log();
+        c.send(&[3, 1, 0, 3, 9, 9, 9]);
+        assert_eq!(c.pop_packet(), None, "guest SCO is not echoed to the guest");
+        assert!(c.drain_log().iter().any(|l| l == "sco handle=0x0001 len=3 data=090909"), "peer received the guest SCO");
+        assert_eq!(c.peer.live[0].sco_packets, 1);
+        c.send_sco(1, &[7, 8]);
+        assert_eq!(c.pop_packet(), Some(vec![3, 1, 0, 2, 7, 8]), "peer SCO reaches the guest as type 3, handle and payload intact");
+        c.send(&[3, 1, 0, 4, 9, 9, 9]);
+        assert!(c.drain_log().iter().any(|l| l.contains("invalid SCO")), "length byte must match the packet");
+        c.send(&[3, 2, 0, 1, 7]);
+        assert!(c.drain_log().iter().any(|l| l.contains("invalid SCO")), "no link on handle 2");
+        c.send(&[3, 1]);
+        assert!(c.drain_log().iter().any(|l| l.contains("invalid SCO")), "shorter than an SCO header");
+        assert_eq!(c.pop_packet(), None);
     }
 
     #[test]

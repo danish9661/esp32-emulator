@@ -1,7 +1,7 @@
 //! Q-register operand effects of PIE instructions for the static readiness table (EX146).
 //! Operand masks from the EX058 prototype (810f38c5); only the measured loaded-Q results are
 //! marked delayed (EX080: VLD, LD.USAR and the loaded Qu of SRC.Q.LD are usable at issue + 2).
-use crate::pie::{Kind, LdKind, Mode, Ops, PieInsn, Role};
+use crate::pie::{Ams, Kind, LdKind, Mode, Ops, PieInsn, Role};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QEffects {
@@ -30,6 +30,19 @@ pub fn effects(p: &PieInsn, o: &Ops) -> QEffects {
             e.reads = bits(&[Qx, Qy]); e.writes = bits(&[Qa]);
         }
         Kind::Notq => { e.reads = bits(&[Qx]); e.writes = bits(&[Qa]); }
+        Kind::Bitrev => e.writes = bits(&[Qa]),
+        Kind::Xq32 { store: false } => { e.reads = bits(&[Qs]); e.writes = bits(&[Qu]); }
+        Kind::Xq32 { store: true } => e.reads = bits(&[Qv, Qs]),
+        Kind::SrcSt128 => e.reads = bits(&[Qs0, Qs1]),
+        Kind::R2bf => { e.reads = bits(&[Qx, Qy]); e.writes = bits(&[Qa0, Qa1]); }
+        Kind::R2bfSt => { e.reads = bits(&[Qx, Qy]); e.writes = bits(&[Qa0]); }
+        Kind::FftVstR32Decp => e.reads = bits(&[Qv]),
+        Kind::FftAms(Ams::StIncp) => { e.reads = bits(&[Qx, Qy, Qm, Qz1, Qv]); e.writes = bits(&[Qz1]); }
+        Kind::FftAms(_) => { e.reads = bits(&[Qx, Qy, Qm, Qz, Qz1]); e.writes = bits(&[Qz, Qz1, Qu]); }
+        Kind::CmulS16 { ld, st } => {
+            e.reads = bits(&[Qx, Qy, Qz]) | if st { bits(&[Qv]) } else { 0 };
+            e.writes = bits(&[Qz]) | if ld { bits(&[Qu]) } else { 0 };
+        }
         Kind::Vsl32 | Kind::Vsr32 => { e.reads = bits(&[Qs]); e.writes = bits(&[Qa]); }
         Kind::Slcxxp | Kind::Srcxxp | Kind::Slci | Kind::Srci | Kind::Vzip { .. } | Kind::Vunzip { .. } => {
             e.reads = bits(&[Qs0, Qs1]); e.writes = e.reads;
@@ -66,7 +79,7 @@ pub fn effects(p: &PieInsn, o: &Ops) -> QEffects {
         Kind::MvQr => { e.reads = bits(&[Qs, Qx]); e.writes = bits(&[Qu, Qa]); }
         Kind::Ldqa { .. } | Kind::LdAccx | Kind::StAccx | Kind::LdQacc { .. }
         | Kind::StQacc { .. } | Kind::LdUa | Kind::StUa | Kind::Ldf { .. }
-        | Kind::Stf { .. } | Kind::ZeroQacc | Kind::ZeroAccx | Kind::SrsAccx | Kind::Unimpl => {}
+        | Kind::Stf { .. } | Kind::ZeroQacc | Kind::ZeroAccx | Kind::SrsAccx | Kind::Gpio(_) | Kind::Unimpl => {}
     }
     e
 }

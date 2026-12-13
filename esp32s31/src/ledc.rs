@@ -13,8 +13,14 @@
 //! The PWM period comes from the channel's timer (TIMERn_CONF: DUTY_RES bits 4:0, CLK_DIV
 //! bits 22:5 with 8 fraction bits, PAUSE bit 23, RST bit 24) and the group's source clock
 //! (HP_SYS_CLKRST LEDC_CTRL0 LEDCn_CLK_SRC_SEL: 0 XTAL, 1 RC_FAST, 2 PLL_F80M; `ledc_ll_set_slow_clk_sel`).
-//! A paused or reset timer holds the fade. Not modelled: the waveform itself (a board sees a
-//! pin on or off), HPOINT, the overflow counter and its interrupt, ETM, sleep retention.
+//! A paused or reset timer holds the fade, as does a gamma pause (CHn_GAMMA_CONF
+//! GAMMA_PAUSE bit 5, cleared by GAMMA_RESUME bit 6; GAMMA_RESTART rewinds a
+//! running fade to its first range). The timer counter itself is also tracked
+//! (`timer_phase`, in counter*divisor units, read back at TIMERn_VALUE): each wrap counters
+//! a TIME_OVF ETM event, each CMP-register match a TIMER_CMP event, and each channel with
+//! OVF_CNT_EN counts wraps toward an OVF_CNT_PLS pulse every OVF_NUM+1 wraps (wave 2; the
+//! overflow interrupts' raw bits stay unmodelled, as with the wave-1 duty-end counter).
+//! Not modelled: the waveform itself (a board sees a pin on or off), HPOINT, sleep retention.
 //! Everything else is register storage.
 
 /// LEDC0, LEDC1.
@@ -52,10 +58,30 @@ pub struct Group {
     duty_r: [u32; 8],
     fade: [Option<Fade>; 8],
     raw: u32,
+    /// Duty-change ends per channel since the bus ETM dispatch last drained them
+    /// (EVT_DUTY_CHNG_END_CHn, soc_etm_source.h:33-40/:57-64); `raw` is unchanged.
+    pub etm_fires: [u64; 8],
+    /// OVF_CNT_PLS pulses per channel (EVT_OVF_CNT_PLS_CHn, soc_etm_source.h:41-48/:65-72).
+    pub etm_ovf_fires: [u64; 8],
+    /// Timer wraps per timer (EVT_TIME_OVF_TIMERn, :49-52/:73-76).
+    pub etm_time_ovf_fires: [u64; 4],
+    /// CMP matches per timer (EVT_TIMERn_CMP, :53-56/:77-80), against TIMERn_CMP at 0x140+4n.
+    pub etm_timer_cmp_fires: [u64; 4],
+    /// Timer counter phase in counter*CLK_DIV units (modulus CLK_DIV * 2^DUTY_RES); the
+    /// counter value reads back at TIMERn_VALUE (0xa4+8n, ledc_reg.h TIMER0_CNT).
+    timer_phase: [u64; 4],
+    /// Sub-unit remainder of the phase delta (numerator over cpu_hz), per timer.
+    timer_rem: [u64; 4],
+    /// Overflow counter per channel (CONF0 OVF_NUM/OVF_CNT_EN, ledc_reg.h CHn_CONF):
+    /// wraps since the last OVF_CNT_PLS pulse.
+    ovf_cnt: [u32; 8],
+    /// Gamma-paused channels (CHn_GAMMA_CONF PAUSE/RESUME WT bits 5/6): a duty
+    /// change on such a channel holds while its timer keeps counting.
+    gamma_paused: [bool; 8],
 }
 
 impl Default for Group {
-    fn default() -> Self { Self { regs: vec![0; 0x400], duty_r: [0; 8], fade: [None; 8], raw: 0 } }
+    fn default() -> Self { Self { regs: vec![0; 0x400], duty_r: [0; 8], fade: [None; 8], raw: 0, etm_fires: [0; 8], etm_ovf_fires: [0; 8], etm_time_ovf_fires: [0; 4], etm_timer_cmp_fires: [0; 4], timer_phase: [0; 4], timer_rem: [0; 4], ovf_cnt: [0; 8], gamma_paused: [false; 8] } }
 }
 
 impl Group {
@@ -64,6 +90,7 @@ impl Group {
     pub fn read(&self, off: u32) -> u32 {
         match off {
             o if o < 8 * 0x14 && o % 0x14 == 0x10 => self.duty_r[(o / 0x14) as usize],
+            o if (0xa4..0xc0).contains(&o) && o % 8 == 4 => self.timer_counter(((o - 0xa4) / 8) as usize),
             INT_RAW => self.raw,
             INT_ST => self.raw & self.reg(INT_ENA),
             INT_CLR => 0,
@@ -82,7 +109,10 @@ impl Group {
                     // CONF0: PARA_UP (bit 4) clears itself. A plain update without DUTY_START
                     // puts DUTY in effect, unless an update is already running.
                     0x0 => {
-                        self.regs[idx] = value & !(1 << 4);
+                        // PARA_UP (bit 4) and OVF_CNT_RESET (bit 16) are WT/self-clearing
+                        // (ledc_reg.h CHn_CONF0); the reset also clears the ovf counter.
+                        self.regs[idx] = value & !((1 << 4) | (1 << 16));
+                        if value & (1 << 16) != 0 { self.ovf_cnt[ch] = 0; }
                         if value & 1 << 4 != 0 && self.fade[ch].is_none() { self.duty_r[ch] = self.reg(o + 8) & DUTY_MASK; }
                     }
                     // CONF1: DUTY_START (bit 31) clears itself and starts the duty change.
@@ -94,8 +124,19 @@ impl Group {
                     _ => self.regs[idx] = value,
                 }
             }
-            // TIMERn_CONF: PARA_UP (bit 26) clears itself.
-            o if (0xa0..0xc0).contains(&o) && o % 8 == 0 => self.regs[idx] = value & !(1 << 26),
+            // TIMERn_CONF: PARA_UP (bit 26) clears itself; RST (bit 24) zeroes the counter.
+            o if (0xa0..0xc0).contains(&o) && o % 8 == 0 => {
+                self.regs[idx] = value & !(1 << 26);
+                if value & (1 << 24) != 0 { let t = ((o - 0xa0) / 8) as usize; self.timer_phase[t] = 0; self.timer_rem[t] = 0; }
+            }
+            // CHn_GAMMA_CONF (0x100+4n): GAMMA_PAUSE (bit 5) / GAMMA_RESUME (bit 6)
+            // are WT (ledc_reg.h:1868ff); they hold/release the channel's fade.
+            o if (0x100..0x120).contains(&o) && o % 4 == 0 => {
+                let ch = ((o - 0x100) / 4) as usize;
+                if value & (1 << 5) != 0 { self.gamma_paused[ch] = true; }
+                if value & (1 << 6) != 0 { self.gamma_paused[ch] = false; }
+                self.regs[idx] = value & !((1 << 5) | (1 << 6));
+            }
             _ => self.regs[idx] = value,
         }
     }
@@ -124,6 +165,79 @@ impl Group {
             } else {
                 self.fade[ch] = None;
                 self.raw |= 1 << (4 + ch);
+                self.etm_fires[ch] = self.etm_fires[ch].saturating_add(1);
+            }
+        }
+    }
+
+    /// Current counter value of timer `t` (TIMERn_VALUE, ledc_reg.h:1056-1063 for t=0):
+    /// phase/divisor, 0 for an unconfigured timer (res 0 or divisor < 1.0).
+    pub fn timer_counter(&self, t: usize) -> u32 {
+        if t >= 4 { return 0; }
+        let conf = self.reg(0xa0 + 8 * t as u32);
+        let (res, div) = (conf & 0x1f, u64::from((conf >> 5) & 0x3_ffff));
+        if res == 0 || div < 256 { return 0; }
+        ((self.timer_phase[t] / div) % (1u64 << res)) as u32
+    }
+
+    /// ETM task TIMERn_CAP: latch the timer counter into TIMERn_CNT_CAP (0x150+4n,
+    /// ledc_reg.h:2956ff; RO storage here).
+    pub fn etm_timer_cap(&mut self, t: usize) {
+        if t < 4 { let v = self.timer_counter(t); self.regs[((0x150 + 4 * t as u32) as usize >> 2) & 0x3ff] = v; }
+    }
+
+    /// ETM task GAMMA_RESTART_CHn: rewind a running duty change to its first
+    /// range at the DUTY register value (a finished or absent change has
+    /// nothing to restart; a gamma pause is kept until GAMMA_RESUME).
+    pub fn etm_gamma_restart(&mut self, ch: usize) {
+        if ch >= 8 || self.fade[ch].is_none() { return; }
+        let base = ch as u32 * 0x14;
+        self.duty_r[ch] = self.reg(base + 8) & DUTY_MASK;
+        let ranges = (self.reg(GAMMA_CONF + ch as u32 * 4) & 0x1f).max(1);
+        self.fade[ch] = Some(Fade { range: 0, ranges, steps: self.range(ch, 0).3, elapsed: 0 });
+        self.finish_empty_ranges(ch);
+    }
+
+    /// Advances every timer counter by `cycles` CPU cycles, countering TIME_OVF wraps,
+    /// TIMER_CMP matches against TIMERn_CMP (0x140+4n, ledc_reg.h:2908ff) and, per channel
+    /// with OVF_CNT_EN (CONF0 bit 15), OVF_CNT_PLS pulses every OVF_NUM+1 wraps (CONF0
+    /// bits 14:5, ledc_reg.h:63-75). Paused/reset/unclocked timers hold. The phase is kept
+    /// in counter*divisor units so the counter tick rate (source*256/divisor) is exact:
+    /// delta = cycles*source*256/cpu_hz with the remainder carried per timer.
+    fn advance_timers(&mut self, cycles: u64, source_hz: u64, cpu_hz: u64) {
+        if cycles == 0 || source_hz == 0 || cpu_hz == 0 { return; }
+        for t in 0..4 {
+            let conf = self.reg(0xa0 + 8 * t as u32);
+            if conf & (3 << 23) != 0 { continue; }
+            let (res, div) = (conf & 0x1f, u64::from((conf >> 5) & 0x3_ffff));
+            if res == 0 || div < 256 { continue; }
+            let modulus = div * (1u64 << res);
+            let num = cycles as u128 * source_hz as u128 * 256 + self.timer_rem[t] as u128;
+            let delta = num / cpu_hz as u128;
+            self.timer_rem[t] = (num % cpu_hz as u128) as u64;
+            let old = self.timer_phase[t] as u128;
+            let total = old + delta;
+            let wraps = total / modulus as u128;
+            self.timer_phase[t] = (total % modulus as u128) as u64;
+            // CMP crossings of k*modulus + cmp*divisor in (old, total] (cmp 0 hits at wraps).
+            let (cmp, counts) = (u64::from(self.reg(0x140 + 4 * t as u32) & 0xfffff), 1u128 << res);
+            if u128::from(cmp) < counts {
+                let target = cmp as u128 * div as u128;
+                let hits = if target == 0 { wraps } else {
+                    let first = if target > old { target } else { target + modulus as u128 * ((old - target) / modulus as u128 + 1) };
+                    if first > total { 0 } else { (total - first) / modulus as u128 + 1 }
+                };
+                self.etm_timer_cmp_fires[t] = self.etm_timer_cmp_fires[t].saturating_add(hits.min(u128::from(u64::MAX)) as u64);
+            }
+            if wraps == 0 { continue; }
+            self.etm_time_ovf_fires[t] = self.etm_time_ovf_fires[t].saturating_add(wraps.min(u128::from(u64::MAX)) as u64);
+            for ch in 0..8 {
+                let conf0 = self.reg(ch as u32 * 0x14);
+                if conf0 & 3 != t as u32 || conf0 & (1 << 15) == 0 { continue; }
+                let every = u128::from(((conf0 >> 5) & 0x3ff) + 1);
+                let all = u128::from(self.ovf_cnt[ch]) + wraps;
+                self.etm_ovf_fires[ch] = self.etm_ovf_fires[ch].saturating_add((all / every).min(u128::from(u64::MAX)) as u64);
+                self.ovf_cnt[ch] = (all % every) as u32;
             }
         }
     }
@@ -142,9 +256,10 @@ impl Group {
 
     /// Runs the duty changes for `cycles` CPU cycles; true when one ended.
     pub fn advance(&mut self, cycles: u64, source_hz: u64, cpu_hz: u64) -> bool {
+        self.advance_timers(cycles, source_hz, cpu_hz);
         let raw = self.raw;
         for ch in 0..8 {
-            if self.fade[ch].is_none() { continue; }
+            if self.fade[ch].is_none() || self.gamma_paused[ch] { continue; }
             let Some(period) = self.period_cycles(ch, source_hz, cpu_hz) else { continue };
             // Cycles left over at the end of a range carry into the next one.
             let mut budget = cycles;
@@ -171,6 +286,7 @@ impl Group {
     /// CPU cycles until the next duty step of a running change.
     pub fn cycles_until_step(&self, source_hz: u64, cpu_hz: u64) -> Option<u64> {
         (0..8).filter_map(|ch| {
+            if self.gamma_paused[ch] { return None; }
             let f = self.fade[ch]?;
             let every = self.period_cycles(ch, source_hz, cpu_hz)? * u64::from(self.range(ch, f.range).1.max(1));
             Some(every.saturating_sub(f.elapsed).max(1))
@@ -291,5 +407,77 @@ mod tests {
         assert_eq!(Ledc::source_hz(0, 2 << 3, 17_500_000), 80_000_000);
         assert_eq!(Ledc::source_hz(1, 1 << 9, 17_500_000), 17_500_000);
         assert_eq!(Ledc::source_hz(1, 2 << 3, 17_500_000), 40_000_000);
+    }
+
+    /// Wave 2: the timer counter wraps once per period (TIME_OVF), crosses CMP=128 once
+    /// per period (TIMER_CMP), and channel 1 (OVF_NUM 2, OVF_CNT_EN) pulses every third
+    /// wrap (OVF_CNT_PLS); a paused timer counters nothing and holds its value.
+    #[test]
+    fn timer_counter_counts_overflow_cmp_and_ovf_pulses() {
+        let mut g = ramp_group();
+        // Channel 1 on timer 1 (ramp_group), OVF_NUM 2 + OVF_CNT_EN; CMP of timer 1 = 128.
+        g.write(0x14, 1 | (1 << 2) | (2 << 5) | (1 << 15));
+        g.write(0x144, 128);
+        assert_eq!(g.timer_counter(1), 0);
+        assert!(!g.advance(1600, 80_000_000, CPU), "half a 3200-cycle period: no fade, no raw");
+        assert_eq!(g.read(0xac), 128, "TIMER1_VALUE at half period");
+        assert_eq!(g.etm_timer_cmp_fires[1], 1);
+        assert_eq!(g.etm_time_ovf_fires[1], 0);
+        assert!(!g.advance(1600, 80_000_000, CPU));
+        assert_eq!(g.read(0xac), 0, "wrapped");
+        assert_eq!(g.etm_time_ovf_fires[1], 1);
+        assert_eq!(g.etm_timer_cmp_fires[1], 1, "cmp crossed once in the first period");
+        assert_eq!(g.etm_ovf_fires[1], 0, "ovf_cnt 1 of 3");
+        g.advance(2 * 3200, 80_000_000, CPU);
+        assert_eq!(g.etm_time_ovf_fires[1], 3);
+        assert_eq!(g.etm_timer_cmp_fires[1], 3);
+        assert_eq!(g.etm_ovf_fires[1], 1, "third wrap pulses OVF_CNT_PLS");
+        // OVF_CNT_RESET (CONF0 bit 16, WT) clears the counter and reads back clear.
+        g.advance(2 * 3200, 80_000_000, CPU);
+        assert_eq!(g.etm_ovf_fires[1], 1);
+        g.write(0x14, 1 | (1 << 2) | (2 << 5) | (1 << 15) | (1 << 16));
+        assert_eq!(g.read(0x14) & (1 << 16), 0, "OVF_CNT_RESET self-clears");
+        g.advance(2 * 3200, 80_000_000, CPU);
+        assert_eq!(g.etm_ovf_fires[1], 1, "counter restarted: two wraps do not pulse");
+        g.advance(3200, 80_000_000, CPU);
+        assert_eq!(g.etm_ovf_fires[1], 2, "third wrap after reset pulses");
+        // Paused timer holds its counter and counters nothing.
+        let held = g.timer_counter(1);
+        g.write(0xa0 + 8, 8 | (800 << 5) | (1 << 23));
+        let (ovf, cmp) = (g.etm_time_ovf_fires[1], g.etm_timer_cmp_fires[1]);
+        g.advance(10 * 3200, 80_000_000, CPU);
+        assert_eq!(g.timer_counter(1), held);
+        assert_eq!((g.etm_time_ovf_fires[1], g.etm_timer_cmp_fires[1]), (ovf, cmp));
+    }
+
+    /// Wave 2 tasks at model level: TIMER_CAP latches the counter, a guest
+    /// GAMMA_PAUSE write (WT bit 5) holds the fade (timer still counts, WT
+    /// bits read clear), GAMMA_RESUME releases it, and GAMMA_RESTART rewinds
+    /// a running change to the DUTY value and first range.
+    #[test]
+    fn gamma_pause_resume_restart_and_timer_cap() {
+        let mut g = ramp_group();
+        g.advance(1600, 80_000_000, CPU);
+        g.etm_timer_cap(1);
+        assert_eq!(g.read(0x154), 128, "TIMER1_CNT_CAP latched at half period");
+        g.write(0x14 + 8, 0);
+        g.write(GAMMA_CONF + 4, 1);
+        g.write(GAMMA_RAM + 0x40, 1 | (1 << 1) | (1 << 11) | (4 << 21));
+        g.write(0x14 + 0xc, 1 << 31);
+        assert!(!g.advance(3200, 80_000_000, CPU));
+        assert_eq!(g.read(0x14 + 0x10), 1 << FRACTION);
+        g.write(GAMMA_CONF + 4, 1 | (1 << 5)); // GAMMA_PAUSE
+        assert_eq!(g.read(GAMMA_CONF + 4) & (1 << 5), 0, "WT bit reads clear");
+        assert_eq!(g.cycles_until_step(80_000_000, CPU), None);
+        g.advance(4 * 3200, 80_000_000, CPU);
+        assert_eq!(g.read(0x14 + 0x10), 1 << FRACTION, "paused fade holds");
+        assert!(g.etm_time_ovf_fires[1] > 0, "timer itself kept counting while paused");
+        g.write(GAMMA_CONF + 4, 1 | (1 << 6)); // GAMMA_RESUME
+        g.advance(3200, 80_000_000, CPU);
+        assert_eq!(g.read(0x14 + 0x10), 2 << FRACTION);
+        g.etm_gamma_restart(1);
+        assert_eq!(g.read(0x14 + 0x10), 0, "restart rewinds to DUTY");
+        assert!(g.advance(4 * 3200, 80_000_000, CPU));
+        assert_eq!(g.read(0x14 + 0x10), 4 << FRACTION, "restarted fade runs to its end");
     }
 }

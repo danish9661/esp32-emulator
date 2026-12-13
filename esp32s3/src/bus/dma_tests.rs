@@ -169,6 +169,31 @@ fn i2s_32_bit_stereo_consumes_eight_bytes_and_keeps_the_high_sample_bits() {
     assert_eq!(bus.periph.i2s0.pcm, [0x1234, 0xfedcu16 as i16]);
 }
 
+/// Host PCM pushed into I2S0's RX input lands, stereo 16-bit little-endian, in the IN
+/// channel's DMA buffer: the RX direction of `dma_i2s_step`, which the TX-capture tests
+/// above never drive. The clock words are the receiver fixture's (8 kHz), so one frame
+/// is due per 30_000 cycles at the S3's 240 MHz.
+#[test]
+fn host_pcm_reaches_the_i2s_rx_dma_buffer() {
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(RX_DESC, (1 << 31) | 64).unwrap();
+    bus.write32(RX_DESC + 4, OUTPUT).unwrap();
+    bus.write32(RX_DESC + 8, 0).unwrap();
+    let ch = &mut bus.periph.gdma.inp[0];
+    ch.running = true; ch.peri_sel = 3; ch.desc = RX_DESC;      // GDMA IN trigger 3 = I2S0
+    let i2s = &mut bus.periph.i2s0;
+    i2s.write(0x30, (1 << 26) | (2 << 27) | 25);
+    i2s.write(0x28, (24 << 7) | (15 << 13) | (15 << 18) | (15 << 24));
+    i2s.write(0x50, (1 << 16) | 3);
+    i2s.write(0x20, 4);                                          // RX_START
+    assert_eq!(i2s.rx_input().push(&[[1234, -2345], [111, 222]]), 2);
+    bus.dma_i2s_step(30_000);
+    bus.dma_i2s_step(30_000);
+    let want: Vec<u8> = [1234i16, -2345, 111, 222].iter().flat_map(|s| s.to_le_bytes()).collect();
+    let got: Vec<u8> = (0..8).map(|i| bus.read8(OUTPUT + i).unwrap()).collect();
+    assert_eq!(got, want);
+}
+
 #[test]
 fn aes_dma_rejects_mmio_destination_before_writing_any_register() {
     let mut bus = bus_with_out(6, 16, 0);
@@ -602,4 +627,24 @@ fn crypto_descriptor_writeback_preserves_mmio_side_effects() {
     bus.sha_dma_step();
     assert!(!bus.periph.gdma.out[0].running);
     assert_eq!(bus.periph.gdma.out[0].desc, 0);
+}
+
+/// DVP capture bring-up through real MMIO: CAM_CLK_SEL + CAM_START latch, but the sensor
+/// clock stays gated until SYSTEM PERIP_CLK_EN1 bit 8 opens LCD_CAM's clock (the
+/// `Peripherals::write` hook), and CAM_RESET clears START. SOC block 0x41 is LCD_CAM.
+#[test]
+fn camera_dvp_mmio_clock_and_start_activate_lcd_cam() {
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    const LCD_CAM: u32 = PERIPH_BASE + 0x41_000;
+    bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap();            // CAM_CTRL.CAM_CLK_SEL = 1
+    bus.write32(LCD_CAM + 0x08, 1 << 29).unwrap();            // CAM_CTRL1.CAM_START
+    assert!(bus.periph.lcd_cam.running(), "START latched by the register write");
+    assert!(!bus.periph.lcd_cam.cam_active(), "no sensor clock while PERIP_CLK_EN1 is clear");
+    bus.write32(PERIPH_BASE + 0xc001c, 1 << 8).unwrap();      // SYSTEM.PERIP_CLK_EN1 LCD_CAM
+    assert!(bus.periph.lcd_cam.cam_active() && bus.periph.lcd_cam.cam_clock_active());
+    assert_ne!(bus.read32(LCD_CAM + 0x04).unwrap() & (1 << 29), 0, "CAM_CLK_SEL readback");
+    assert_ne!(bus.read32(LCD_CAM + 0x08).unwrap() & (1 << 29), 0, "CAM_START readback");
+    bus.write32(LCD_CAM + 0x08, 1 << 30).unwrap();            // CAM_RESET
+    assert!(!bus.periph.lcd_cam.running() && !bus.periph.lcd_cam.cam_active());
+    assert_eq!(bus.read32(LCD_CAM + 0x08).unwrap() & (1 << 29), 0, "reset clears START");
 }

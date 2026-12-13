@@ -75,6 +75,13 @@ impl Mcpwm {
         let route = *gpio.func_out_sel.get(pin as usize)?;
         if gpio.enable & (1u64 << pin) == 0 { return None; }
         let channel = (route & ((1 << self.matrix_bits) - 1)).checked_sub(self.signal_base)? as usize;
+        self.generator_output(channel, route & (1 << self.matrix_bits) != 0)
+    }
+    /// The (frequency, duty) of generator `channel` (operator * 2 + generator)
+    /// with the resolved routing already applied, for SoCs whose matrix output
+    /// signals are not one contiguous run per instance (S31 PWM2/PWM3) or whose
+    /// pads are not the shared `Gpio`. `invert` is the matrix output invert.
+    pub fn generator_output(&self, channel: usize, invert: bool) -> Option<(f64, u32)> {
         if channel >= 6 { return None; }
         let operator = channel / 2;
         let generator = channel % 2;
@@ -107,7 +114,7 @@ impl Mcpwm {
                 selected?
             }
         };
-        if route & (1 << self.matrix_bits) != 0 { high = period - high; }
+        if invert { high = period - high; }
         Some((self.source_hz as f64 / divider as f64 / period as f64, ((high * 65535 + period / 2) / period) as u32))
     }
 }

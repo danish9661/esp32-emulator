@@ -241,6 +241,57 @@ impl SocBus {
         let _ = self.scatter_dma_in(ch, data, Some(data.len() as u32), false);
     }
 
+    /// GP-SPI slave DMA pump (bus-level seam, mirroring classic `spi_slave_dma_step` in
+    /// esp32/src/spi.rs): at USR arm gather the GDMA OUT preset into the shared model, and
+    /// after a DMA slave frame scatter the staged MOSI through the GDMA IN channel (the
+    /// `gpspi_dma_rx` scatter above, with its length/SUC_EOF/owner write-back). Gated per
+    /// host on the model's `slave_dma_busy` (slave mode + USR arm + DMA_TX/RX_ENA +
+    /// unstaged preset or staged MOSI) and, per direction, on a running GDMA channel of
+    /// the SPI2/SPI3 trigger (0/1): no link started means zero work and the staged bytes
+    /// wait for a later write or tick. Called from every SPI/GDMA-block write and from
+    /// `tick_impl`, like `complete_spi2_dma`. No allocation beyond the gathered preset /
+    /// staged frame the model already buffers (descriptor walks stay budget-capped in
+    /// `gather_out`/`scatter`), and a faulted gather stages an empty preset (the frame
+    /// pads with ones) plus OUT_DSCR_ERR, as the classic pump's fault path does.
+    #[inline(always)]
+    pub(super) fn gpspi_slave_dma_step(&mut self) {
+        if self.periph.spi2.slave_dma_busy() { self.gpspi_slave_dma_one(2); }
+        if self.periph.spi3.slave_dma_busy() { self.gpspi_slave_dma_one(3); }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gpspi_slave_dma_one(&mut self, host: u8) {
+        let trigger = u32::from(host - 2); // GDMA trigger: SPI2 0, SPI3 1
+        if self.periph.gpspi(host).slave_dma_prepare_needed() {
+            if let Some(ch) = self.periph.gdma.out_channel_for(trigger) {
+                let want = self.periph.gpspi(host).slave_dma_tx_len();
+                if want == 0 {
+                    self.periph.gpspi_mut(host).mark_slave_dma_prepared();
+                } else {
+                    let mut preset = Vec::with_capacity(want);
+                    match esp_periph::gdma::gather_out(&mut CryptoDmaOut { bus: self, channel: ch }, want, &mut preset) {
+                        Ok(next) => {
+                            let c = &mut self.periph.gdma.out[ch];
+                            c.desc = next; c.buf_pos = 0; c.running = false;
+                            if next == 0 { c.int_raw |= 1 << 3; } // OUT_TOTAL_EOF
+                            self.periph.gpspi_mut(host).stage_slave_dma_preset(preset);
+                        }
+                        Err(_) => { self.periph.gpspi_mut(host).mark_slave_dma_prepared(); self.fail_dma_out(ch); }
+                    }
+                    self.irq_dirty = true;
+                }
+            }
+        }
+        if let Some(rx) = self.periph.gpspi_mut(host).take_slave_dma_rx() {
+            if self.periph.gdma.in_channel_for(trigger).is_some() {
+                self.gpspi_dma_rx(host, &rx);
+            } else {
+                self.periph.gpspi_mut(host).stage_slave_dma_rx(rx); // IN link not started: retry later
+            }
+        }
+    }
+
     /// Collect one GP-SPI data phase (`host` 2 or 3) and its GDMA
     /// completion without partially committing a malformed descriptor chain.
     fn spi2_dma_completion(&mut self, host: u8) -> Result<Option<Spi2DmaCompletion>, DmaDescriptorFault> {
@@ -666,6 +717,7 @@ impl SocBus {
     /// so a DMA link restart mid-frame (the RGB driver skips LCD_FIFO_PRESERVE_SIZE_PX pixels then)
     /// behaves as on silicon. Frames are published to the board and raise LCD_VSYNC.
     pub(super) fn dma_lcd_step(&mut self, cycles: u64) {
+        if self.periph.lcd_cam.lcd_i80_running() { self.dma_lcd_i80_step(cycles); return; }
         if !self.periph.lcd_cam.lcd_running() { return; }
         let (ha, va, bpp, frame_cycles) = self.periph.lcd_cam.lcd_geometry();
         let frame_bytes = (ha * va * bpp) as usize;
@@ -719,6 +771,64 @@ impl SocBus {
         }
     }
 
+    /// LCD i80 burst delivery: emit each pending command byte once (DC=0, before any
+    /// data byte of this step), top the FIFO from the GDMA out-channel bound to LCD
+    /// (trigger 5) exactly as RGB does, then clock FIFO bytes out as data (DC=1) via
+    /// the board's `lcd_i80` hook at the RGB cadence: bytes due from `lcd_acc` and the
+    /// panel geometry leave in 512-byte batches, at most `due` per batch.
+    #[inline(never)]
+    fn dma_lcd_i80_step(&mut self, cycles: u64) {
+        while self.periph.lcd_cam.lcd_cmd_sent < self.periph.lcd_cam.lcd_cmds.len() {
+            let byte = self.periph.lcd_cam.lcd_cmds[self.periph.lcd_cam.lcd_cmd_sent];
+            self.periph.lcd_cam.lcd_cmd_sent += 1;
+            self.board.lcd_i80(byte, false);
+        }
+        self.periph.lcd_cam.lcd_cmd_phase = false;
+        let (ha, va, bpp, frame_cycles) = self.periph.lcd_cam.lcd_geometry();
+        let frame_bytes = (ha * va * bpp) as usize;
+        if frame_bytes == 0 { return; }
+        const FIFO_BYTES: usize = 17 * 2;
+        self.periph.lcd_cam.lcd_acc += cycles;
+        let due = (self.periph.lcd_cam.lcd_acc as u128 * frame_bytes as u128 / frame_cycles as u128) as usize;
+        if due < 512 { return; }
+        self.periph.lcd_cam.lcd_acc = 0;
+        let log = self.periph.lcd_cam.lcd_log;
+        // Top the FIFO up from DMA so that it holds `due` + lookahead bytes, as RGB.
+        if let Some(ch) = self.periph.gdma.out_channel_for(5) {
+            let mut want = (due + FIFO_BYTES).saturating_sub(self.periph.lcd_cam.lcd_fifo.len());
+            let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
+            while want > 0 {
+                let c = self.periph.gdma.out[ch];
+                if !c.running || c.desc == 0 { break; }
+                let Ok((_, d)) = walk.read(self, c.desc) else { self.fail_dma_out(ch); break };
+                let (length, eof, buf, next) = (d.length, d.eof, d.buf, d.next);
+                let remaining = length.saturating_sub(c.buf_pos) as usize;
+                if remaining == 0 {
+                    if log { eprintln!("[lcd] desc {:#010x} done (buf {:#010x} len {} eof {}) -> next {:#010x}", c.desc, buf, length, eof, next); }
+                    let ch_ref = &mut self.periph.gdma.out[ch];
+                    self.irq_dirty = true;
+                    ch_ref.int_raw |= 1 << 0;
+                    if eof { ch_ref.int_raw |= 1 << 1; ch_ref.eof_desc = c.desc; }
+                    if next == 0 { ch_ref.running = false; ch_ref.desc = 0; ch_ref.int_raw |= 1 << 3; break; }
+                    ch_ref.desc = next; ch_ref.buf_pos = 0;
+                    continue;
+                }
+                let take = remaining.min(want);
+                let mut bytes = Vec::with_capacity(take);
+                if self.append_mapped_bytes(buf.wrapping_add(c.buf_pos), take, &mut bytes).is_err() {
+                    self.fail_dma_out(ch); break;
+                }
+                self.periph.lcd_cam.lcd_fifo.extend(bytes);
+                self.periph.gdma.out[ch].buf_pos += take as u32;
+                want -= take;
+            }
+        }
+        // The panel clocks out `due` data bytes; direct pushes and DMA-topped bytes
+        // share the FIFO, so both leave in FIFO order after the command.
+        let n = due.min(self.periph.lcd_cam.lcd_fifo.len());
+        for _ in 0..n { let b = self.periph.lcd_cam.lcd_fifo.pop_front().unwrap(); self.board.lcd_i80(b, true); }
+    }
+
     fn scatter_dma_in(&mut self, ch: usize, data: &[u8], eof_bytes: Option<u32>, finish: bool) -> Result<(), ()> {
         let mut channel = self.periph.gdma.inp[ch];
         let mut irq_changed = false;
@@ -726,6 +836,34 @@ impl SocBus {
         self.irq_dirty |= irq_changed;
         self.periph.gdma.inp[ch] = channel;
         result.then_some(()).ok_or(())
+    }
+
+    /// DIGI continuous words into the GDMA IN channel of trigger 8
+    /// (SOC_GDMA_TRIG_PERIPH_ADC0 = 8 in the esp32s3 header too, IDF v5.5.4
+    /// components/soc/esp32s3/include/soc/gdma_channel.h; `esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0`),
+    /// mirroring the C3/C6 bus hook: one service opportunity drains the ADC's fixed 16-word
+    /// FIFO into a stack buffer (no allocation, no work when it is empty or no trigger-8
+    /// channel runs) and scatters it streaming: a descriptor closes when full (IN_DONE), and
+    /// IN_SUC_EOF follows when the filled descriptor carries SUC_EOF -- the ADC driver's
+    /// frame-complete signal. Without a running trigger-8 channel the words stay queued for a
+    /// later arm.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn adc_dma_step(&mut self) {
+        let Some(ch) = self.periph.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { return };
+        let mut bytes = [0u8; 64];
+        let mut n = 0usize;
+        while n < 16 {
+            let Some(word) = self.periph.adc.digi_next() else { break };
+            bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            n += 1;
+        }
+        if n == 0 { return; }
+        let mut channel = self.periph.gdma.inp[ch];
+        let mut irq_changed = false;
+        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
+        self.irq_dirty |= irq_changed;
+        self.periph.gdma.inp[ch] = channel;
     }
 
     /// Feed SHA from its GDMA out channel (peripheral 7). Main's shape, so the step stays

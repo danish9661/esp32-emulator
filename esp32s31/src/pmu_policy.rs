@@ -73,32 +73,75 @@ const CONFIG: &[(u32, u32, u32, u32)] = &[
     (0x13c, 0xff0000ff, 0, 0xff000000), // HP memory force controls
     (0x1e8, 0x80000000, 0, 0), // PSRAM_XPD MPLL PHY power,ldo_ll_enable unit0
     (0x218, 0x000003ff, 0, 0), // EXT_LDO_CTRL requested dref/mul/rail/ripple/current controls
-    (0x158, 0xffffffff, 0, 0), // SLP_WAKEUP_CNTL2 WAKEUP_ENA source mask; storage only, sleep entry is not modeled
+    (0x154, 0xffffffff, 0, 0), // SLP_WAKEUP_CNTL1 SLEEP_REJECT_ENA (pmu_reg.h:2940)
+    (0x158, 0xffffffff, 0, 0), // SLP_WAKEUP_CNTL2 WAKEUP_ENA source mask (pmu_reg.h:2951,2955)
     (0x15c, 0x0003ffff, 0, 0), // SLP_WAKEUP_CNTL3 parameters,not a sleep trigger
+    (0x1ac, 0xfffc0000, 0, 0x1fe00000), // LP_CPU_PWR0 bits18..31; reset SLP_STALL_WAIT=255<<21|SLP_STALL_FLAG_EN (pmu_reg.h:3658)
+    (0x1b4, 0xffffffff, 0, 0), // LP_CPU_PWR2 LP_CPU_WAKEUP_EN (pmu_reg.h:3738,3742)
 ];
 pub struct PmuPolicy {
     regs: [u32; 135], applied_func: [u32; 2], applied_apb: [u32; 2], modem_code: u32,
     pub updates: u64, pub dbias_requests: u64, pub readonly_write_attempts: u64,
+    // Sleep/LP interrupt and trigger state (sleep.rs). INT_RAW latches are
+    // hardware-set and cleared only through INT_CLR; INT_ST is raw&ena.
+    hp_int_raw: u32, lp_int_raw: u32, hp_int_ena: u32, lp_int_ena: u32,
+    wakeup_status: u32, reject_status: u32, lp_wakeup_cause: u32,
+    pub sleep_req: bool, pub lp_sleep_req: bool, pub hp_trigger: bool, pub lp_trigger: bool,
+    pub lp_waiti: bool, pub lp_stall: bool,
 }
 impl Default for PmuPolicy {
     fn default() -> Self {
         let mut regs = [0; 135]; for &(off, _, _, reset) in CONFIG { regs[off as usize / 4] = reset; }
-        Self { regs, applied_func: [u32::MAX; 2], applied_apb: [u32::MAX; 2], modem_code: 0, updates: 0, dbias_requests: 0, readonly_write_attempts: 0 }
+        Self { regs, applied_func: [u32::MAX; 2], applied_apb: [u32::MAX; 2], modem_code: 0, updates: 0, dbias_requests: 0, readonly_write_attempts: 0,
+            hp_int_raw: 0, lp_int_raw: 0, hp_int_ena: 0, lp_int_ena: 0, wakeup_status: 0, reject_status: 0, lp_wakeup_cause: 0,
+            sleep_req: false, lp_sleep_req: false, hp_trigger: false, lp_trigger: false, lp_waiti: false, lp_stall: false }
     }
 }
 impl PmuPolicy {
     fn spec(offset: u32) -> Option<(u32, u32, u32)> { CONFIG.iter().find(|&&(o, _, _, _)| o == offset).map(|&(_, rw, wt, reset)| (rw, wt, reset)) }
     pub fn is_mmio(address: u32) -> bool {
-        let off = (address & !3).wrapping_sub(BASE); Self::spec(off).is_some() || matches!(off, 0xf8 | 0xfc | 0x100 | 0x104)
+        let off = (address & !3).wrapping_sub(BASE); Self::spec(off).is_some() || matches!(off,
+            0xf8 | 0xfc | 0x100 | 0x104 | 0x150 | 0x160 | 0x170 | 0x174 | 0x18c | 0x190 | 0x194 | 0x198
+            | 0x19c | 0x1a0 | 0x1a4 | 0x1a8 | 0x1b0 | 0x1b8 | 0x220)
     }
+    pub fn wakeup_enable(&self) -> u32 { self.regs[0x158 / 4] }
+    pub fn wakeup_cause(&self) -> u32 { self.wakeup_status }
+    pub fn set_wakeup_cause(&mut self, v: u32) { self.wakeup_status = v; }
+    pub fn lp_wakeup_en(&self) -> u32 { self.regs[0x1b4 / 4] }
+    pub fn slp_stall_en(&self) -> bool { self.regs[0x1ac / 4] & (1 << 29) != 0 }
+    pub fn slp_reset_en(&self) -> bool { self.regs[0x1ac / 4] & (1 << 30) != 0 }
+    pub fn lp_int_raw(&self) -> u32 { self.lp_int_raw }
+    pub fn lp_int_ena(&self) -> u32 { self.lp_int_ena }
+    /// PMU_SOC_WAKEUP_INT_RAW bit 31 (pmu_reg.h:3174): what firmware polls after SLEEP_REQ.
+    pub fn latch_hp_soc_wakeup(&mut self) { self.hp_int_raw |= 1 << 31; }
+    /// PMU_HP_SW_TRIGGER_INT_RAW bit 31 (pmu_reg.h:3383): HP->LP software trigger latch.
+    pub fn latch_lp_hp_trigger(&mut self) { self.lp_int_raw |= 1 << 31; }
+    /// PMU_SW_INT_RAW bit 29: LP->HP software trigger latch.
+    pub fn latch_hp_sw(&mut self) { self.hp_int_raw |= 1 << 29; }
+    /// PMU_LP_CPU_WAKEUP_INT_RAW bit 20 (pmu_reg.h:3306).
+    pub fn latch_lp_cpu_wakeup(&mut self) { self.lp_int_raw |= 1 << 20; }
+    pub fn set_lp_wakeup_cause(&mut self, v: u32) { self.lp_wakeup_cause = v; }
     pub fn psram_enabled(&self) -> bool { self.regs[0x1e8 / 4] & (1 << 31) != 0 }
     pub fn applied_clocks(&self) -> ([u32; 2], [u32; 2], u32) { (self.applied_func, self.applied_apb, self.modem_code) }
     pub fn read(&self, address: u32) -> Result<u32, Fault> {
         if address & 3 != 0 { return Err(Fault::Misaligned); }
         let off = address.wrapping_sub(BASE);
+        if off == 0x1ac { // LP_CPU_PWR0: stored bits18..31 plus RO WAITI_RDY/STALL_RDY (bits 0/1)
+            return Ok(self.regs[off as usize / 4] | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1);
+        }
         if Self::spec(off).is_some() { return Ok(self.regs[off as usize / 4]); }
-        if matches!(off, 0xf8 | 0xfc | 0x100 | 0x104) { return Ok(0); } // WT commands
-        Err(Fault::Unmapped)
+        Ok(match off {
+            0x150 => self.regs[off as usize / 4] & (1 << 30), // CNTL0: SLP_REJECT_EN; SLEEP_REQ is WT
+            0x160 => 0, // CNTL4 reject-cause-clear is WT
+            0x170 => self.wakeup_status, 0x174 => self.reject_status,
+            0x18c => self.hp_int_raw, 0x190 => self.hp_int_raw & self.hp_int_ena, 0x194 => self.hp_int_ena, 0x198 => 0,
+            0x19c => self.lp_int_raw, 0x1a0 => self.lp_int_raw & self.lp_int_ena, 0x1a4 => self.lp_int_ena, 0x1a8 => 0,
+            0x1b0 => 0, // LP_CPU_PWR1 sleep_req is WT
+            0x1b8 => 0, // HP_LP_CPU_COMM triggers are WT
+            0x220 => self.lp_wakeup_cause,
+            0xf8 | 0xfc | 0x100 | 0x104 => 0, // WT commands
+            _ => return Err(Fault::Unmapped),
+        })
     }
     pub fn write(&mut self, address: u32, value: u32) -> Result<(), Fault> {
         if address & 3 != 0 { return Err(Fault::Misaligned); }
@@ -138,6 +181,23 @@ impl PmuPolicy {
                 if value & 0x1000_0000 == 0 { return Ok(()); }
                 if self.regs[0x30 / 4] & 0x3800_0000 != 0x0800_0000 { return Err(Fault::Prohibited); } // active ICG path only
             }
+            // Sleep/LP control (sleep.rs consumes the flags after a successful store):
+            // CNTL0 SLP_REJECT_EN stored, SLEEP_REQ (bit31 WT) flags HP entry; CNTL4
+            // bit31 WT clears the reject cause. STATUS0/1 and LPCPU_WAKEUP_CAUSE are RO.
+            0x150 => { self.regs[off as usize / 4] = value & (1 << 30); if value & (1 << 31) != 0 { self.sleep_req = true; } }
+            0x160 => { if value & (1 << 31) != 0 { self.reject_status = 0; } }
+            0x170 | 0x174 | 0x220 => {}
+            // INT_RAW/ST are hardware-driven; ENA stores, CLR (WT) clears raw bits not masked.
+            0x18c | 0x190 | 0x19c | 0x1a0 => {}
+            0x194 => self.hp_int_ena = value & 0xf800_0000,
+            0x198 => self.hp_int_raw &= !value,
+            0x1a4 => self.lp_int_ena = value & 0xfff0_0000,
+            0x1a8 => self.lp_int_raw &= !value,
+            0x1b0 => { if value & (1 << 31) != 0 { self.lp_sleep_req = true; } }
+            0x1b8 => {
+                if value & (1 << 31) != 0 { self.hp_trigger = true; }
+                if value & (1 << 30) != 0 { self.lp_trigger = true; }
+            }
             _ => return Err(Fault::Unmapped),
         }
         self.updates = self.updates.wrapping_add(1); Ok(())
@@ -161,7 +221,31 @@ mod tests {
         }
         p.write(BASE + 0x13c, 0).unwrap(); assert_eq!(p.write(BASE + 0x13c, 1), Err(Fault::Prohibited));
         assert_eq!(p.write(BASE + 0x13c, 16), Err(Fault::Prohibited)); assert_eq!(p.read(BASE + 0x13c), Ok(0));
-        assert_eq!(p.read(BASE + 0x150), Err(Fault::Unmapped)); // sleep request is not implemented
+        assert_eq!(p.read(BASE + 0x150), Ok(0)); // CNTL0 now implemented (sleep.rs)
+    }
+    #[test]
+    fn sleep_cntl_int_and_lp_pwr_registers_follow_header_masks() {
+        let mut p = PmuPolicy::default();
+        assert_eq!(p.read(BASE + 0x1ac), Ok(0x1fe0_0000), "PWR0 reset: STALL_WAIT=255, STALL_FLAG_EN");
+        p.write(BASE + 0x150, (1 << 31) | (1 << 30) | 1).unwrap();
+        assert!(p.sleep_req); assert_eq!(p.read(BASE + 0x150), Ok(1 << 30), "SLEEP_REQ WT reads 0");
+        p.write(BASE + 0x158, 1 << 13).unwrap(); assert_eq!(p.wakeup_enable(), 1 << 13);
+        p.latch_hp_soc_wakeup(); p.latch_lp_hp_trigger(); p.latch_hp_sw();
+        assert_eq!(p.read(BASE + 0x18c), Ok((1 << 31) | (1 << 29)));
+        p.write(BASE + 0x194, u32::MAX).unwrap(); assert_eq!(p.read(BASE + 0x190), Ok((1 << 31) | (1 << 29)), "HP_INT_ST=raw&ena");
+        p.write(BASE + 0x198, 1 << 29).unwrap(); assert_eq!(p.read(BASE + 0x18c), Ok(1 << 31));
+        assert_eq!(p.read(BASE + 0x19c), Ok(1 << 31), "LP HP_SW_TRIGGER latched");
+        p.write(BASE + 0x1a4, u32::MAX).unwrap(); assert_eq!(p.read(BASE + 0x1a4), Ok(0xfff0_0000));
+        p.write(BASE + 0x1a8, 1 << 31).unwrap(); assert_eq!(p.lp_int_raw(), 0);
+        assert_eq!(p.read(BASE + 0x1b4), Ok(0)); p.write(BASE + 0x1b4, (1 << 1) | (1 << 18)).unwrap();
+        assert_eq!(p.lp_wakeup_en(), (1 << 1) | (1 << 18));
+        p.write(BASE + 0x1b8, (1 << 31) | (1 << 30)).unwrap(); assert!(p.hp_trigger && p.lp_trigger);
+        assert_eq!(p.read(BASE + 0x1b8), Ok(0), "COMM is WT");
+        p.write(BASE + 0x1b0, 1 << 31).unwrap(); assert!(p.lp_sleep_req); assert_eq!(p.read(BASE + 0x1b0), Ok(0));
+        p.set_wakeup_cause(1 << 13); p.write(BASE + 0x170, 0).unwrap();
+        assert_eq!(p.read(BASE + 0x170), Ok(1 << 13), "STATUS0 is RO");
+        p.write(BASE + 0x1ac, 0).unwrap(); assert_eq!(p.read(BASE + 0x1ac), Ok(0));
+        assert!(!p.slp_stall_en() && !p.slp_reset_en());
     }
     #[test]
     fn bias_readonly_header_fields_and_request_are_not_fake_voltage_completion() {

@@ -13,8 +13,8 @@
 
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{
-    device_set, mmio, Aes, Device, DeviceSet, Misc, WriteEffect, NO_SOURCE, Systimer,
-    TimerGroup, Uart, UartLayout, UsbSerialJtag,
+    device_set, mmio, Aes, Device, DeviceSet, FlashEncrypt, Misc, TwaiFd, WriteEffect, NO_SOURCE,
+    Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag, XTS_LAYOUT_SPI_MEM,
 };
 use emu_core::Fault;
 
@@ -30,6 +30,25 @@ pub const SYSTIMER_CLOCK: u32 = 0x2058_7120;
 pub const USB_CLOCK: u32 = 0x2058_7144;
 pub const TIMG0_CLOCK: u32 = 0x2058_7114;
 pub const TIMG1_CLOCK: u32 = 0x2058_711c;
+/// HP_SYS_CLKRST TWAI0_CTRL0 / TWAI1_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h: TWAI0_CTRL0 at
+/// BASE+0x10c, TWAI1_CTRL0 at BASE+0x110; BASE = DR_REG_HP_SYS_CLKRST_BASE 0x2058_7000,
+/// reg_base.h: HP_SYS_CLKRST line).
+pub const TWAI0_CLOCK: u32 = 0x2058_710c;
+pub const TWAI1_CLOCK: u32 = 0x2058_7110;
+/// HP_SYS_CLKRST PARLIO_TX_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h: BASE+0xa0).
+pub const PARLIO_TX_CLOCK: u32 = 0x2058_70a0;
+/// HP_SYS_CLKRST ETM_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h: BASE+0xa8).
+pub const ETM_CLOCK: u32 = 0x2058_70a8;
+/// HP_SYS_CLKRST SDIO_HOST_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h:2079 BASE+0xc0;
+/// SDMMC_SYS_CLK_EN bit 0, :2080-2086): gates the SD/MMC host register file.
+pub const SDMMC_CLOCK: u32 = 0x2058_70c0;
+/// HP_SYS_CLKRST EMAC_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h:2194 BASE+0xc8;
+/// EMAC_SYS_CLK_EN bit 0, :2195-2201): gates the GMAC register file.
+pub const EMAC_CLOCK: u32 = 0x2058_70c8;
+/// HP_SYS_CLKRST LCDCAM_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h:3347 BASE+0x14c;
+/// LCDCAM_APB_CLK_EN bit 0, LCDCAM_SYS_CLK_EN bit 2, :3351-3371): gates the
+/// LCD_CAM register file (see `lcdcam.rs`).
+pub const LCDCAM_CLOCK: u32 = 0x2058_714c;
 
 pub mod src {
     pub const USB_SERIAL_JTAG: usize = 2;
@@ -44,6 +63,20 @@ pub mod src {
     pub const SYSTIMER_TARGET0: usize = 33;
     pub const SYSTIMER_TARGET1: usize = 34;
     pub const SYSTIMER_TARGET2: usize = 35;
+    // IDF v6.1 soc/esp32s31/include/soc/interrupts.h: ETS_TWAI0_INTR_SOURCE = 18,
+    // ETS_TWAI0_TIMER_INTR_SOURCE = 19, ETS_TWAI1_INTR_SOURCE = 20,
+    // ETS_TWAI1_TIMER_INTR_SOURCE = 21. The timer-overflow sources are not modelled
+    // (the shared TwaiFd timer block never asserts), so only bit 0 of each controller
+    // is listed here, as on C6.
+    pub const TWAI0: usize = 18;
+    pub const TWAI1: usize = 20;
+    // IDF v6.1 interrupts.h: ETS_HP_PARLIO_RX_INTR_SOURCE = 117, then
+    // ETS_HP_PARLIO_TX_INTR_SOURCE = 118. RX is not modelled; the TX model's single
+    // source bit maps to 118.
+    pub const PARLIO_TX: usize = 118;
+    // IDF v6.1 soc/esp32s31/include/soc/interrupts.h:32: ETS_LCD_CAM_INTR_SOURCE,
+    // enum index 13 counted from ETS_SYS_ICM_INTR_SOURCE=0 (UART0=9 above cross-checks).
+    pub const LCD_CAM: usize = 13;
     // EFUSE_SOURCE = 152 is outside DeviceSet's 128-bit source_status; gathered via Irqs.
 }
 
@@ -404,6 +437,140 @@ impl Device for UsbS31 {
     }
 }
 
+// ── TWAI FD: shared TwaiFd + S31 PCR gate ─────────────────────────────────────
+
+/// One CAN FD controller: the shared `TwaiFd` register model (offsets verified identical
+/// on the S31 tree: IDF v6.1 soc/esp32s31/register/soc/twaifd_reg.h register defines at
+/// +0x0 DEVICE_ID_VERSION, +0x4 MODE_SETTINGS, +0x8 STATUS, +0xc COMMAND, +0x10
+/// INT_STAT, +0x24 BTR, +0x28 BTR_FD, +0x60 RX_MEM_INFO, +0x70 TX_STATUS, +0x74
+/// TX_COMMAND_TXTB_INFO, TXT buffers at +0x100; bases DR_REG_TWAIFD0_BASE 0x2039_4000 /
+/// DR_REG_TWAIFD1_BASE 0x2039_5000 in reg_base.h, stride 0x1000) behind the HP_SYS_CLKRST
+/// TWAIN_CTRL0 gate (hp_sys_clkrst_reg.h: APB_CLK_EN bit 0, CLK_SRC_SEL bits 2:1,
+/// CLK_EN bit 3, RST_EN bit 4 — a held RST_EN resets the controller). Deferred seams
+/// inherited from the shared model: the 0xfd4 timestamp-timer block is plain storage and
+/// its overflow interrupt never fires, and no bus timing/ACK arbitration is modelled
+/// (transmissions complete instantly; the S31 PCR clock *source* selection still belongs
+/// to the mounting bus, like the other chips' non-controller PCR words).
+pub struct TwaiS31 {
+    pub fd: TwaiFd,
+    pub clock: u32,
+}
+
+impl Default for TwaiS31 {
+    fn default() -> Self {
+        Self { fd: TwaiFd::new(), clock: 0 }
+    }
+}
+
+impl TwaiS31 {
+    pub fn clock_on(&self) -> bool {
+        self.clock & 0b1001 == 0b1001
+    }
+
+    pub fn clock_read(&self) -> u32 {
+        self.clock
+    }
+
+    pub fn clock_write(&mut self, value: u32) {
+        if value & (1 << 4) != 0 {
+            self.fd = TwaiFd::new();
+        }
+        self.clock = value & 0x3f;
+    }
+
+    pub fn irq(&self) -> bool {
+        self.clock_on() && Device::irq_sources(&self.fd) != 0
+    }
+}
+
+impl Device for TwaiS31 {
+    fn read(&mut self, off: u32) -> u32 {
+        if !self.clock_on() {
+            return 0;
+        }
+        self.fd.read(off)
+    }
+
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if !self.clock_on() {
+            return WriteEffect::NONE;
+        }
+        self.fd.write(off, v)
+    }
+
+    fn irq_sources(&self) -> u64 {
+        if self.clock_on() {
+            Device::irq_sources(&self.fd)
+        } else {
+            0
+        }
+    }
+}
+
+// ── ETM: shared Etm (S31 layout) + S31 PCR gate ──────────────────────────────
+
+/// The Event Task Matrix at DR_REG_SOC_ETM_BASE 0x2039_3000 (IDF v6.1 reg_base.h),
+/// behind the HP_SYS_CLKRST ETM_CTRL0 gate (hp_sys_clkrst_reg.h: ETM_APB_CLK_EN bit 1
+/// gates the register file, ETM_RST_EN bit 2 resets it unless ETM_FORCE_NORST bit 3
+/// is set, SOC_ETM_CLK_EN bit 6 defaults to 1). The dispatch drain lives on `S31Bus`
+/// (it needs the pads and both timer groups); a reset here is completed by the bus
+/// draining the sources' fire counters, as on C6. Still unmounted (decode to `None`
+/// in the shared S31 layout, warn once per channel; see `S31Bus::etm_dispatch`):
+/// LEDC overflow/compare events and RES_UPDATE/DUTY_SCALE/CAP/SIG_OUT_DIS/OVF_CNT_RST/
+/// GAMMA tasks, MCPWM STOP/timer-compare events and GEN_STOP/TZ/capture/timer-A/B-up
+/// tasks, PDMA FIFO events and LP_PDMA_AHB/DMA2D/REGDMA ids, ADC threshold/start events.
+pub struct EtmS31 {
+    pub etm: esp_periph::Etm,
+    pub clock: u32,
+}
+
+impl Default for EtmS31 {
+    fn default() -> Self {
+        Self { etm: esp_periph::Etm::new(esp_periph::EtmLayout::S31), clock: 1 << 6 }
+    }
+}
+
+impl EtmS31 {
+    pub fn clock_on(&self) -> bool {
+        self.clock & (1 << 1) != 0
+    }
+
+    pub fn clock_read(&self) -> u32 {
+        self.clock
+    }
+
+    /// True when this write resets the matrix (RST_EN set, FORCE_NORST clear); the
+    /// bus then drains the source counters.
+    pub fn clock_write(&mut self, value: u32) -> bool {
+        let reset = value & (1 << 2) != 0 && value & (1 << 3) == 0;
+        if reset {
+            self.etm.reset();
+        }
+        self.clock = value & 0x7f;
+        reset
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        self.etm.any_enabled()
+    }
+}
+
+impl Device for EtmS31 {
+    fn read(&mut self, off: u32) -> u32 {
+        if !self.clock_on() {
+            return 0;
+        }
+        self.etm.read(off)
+    }
+
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if !self.clock_on() {
+            return WriteEffect::NONE;
+        }
+        self.etm.write(off, v)
+    }
+}
+
 // ── Efuse: S31 ReadImage protocol as Device (shared Efuse is RegRam-only) ───
 
 impl Device for Efuse {
@@ -450,11 +617,30 @@ pub struct Peripherals {
     pub usb: UsbS31,
     pub systimer: SystimerS31,
     pub timg: [TimgS31; 2],
+    /// TWAI FD0/FD1 (DR_REG_TWAIFD0_BASE 0x2039_4000 / DR_REG_TWAIFD1_BASE 0x2039_5000,
+    /// IDF v6.1 reg_base.h): the shared `TwaiFd` model behind each controller's PCR gate.
+    pub twai: [TwaiS31; 2],
+    /// PARLIO (DR_REG_PARL_IO_BASE 0x2038_e000): TX unit modelled (`parlio.rs`), RX
+    /// registers are storage; gated by the PARLIO_TX_CTRL0 clock word.
+    pub parlio: crate::parlio::Parlio,
+    /// ETM at DR_REG_SOC_ETM_BASE 0x2039_3000: shared `Etm` with the S31 layout behind
+    /// the ETM_CTRL0 PCR gate (`EtmS31` above).
+    pub etm: EtmS31,
+    /// LCD/Camera controller at DR_REG_LCDCAM_BASE 0x2039_6000 (`lcdcam.rs`): i80 +
+    /// RGB LCD and DVP camera register model behind the LCDCAM_CTRL0 PCR gate.
+    pub lcdcam: crate::lcdcam::LcdCam,
     pub efuse: Efuse,
     /// AES accelerator (DR_REG_AES_BASE 0x2050_8000): same register map as the C6, routed by
     /// `S31Bus` behind the crypto clock. The WPA supplicant unwraps the group key of four-way
     /// handshake message 3 with it.
     pub aes: Aes,
+    /// Manual flash encryption (XTS-AES carved out of FLASH_SPI0 at
+    /// +0x300/+0x340, IDF v6.1 fff9895c `soc/esp32s31/register/soc/spi_mem_c_reg.h:6194,6207`;
+    /// FLASH_SPI0 base 0x2050_0000, `reg_base.h:50`). Routed by `S31Bus` behind
+    /// the MSPI clock gate (this set has no periph-table entry for it: MSPI is
+    /// bus-owned); key/CNT synced by `sync_flash_enc_km` on each access
+    /// (KM-deployed key selected over the direct eFuse key — see there).
+    pub flash_enc: FlashEncrypt,
     pub misc: Misc,
     pub clock: ClockTree<{ Peripherals::CLOCKS.len() }>,
 }
@@ -472,11 +658,59 @@ impl Peripherals {
             usb: UsbS31::default(),
             systimer: SystimerS31::default(),
             timg: [TimgS31::default(), TimgS31::default()],
+            twai: [TwaiS31::default(), TwaiS31::default()],
+            parlio: crate::parlio::Parlio::new(),
+            etm: EtmS31::default(),
+            lcdcam: crate::lcdcam::LcdCam::new(),
             efuse: Efuse::default(),
             aes: Aes::new(),
+            flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM),
             misc: Misc::new(),
             clock: Self::new_clock(),
         }
+    }
+
+    /// SECURE_BOOT_EN: RD_REPEAT_DATA3 (+0x3c) bit 2 (`efuse_reg.h:483,493-499`),
+    /// the Secure Boot V2 enable on the S31 (`soc_caps.h:463-464` V2_RSA=1).
+    /// Seeded from the same eFuse ReadImage the board inputs load; boot-path
+    /// enforcement itself is guest-ROM territory. See `crate::efuse::Efuse`.
+    pub fn secure_boot_v2_enabled(&self) -> bool { self.efuse.secure_boot_v2_enabled() }
+
+    /// SECURE_BOOT_SHA384_EN: RD_REPEAT_DATA5 (+0x44) bit 11
+    /// (`efuse_reg.h:662,698-704`), read back only.
+    pub fn secure_boot_sha384_enabled(&self) -> bool { self.efuse.secure_boot_sha384_enabled() }
+
+    /// No SBV1 enable field exists on the S31 (see `crate::efuse::Efuse`).
+    pub fn secure_boot_v1_enabled(&self) -> bool { false }
+
+    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [23:21] in
+    /// RD_REPEAT_DATA1 (+0x34) has odd parity (`efuse_reg.h:286,362-369`).
+    /// Boot-path enforcement itself is guest-ROM territory.
+    pub fn flash_encryption_enabled(&self) -> bool { self.efuse.flash_encryption_enabled() }
+
+    /// Direct-purpose hardware XTS key from the KEY blocks (see
+    /// `crate::efuse::Efuse::xts_flash_key` for the S31 packing/bases). This
+    /// is the *direct* selection only; the effective FE key may be the
+    /// KM-deployed one — `sync_flash_enc_km` applies that precedence, and
+    /// the KM lives on `S31Bus`, not in this set.
+    pub fn xts_flash_key(&self) -> Option<Vec<u8>> { self.efuse.xts_flash_key() }
+
+    /// Sync the manual-encryption device (the S31 analogue of the C6/C5
+    /// `pre_access` sync): CNT parity + effective XTS key. Cheap and
+    /// idempotent; called by `S31Bus` on XTS-block accesses only, with the
+    /// bus-owned KeyManager's deployed flash key and its STATIC
+    /// use-efuse-flash bit. Selection order (silicon):
+    /// FORCE_USE_KEY_MANAGER_KEY flash subfield burned
+    /// (`efuse_reg.h:320-327`, DATA1 bit13) -> KM key only, no direct
+    /// fallback; else KM-own selected (STATIC bit1=0, set by esp_key_mgr
+    /// after a deploy) with a deployed key -> KM key; else the direct
+    /// eFuse key. KM derivation/init-key sourcing is in `key_manager.rs`.
+    pub fn sync_flash_enc_km(&mut self, km_key: Option<Vec<u8>>, km_owns: bool) {
+        let direct = self.efuse.xts_flash_key();
+        let key = if self.efuse.force_use_km_flash_key() { km_key }
+            else if km_owns { km_key.or(direct) }
+            else { direct };
+        self.flash_enc.set_key(key.unwrap_or_default(), self.efuse.flash_encryption_enabled());
     }
 
     pub fn block_name(block: u32) -> &'static str {
@@ -484,6 +718,11 @@ impl Peripherals {
             0x2038a => "UART0",
             0x20391 => "USB_SERIAL_JTAG",
             0x20399 => "SYSTIMER",
+            0x20394 => "TWAIFD0",
+            0x20395 => "TWAIFD1",
+            0x2038e => "PARL_IO",
+            0x20393 => "SOC_ETM",
+            0x20396 => "LCD_CAM",
             0x20580 => "TIMG0",
             0x20581 => "TIMG1",
             0x20715 => "EFUSE",
@@ -495,7 +734,7 @@ impl Peripherals {
     pub fn owns(addr: u32) -> bool {
         matches!(
             addr >> 12,
-            0x2038a | 0x20391 | 0x20399 | 0x20580 | 0x20581 | 0x20715
+            0x2038a | 0x2038e | 0x20391 | 0x20393 | 0x20394 | 0x20395 | 0x20396 | 0x20399 | 0x20580 | 0x20581 | 0x20715
         )
     }
 
@@ -512,6 +751,11 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 8), (Cloc
     0x2038a "UART0" (uart0) => [src::UART0];
     0x20391 "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
     0x20399 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET1, src::SYSTIMER_TARGET2];
+    0x20394 "TWAIFD0" (twai[0]) => [src::TWAI0];
+    0x20395 "TWAIFD1" (twai[1]) => [src::TWAI1];
+    0x2038e "PARL_IO" (parlio) => [src::PARLIO_TX];
+    0x20393 "SOC_ETM" (etm) => [];
+    0x20396 "LCD_CAM" (lcdcam) => [src::LCD_CAM];
     0x20580 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1, src::TG0_WDT];
     0x20581 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1, src::TG1_WDT];
     0x20715 "EFUSE" (efuse) => [NO_SOURCE];
@@ -600,10 +844,50 @@ mod tests {
     }
 
     #[test]
+    fn twai_pcr_gate_and_reset() {
+        let mut t = TwaiS31::default();
+        assert!(!t.clock_on());
+        assert_eq!(Device::read(&mut t, 0), 0, "unclocked controller reads zero");
+        Device::write(&mut t, 0x04, 1 << 22);
+        assert_eq!(t.fd.read(0x04) & (1 << 22), 0, "unclocked writes are dropped");
+        t.clock_write(0b1001);
+        assert!(t.clock_on());
+        assert_eq!(Device::read(&mut t, 0), 0x0204_cafd, "DEVICE_ID 51965, ver 2.4");
+        Device::write(&mut t, 0x04, (1 << 22) | (1 << 4));
+        assert_ne!(t.fd.read(0x04) & (1 << 22), 0);
+        t.clock_write(0b1001 | (1 << 4)); // RST_EN held
+        assert_eq!(t.fd.read(0x04) & (1 << 22), 0, "RST_EN resets the controller");
+        assert_eq!(t.clock_read(), 0b11001);
+        t.clock_write(0);
+        assert!(!t.irq());
+    }
+
+    #[test]
+    fn etm_pcr_gate_reset_and_force_norst() {
+        let mut e = EtmS31::default();
+        assert_eq!(e.clock_read(), 1 << 6, "SOC_ETM_CLK_EN defaults to 1");
+        assert!(!e.clock_on(), "APB_CLK_EN defaults to 0");
+        Device::write(&mut e, 0x04, 1);
+        assert!(!e.etm.enabled(0), "unclocked channel-enable writes are dropped");
+        assert!(!e.clock_write((1 << 1) | (1 << 6)), "no RST_EN: no reset");
+        Device::write(&mut e, 0x04, 1);
+        assert!(e.etm.enabled(0));
+        assert!(e.clock_write((1 << 1) | (1 << 2) | (1 << 6)), "RST_EN resets");
+        assert!(!e.etm.any_enabled());
+        Device::write(&mut e, 0x04, 1);
+        assert!(!e.clock_write((1 << 1) | 4 | 8 | (1 << 6)), "FORCE_NORST holds the reset off");
+        assert!(e.etm.enabled(0));
+        assert_eq!(Device::read(&mut e, 0x274), 38_801_984, "S31 DATE");
+    }
+
+    #[test]
     fn device_set_owns_expected_blocks() {
         assert!(Peripherals::owns(0x2038_a000));
+        assert!(Peripherals::owns(0x2039_4000));
+        assert!(Peripherals::owns(0x2039_5000));
         assert!(Peripherals::owns(0x2039_1000));
         assert!(Peripherals::owns(0x2039_9000));
+        assert!(Peripherals::owns(0x2039_6000)); // LCD_CAM
         assert!(Peripherals::owns(0x2058_0000));
         assert!(Peripherals::owns(0x2058_1000));
         assert!(Peripherals::owns(0x2071_5000));

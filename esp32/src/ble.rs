@@ -4,6 +4,25 @@ use emu_core::Bus;
 use esp_soc::ble::vhci::{Abi, Ble, VhciBus, XTENSA_CODE as CODE};
 use xtensa_lx7::decode::{decode, Op};
 
+/// Host-side SCO injection on the classic bus (the wasm bridge's
+/// `esp32sim_bridge_sco_push`): queue one peer SCO payload on a live BR/EDR
+/// link through the built-in controller (`Session::send_sco`), delivered to
+/// the guest VHCI task as an H4 type-3 packet. `payload` is SCO data only,
+/// no H4 header: hosts source Bluetooth packet types up to EV4's 120 B, and
+/// the HCI SCO packet's one-octet length (the controller's `LinkAction::Sco`
+/// gate) caps any packet at 255 B, so empty and larger payloads are refused
+/// here rather than silently dropped by the controller. `false` also when
+/// HCI forwarding is on (the external controller owns the link; hosts push
+/// type-3 packets with `push_hci` instead) or `handle` is not a live
+/// built-in link (including one still paging).
+pub fn host_sco_push(bus: &mut SocBus, handle: u16, payload: &[u8]) -> bool {
+    if handle == 0 || handle > 0xfff || payload.is_empty() || payload.len() > u8::MAX as usize { return false; }
+    let session = &mut bus.ble.session;
+    if session.is_forwarding() || !session.conn_handles().contains(&handle) { return false; }
+    session.send_sco(handle, payload);
+    true
+}
+
 pub fn intercept(cpu: &mut xtensa_lx7::Cpu, bus: &mut SocBus) -> bool {
     esp_soc::ble::vhci::intercept(cpu, bus, |cpu, pc| {
         cpu.pc = pc;
@@ -242,6 +261,292 @@ mod tests {
             }
         }
         assert!(received && ready && delayed);
+    }
+
+    /// BR/EDR over the same VHCI: HCI Reset, then Inquiry (Command Status plus a
+    /// paced Inquiry Result carrying the virtual peer), then Create Connection
+    /// (Command Status plus Connection Complete) — the controller's BR/EDR
+    /// handlers in `esp-soc/src/ble.rs` (`hci`), the peer at its `PEER` and the
+    /// connection on handle 1. Both completions are model-paced: the inquiry
+    /// result waits `INQUIRY_RESULT_DELAY` controller cycles and the paging
+    /// Connection Complete waits `PAGING_DELAY` cycles past its command.
+    #[test]
+    fn bredr_hci_reset_inquiry_and_create_connection_reach_the_guest() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        install(&mut bus).unwrap();
+        bus.ble.status = 2;
+        bus.ble.callbacks = [SEND_CB, RECV_CB];
+        bus.ble.send_ready = true;
+        bus.ble.session.send(&[1, 3, 12, 0]);                          // HCI Reset (0x0c03)
+        bus.ble.session.send(&[1, 1, 4, 5, 0x33, 0x8b, 0x9e, 8, 1]);  // HCI Inquiry (0x0401): LAP, timeout, count
+        bus.ble.session.advance_to(esp_soc::ble::INQUIRY_RESULT_DELAY); // result paced over controller cycles
+        let mut create = vec![1, 5, 4, 13];                           // HCI Create Connection (0x0405)
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        // Pacing legitimately changes this test's timing: the create was sent
+        // at the inquiry due cycle, so its completion is due one
+        // `PAGING_DELAY` later; advance there before the guest task runs.
+        bus.ble.session.advance_to(esp_soc::ble::INQUIRY_RESULT_DELAY + esp_soc::ble::PAGING_DELAY);
+
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        let mut cpu = caller(BASE + TASK, 0);
+        let (mut ready, mut delayed) = (false, false);
+        for _ in 0..2000 {
+            if packets.len() == 5 && delayed && ready { break; }
+            if cpu.pc == RECV_CB {
+                let (ptr, len) = (cpu.arg(&mut bus, 0), cpu.arg(&mut bus, 1));
+                packets.push((0..len).map(|i| bus.read8_unpriced(ptr + i).unwrap()).collect());
+                cpu.return_from_stub(&mut bus, 0);
+            } else if cpu.pc == SEND_CB {
+                assert!(delayed, "host must run after receiving a packet");
+                cpu.return_from_stub(&mut bus, 0);
+                ready = true;
+            } else if cpu.pc == bus.ble.delay {
+                delayed = true;
+                cpu.return_from_stub(&mut bus, 0);
+            } else if !intercept(&mut cpu, &mut bus) {
+                assert!(cpu.step(&mut bus).trap().is_none());
+            }
+        }
+        let mut inquiry_result = vec![4, 2, 13, 1];
+        inquiry_result.extend_from_slice(&PEER);
+        inquiry_result.extend_from_slice(&[0, 0, 0, 0, 0x60, 0x00]);
+        let mut conn_complete = vec![4, 3, 13, 0, 1, 0];
+        conn_complete.extend_from_slice(&PEER);
+        conn_complete.extend_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(packets, [
+            vec![4, 14, 4, 1, 3, 12, 0],      // Reset: Command Complete
+            vec![4, 15, 4, 0, 1, 1, 4],       // Inquiry: Command Status
+            inquiry_result,                   // Inquiry Result for the peer
+            vec![4, 15, 4, 0, 1, 5, 4],       // Create Connection: Command Status
+            conn_complete,                    // Connection Complete on handle 1
+        ]);
+    }
+
+    /// BR/EDR Create Connection: Command Status at once, no Connection
+    /// Complete and no live link before `PAGING_DELAY` controller cycles,
+    /// then the completion and a live link on handle 1 (`conn_handles`);
+    /// HCI Disconnect answers status 0 and clears it, and a second
+    /// Disconnect of the dead handle answers status 2.
+    #[test]
+    fn bredr_create_connection_is_live_and_disconnect_clears_it() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        let mut create = vec![1, 5, 4, 13];
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 5, 4]), "command status at once");
+        assert_eq!(bus.ble.session.pop_packet(), None, "no Connection Complete at the command's cycle");
+        assert_eq!(bus.ble.session.conn_handles(), Vec::<u16>::new(), "not live while paging");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY - 1);
+        assert_eq!(bus.ble.session.pop_packet(), None, "no Connection Complete before the due cycle");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY);
+        let mut complete = vec![4, 3, 13, 0, 1, 0];
+        complete.extend_from_slice(&PEER);
+        complete.extend_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(bus.ble.session.pop_packet(), Some(complete), "Connection Complete at the due cycle");
+        assert_eq!(bus.ble.session.conn_handles(), [1], "live Conn registered on handle 1");
+        assert!(bus.ble.session.is_connected());
+        bus.ble.session.send(&[1, 6, 4, 3, 1, 0, 0x13]); // HCI Disconnect (0x0406)
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 6, 4]), "disconnect status 0");
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 5, 4, 0, 1, 0, 0x13]));
+        assert_eq!(bus.ble.session.conn_handles(), Vec::<u16>::new(), "conn cleared");
+        assert!(!bus.ble.session.is_connected());
+        bus.ble.session.send(&[1, 6, 4, 3, 1, 0, 0x13]);
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 2, 1, 6, 4]), "dead handle: status 2");
+        assert_eq!(bus.ble.session.pop_packet(), None);
+    }
+
+    /// Disconnect during paging cancels the pending completion: status 0 and
+    /// Disconnection Complete for the reserved handle at once, no Connection
+    /// Complete when the due cycle passes, and no live link ever.
+    #[test]
+    fn bredr_disconnect_during_paging_cancels_the_pending_connection() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        let mut create = vec![1, 5, 4, 13];
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 5, 4]));
+        assert_eq!(bus.ble.session.controller.next_deadline(), Some(esp_soc::ble::PAGING_DELAY), "paging due cycle is the deadline");
+        bus.ble.session.send(&[1, 6, 4, 3, 1, 0, 0x13]); // HCI Disconnect (0x0406) of the reserved handle
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 6, 4]), "disconnect status 0 during paging");
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 5, 4, 0, 1, 0, 0x13]), "disconnection complete for the reserved handle");
+        assert_eq!(bus.ble.session.controller.next_deadline(), None, "cancelled paging leaves no deadline");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY);
+        assert_eq!(bus.ble.session.pop_packet(), None, "no Connection Complete after the cancelled due cycle");
+        assert_eq!(bus.ble.session.conn_handles(), Vec::<u16>::new());
+        assert!(!bus.ble.session.is_connected());
+    }
+
+    /// In Bluedroid-compat forwarding the built-in answers controller still
+    /// paces its paging completion: cycles forwarded through the session fire it.
+    #[test]
+    fn bredr_paging_pacing_fires_in_bluedroid_compat_forwarding() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        bus.ble.session.forward_hci_mode(1);
+        let mut create = vec![1, 5, 4, 13];
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        assert_eq!(bus.ble.session.take_hci(), vec![create.clone()], "guest H4 still published");
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 5, 4]));
+        assert_eq!(bus.ble.session.pop_packet(), None, "paced, not instant, in compat mode too");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY - 1);
+        assert_eq!(bus.ble.session.pop_packet(), None, "no completion before the due cycle in compat mode");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY);
+        let complete = bus.ble.session.pop_packet().expect("connection complete in compat mode");
+        assert_eq!(complete[1], 0x03);
+        assert_eq!(&complete[4..6], &[1, 0], "connection handle 1");
+    }
+
+    /// The inquiry result is not delivered at the command's cycle nor before
+    /// `INQUIRY_RESULT_DELAY` controller cycles; it is delivered at the due cycle.
+    #[test]
+    fn bredr_inquiry_result_waits_for_controller_cycles() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        bus.ble.session.send(&[1, 1, 4, 5, 0x33, 0x8b, 0x9e, 8, 1]);
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 1, 4]), "command status at once");
+        assert_eq!(bus.ble.session.pop_packet(), None, "no result at the command's cycle");
+        bus.ble.session.advance_to(esp_soc::ble::INQUIRY_RESULT_DELAY - 1);
+        assert_eq!(bus.ble.session.pop_packet(), None, "no result before the due cycle");
+        bus.ble.session.advance_to(esp_soc::ble::INQUIRY_RESULT_DELAY);
+        let mut result = vec![4, 2, 13, 1];
+        result.extend_from_slice(&PEER);
+        result.extend_from_slice(&[0, 0, 0, 0, 0x60, 0x00]);
+        assert_eq!(bus.ble.session.pop_packet(), Some(result), "result at the due cycle");
+        assert_eq!(bus.ble.session.pop_packet(), None);
+    }
+
+    /// In Bluedroid-compat forwarding the built-in answers controller still
+    /// paces its inquiry result: cycles forwarded through the session fire it.
+    #[test]
+    fn bredr_inquiry_pacing_fires_in_bluedroid_compat_forwarding() {
+        let (mut bus, _) = fixture();
+        bus.ble.session.forward_hci_mode(1);
+        bus.ble.session.send(&[1, 1, 4, 5, 0x33, 0x8b, 0x9e, 8, 1]);
+        assert_eq!(bus.ble.session.take_hci(), vec![vec![1, 1, 4, 5, 0x33, 0x8b, 0x9e, 8, 1]], "guest H4 still published");
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 1, 4]));
+        assert_eq!(bus.ble.session.pop_packet(), None, "paced, not instant, in compat mode too");
+        bus.ble.session.advance_to(esp_soc::ble::INQUIRY_RESULT_DELAY);
+        let result = bus.ble.session.pop_packet().expect("inquiry result in compat mode");
+        assert_eq!(result[1], 0x02);
+    }
+
+    /// SCO from the peer reaches the guest task: after the paged connection
+    /// completes, a peer SCO payload is delivered through the VHCI receive
+    /// callback as an H4 type-3 packet with handle and payload intact,
+    /// exactly as ACL packets are (the poll delivers any queued H4 packet).
+    #[test]
+    fn bredr_sco_packet_reaches_the_guest_task() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        install(&mut bus).unwrap();
+        bus.ble.status = 2;
+        bus.ble.callbacks = [SEND_CB, RECV_CB];
+        bus.ble.send_ready = true;
+        let mut create = vec![1, 5, 4, 13];                           // HCI Create Connection (0x0405)
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY); // paging completion due
+        bus.ble.session.send_sco(1, &[9, 9, 9]);
+
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        let mut cpu = caller(BASE + TASK, 0);
+        let (mut ready, mut delayed) = (false, false);
+        for _ in 0..2000 {
+            if packets.len() == 3 && delayed && ready { break; }
+            if cpu.pc == RECV_CB {
+                let (ptr, len) = (cpu.arg(&mut bus, 0), cpu.arg(&mut bus, 1));
+                packets.push((0..len).map(|i| bus.read8_unpriced(ptr + i).unwrap()).collect());
+                cpu.return_from_stub(&mut bus, 0);
+            } else if cpu.pc == SEND_CB {
+                assert!(delayed, "host must run after receiving a packet");
+                cpu.return_from_stub(&mut bus, 0);
+                ready = true;
+            } else if cpu.pc == bus.ble.delay {
+                delayed = true;
+                cpu.return_from_stub(&mut bus, 0);
+            } else if !intercept(&mut cpu, &mut bus) {
+                assert!(cpu.step(&mut bus).trap().is_none());
+            }
+        }
+        let mut conn_complete = vec![4, 3, 13, 0, 1, 0];
+        conn_complete.extend_from_slice(&PEER);
+        conn_complete.extend_from_slice(&[1, 0, 0, 0]);
+        assert_eq!(packets, [
+            vec![4, 15, 4, 0, 1, 5, 4],   // Create Connection: Command Status
+            conn_complete,                // Connection Complete on handle 1
+            vec![3, 1, 0, 3, 9, 9, 9],    // SCO: type 3, handle 1, length 3, payload
+        ]);
+    }
+
+    /// SCO from the guest is routed to the peer on an established link (and
+    /// not echoed back); SCO before paging completes, with a mismatched
+    /// length, or on a dead handle is invalid SCO and reaches nobody.
+    #[test]
+    fn bredr_sco_from_the_guest_reaches_the_peer_and_bad_packets_are_rejected() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        let mut create = vec![1, 5, 4, 13];
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![4, 15, 4, 0, 1, 5, 4]));
+        bus.ble.session.send(&[3, 1, 0, 3, 9, 9, 9]);
+        assert!(bus.ble.session.drain_log().iter().any(|l| l.contains("invalid SCO")), "SCO while paging is rejected");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY);
+        while bus.ble.session.pop_packet().is_some() {}
+        bus.ble.session.drain_log();
+        bus.ble.session.send(&[3, 1, 0, 3, 9, 9, 9]);
+        assert_eq!(bus.ble.session.pop_packet(), None, "guest SCO is not echoed to the guest");
+        assert!(bus.ble.session.drain_log().iter().any(|l| l == "sco handle=0x0001 len=3 data=090909"), "peer received the guest SCO");
+        bus.ble.session.send(&[3, 1, 0, 4, 9, 9, 9]);
+        assert!(bus.ble.session.drain_log().iter().any(|l| l.contains("invalid SCO")), "length byte must match");
+        bus.ble.session.send(&[3, 2, 0, 1, 7]);
+        assert!(bus.ble.session.drain_log().iter().any(|l| l.contains("invalid SCO")), "dead handle rejected");
+        bus.ble.session.send(&[3, 1]);
+        assert!(bus.ble.session.drain_log().iter().any(|l| l.contains("invalid SCO")), "short packet rejected");
+        assert_eq!(bus.ble.session.pop_packet(), None);
+        assert_eq!(bus.ble.session.conn_handles(), [1], "link survives SCO rejects");
+    }
+
+    /// The host-side seam the wasm bridge export drives: no link, a paging
+    /// link, a dead handle, and oversize/empty payloads are refused; on the
+    /// established link the payload reaches the guest queue as an intact
+    /// H4 type-3 packet, and forwarding refuses (push_hci owns type 3).
+    #[test]
+    fn host_sco_push_delivers_only_on_an_established_built_in_link() {
+        const PEER: [u8; 6] = [2, 0, 0, 0x49, 0x53, 2];
+        let (mut bus, _) = fixture();
+        assert!(!host_sco_push(&mut bus, 1, &[9, 9, 9]), "no link yet");
+        let mut create = vec![1, 5, 4, 13];
+        create.extend_from_slice(&PEER);
+        create.extend_from_slice(&[0xcc, 0x18, 0, 0, 0, 0, 1]);
+        bus.ble.session.send(&create);
+        assert!(!host_sco_push(&mut bus, 1, &[9, 9, 9]), "still paging");
+        bus.ble.session.advance_to(esp_soc::ble::PAGING_DELAY);
+        while bus.ble.session.pop_packet().is_some() {}
+        assert!(!host_sco_push(&mut bus, 2, &[9, 9, 9]), "dead handle");
+        assert!(!host_sco_push(&mut bus, 0, &[9, 9, 9]), "handle zero");
+        assert!(!host_sco_push(&mut bus, 1, &[]), "empty payload");
+        assert!(!host_sco_push(&mut bus, 1, &vec![7u8; 256]), "over the one-octet HCI length");
+        assert!(host_sco_push(&mut bus, 1, &[9, 9, 9]));
+        assert_eq!(bus.ble.session.pop_packet(), Some(vec![3, 1, 0, 3, 9, 9, 9]), "type-3 packet intact");
+        let max = vec![0xa5u8; 255];
+        assert!(host_sco_push(&mut bus, 1, &max), "255 B fits the HCI length octet");
+        let mut expected = vec![3, 1, 0, 255];
+        expected.extend_from_slice(&max);
+        assert_eq!(bus.ble.session.pop_packet(), Some(expected));
+        bus.ble.session.forward_hci_mode(1);
+        assert!(!host_sco_push(&mut bus, 1, &[9, 9, 9]), "forwarding: the external controller owns type 3");
     }
 
     #[test]

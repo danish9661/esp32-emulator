@@ -227,4 +227,52 @@ mod tests {
         assert_eq!(mac.read(0xcbc), 0); assert!(!mac.irq());
         mac.write(0xd6c, 0xc000_0000); assert!(mac.tx_pending.is_empty());
     }
+    /// A minimal ESP-NOW action frame (vendor-specific category, Espressif
+    /// OUI), the shape `esp_soc::wifi`'s classifier keys on.
+    fn espnow_frame(body: &[u8]) -> Vec<u8> {
+        let mut f = vec![0xd0, 0x00, 0x00, 0x00];
+        f.extend_from_slice(&[2, 3, 4, 5, 6, 8]);   // Addr1: the peer
+        f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);   // Addr2: the station
+        f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);   // Addr3
+        f.extend_from_slice(&[0x10, 0x00]);         // sequence control
+        f.push(0x7f);                               // vendor-specific category
+        f.extend_from_slice(&[0x18, 0xfe, 0x34]);   // Espressif OUI
+        f.extend_from_slice(body);
+        f
+    }
+
+    /// ESP-NOW at the S31 MAC: a guest action frame sent through
+    /// `station_tx` (the bus's TX path) lands in the `espnow_tx` queue the
+    /// host drains, and a peer frame queued with `receive_espnow_frame`
+    /// comes back out of the guest's receive path (`next_rx`) — the round
+    /// trip the classic/C6 Wi-Fi models expose.
+    #[test]
+    fn espnow_action_frame_queues_both_ways_through_the_s31_link() {
+        let mut mac = WifiMac::new();
+        let frame = espnow_frame(&[0x01, b'h', b'i']);
+        mac.link.station_tx(&frame, 0);
+        assert_eq!(mac.link.take_espnow_frames(), vec![frame.clone()], "guest action frame queued for the host");
+        assert!(mac.link.receive_espnow_frame(&frame[..23]).is_err(), "shorter than a MAC header");
+        mac.link.receive_espnow_frame(&frame).unwrap();
+        assert!(!mac.link.nothing_due(1_000_000), "a queued ESP-NOW frame is due at once");
+        assert_eq!(mac.link.next_rx(1_000_000, false), Some(frame), "peer frame delivered to the guest ring");
+    }
+
+    #[test]
+    fn rx_filled_reports_last_descriptor_event_and_seeds_next() {
+        let mut mac = WifiMac::new();
+        assert_eq!(mac.read(ADDR_HIGH), SRAM_HIGH); // no frame delivered yet
+        mac.write(RX_BASE, 0x1_2345);
+        assert_eq!(mac.read(RX_NEXT), 0x1_2345); // base seeds next when next is zero
+        mac.rx_filled(0x2f06_bb30, 0x2f06_cc40);
+        assert_eq!(mac.read(MAC_EVENTS), EVENT_RX); assert!(mac.irq());
+        assert_eq!(mac.read(RX_LAST), 0x6_bb30); assert_eq!(mac.read(RX_NEXT), 0x6_cc40);
+        assert_eq!(mac.read(ADDR_HIGH), 0x2f06_bb30); // hal_mac_rx_get_last_dscr high bits
+        assert_eq!(mac.link.rx_frames(), 1); assert_eq!(mac.link.last_rx_desc(), 0x2f06_bb30);
+        mac.write(MAC_EVENTS_CLR, EVENT_RX); assert!(!mac.irq());
+        let mut bb = ModemBb::new();
+        bb.write(0x100, 0xaabb_ccdd);
+        assert_eq!(read_sized(&mut bb, 0x101, 1), 0xcc); assert_eq!(read_sized(&mut bb, 0x102, 2), 0xaabb);
+        write_sized(&mut bb, 0x102, 0x11, 1); assert_eq!(bb.read(0x100), 0xaa11_ccdd);
+    }
 }

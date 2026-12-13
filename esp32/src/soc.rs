@@ -126,10 +126,23 @@ impl esp_soc::SocBus for SocBus {
     fn attach_nat(&mut self, nat: Option<esp_soc::nat::Nat>, local_ntp: bool) -> Result<(), String> { self.periph.wifi.link.set_nat(nat, local_ntp) }
     fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
         self.periph.wifi.link.set_relay(enabled);
+        self.periph.emac.relay = enabled;
         Ok(())
     }
-    fn take_ethernet_frames(&mut self) -> Vec<Vec<u8>> { self.periph.wifi.link.take_relay_frames() }
+    fn take_ethernet_frames(&mut self) -> Vec<Vec<u8>> {
+        // One host seam for both relay sources: Wi-Fi station frames, plus EMAC TX
+        // frames (StationLink has no generic Ethernet push API; see eth.rs header).
+        let mut frames = self.periph.wifi.link.take_relay_frames();
+        frames.extend(self.periph.emac.take_tx());
+        frames
+    }
     fn receive_ethernet_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        // A running EMAC RX DMA takes the frame itself; otherwise the Wi-Fi relay
+        // path keeps its existing behaviour and errors.
+        if self.periph.emac.rx_armed_pub() {
+            if self.periph.emac.push_rx(frame) { return Ok(()); }
+            return Err("Ethernet receive queue full or frame outside 14..=1518 bytes".into());
+        }
         self.periph.wifi.link.receive_relay_frame(frame)
     }
     fn set_wifi_radius(&mut self, enabled: bool) -> Result<(), String> {
@@ -217,6 +230,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.spi1.0.jedec = old.spi1.0.jedec;
         self.periph.efuse = old.efuse;
         self.periph.wifi.link = old.wifi.link.surviving_reboot();
+        self.periph.emac.relay = old.emac.relay;
         self.periph.wifi.log = old.wifi.log;
         self.periph.misc.log_unknown = old.misc.log_unknown;
         self.periph.gpio.gpio.strap = old.gpio.gpio.strap;
@@ -329,14 +343,6 @@ impl esp_soc::SocBus for SocBus {
         (&i2s.pcm, i2s.sample_rate)
     }
     fn audio_frames(&self) -> u64 { self.periph.i2s[0].inner.frames_out }
-    fn i2s_tx_debug(&self) -> (u64, u64, u32) {
-        let p = &self.periph.i2s[0];
-        (p.tx_dbg_calls, p.tx_dbg_due, p.tx_dbg_ok)
-    }
-    fn i2s_state_debug(&self) -> u32 {
-        let p = &self.periph.i2s[0];
-        (p.clock_enabled as u32) | ((p.tx_running as u32) << 1) | ((p.camera_mode as u32) << 2) | ((p.inner.tx_running() as u32) << 3)
-    }
     fn keep_audio(&mut self) {
         // The host bridge now consumes the bank by cursor (no pinning
         // needed there); keep_audio remains for WAV-dump callers that

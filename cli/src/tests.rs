@@ -492,7 +492,10 @@ fn analog_scripts_validate_inputs_and_keep_panel_touch_separate() {
     for command in ["adc 34", "adc 34 nope", "adc 256 1", "adc -1 1", "touchpad 4", "touchpad 4 2", "touchpad 4 1 extra", "touchpad 64 0", "touchpad 5 1", "touchpad 34 1"] {
         assert!(m.load_script(&format!("0 {command}")).is_err(), "accepted {command}");
     }
-    assert!(esp32s3::machine([0; 6]).load_script("0 touchpad 4 1").is_err());
+    // S3 gained a touch seam (SENS decode + set_touch_input): its script touchpad now applies.
+    let mut s3 = esp32s3::machine([0; 6]);
+    s3.load_script("0 touchpad 4 1").unwrap();
+    assert!(matches!(s3.script.events[0], (0, ScriptAction::TouchPad(4, true))));
     assert!(esp32c3::machine([0; 6], 4 << 20).load_script("0 touchpad 4 1").is_err());
     assert!(esp32c6::machine([0; 6], 4 << 20).load_script("0 touchpad 4 1").is_err());
     m.load_script("0 adc 34 0\n0 adc 35 3.3\n0 adc 36 1.6504").unwrap();

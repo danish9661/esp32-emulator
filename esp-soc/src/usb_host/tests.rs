@@ -564,3 +564,27 @@ fn script_lines_parse_with_their_tolerance_and_faults() {
     }
     assert_eq!(parse("read 0 65536").unwrap(), vec![(1, Cmd::Read(0, 65536))]);
 }
+
+/// Host bring-up at the level the model honestly supports: `UsbHost` software drives the port
+/// through the `UsbLink` (the DWC2 core in esp-periph is a device core; host-mode registers
+/// such as HCFG/HPRT are not modelled there), so VBUS, connect, reset speed and power-off are
+/// asserted on link port state rather than controller registers.
+#[test]
+fn host_power_reset_and_power_off_drive_port_state() {
+    let mut port = FakePort::new(FakeMsc::new(64));
+    let mut h = UsbHost::new(&mut port);
+    assert!(!h.port().link().unwrap().port().power, "VBUS off at start");
+    assert_eq!(h.wait_connect(2_000_000), Err(UsbError::Timeout), "no device pulls up unpowered");
+    h.power_on().unwrap();
+    assert!(h.port().link().unwrap().port().power, "Attach powers VBUS");
+    h.wait_connect(1_000_000_000).unwrap();
+    assert!(h.port().link().unwrap().port().connected, "the device's pull-up is seen");
+    assert_eq!(h.reset().unwrap(), Speed::High);
+    assert_eq!((h.speed, h.address, h.mps0), (Some(Speed::High), 0, 64), "reset reports speed and restores the EP0 guess at address 0");
+    h.power_off().unwrap();
+    assert_eq!((h.speed, h.address), (None, 0), "power-off clears the port session");
+    assert!(h.config.is_none());
+    assert!(!h.port().link().unwrap().port().power, "Detach drops VBUS");
+    drop(h);
+    assert!(!port.dev.vbus, "the device sees VBUS go away");
+}

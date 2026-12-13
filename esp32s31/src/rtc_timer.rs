@@ -1,26 +1,40 @@
-//! S31 RTC slow-clock counter/snapshot subset. ESP-IDF v6.1
+//! S31 RTC slow-clock counter/snapshot/alarm subset. ESP-IDF v6.1
 //! fff9895c82d744c7237be8847347bdd1b07c6643: rtc_timer_reg.h,
-//! rtc_timer_ll.h and lp_clkrst_reg.h. Alarm/wakeup/REGDMA and LP hart
-//! delivery are not implemented; requesting those features faults explicitly.
+//! rtc_timer_ll.h and lp_clkrst_reg.h. Alarms latch SOC_WAKEUP (bit 31) in
+//! both INT_RAW banks when the counter crosses an armed target (TAR_EN0/1
+//! are WT bit 31 in TARn_HIGH, rtc_timer_reg.h:36-39,67-70); INT_ST is
+//! raw&ena. REGDMA/ALARM_LOAD sequencing is not modelled.
 use emu_core::Fault;
 pub const BASE: u32 = 0x2080_0000;
 pub const RESET: u32 = 0x2070_100c;
 const MASK: u64 = (1 << 48) - 1;
+const TICK: u32 = 1 << 28;
 const DONE: u32 = 1 << 29;
 const OVERFLOW: u32 = 1 << 30;
+const WAKE: u32 = 1 << 31;
+const RAW_MASK: u32 = TICK | DONE | OVERFLOW | WAKE;
 #[derive(Default)]
 pub struct RtcTimer {
     counter: u64, snapshot: u64, target: [u64; 2], raw: [u32; 2],
+    enabled: [bool; 2], ena: [u32; 2],
     reset: bool, phase: u128, phase_hz: u64,
 }
 impl RtcTimer {
     pub fn counter(&self) -> u64 { self.counter }
     pub fn reset_read(&self) -> u32 { u32::from(self.reset) << 31 }
     pub fn reset_write(&mut self, value: u32) { if value & (1 << 31) != 0 { *self = Self::default(); self.reset = true; } else { self.reset = false; } }
+    pub fn hp_raw(&self) -> u32 { self.raw[0] }
+    pub fn lp_raw(&self) -> u32 { self.raw[1] }
     pub fn advance(&mut self, ticks: u64) {
         if self.reset { return; }
-        let total = u128::from(self.counter) + u128::from(ticks);
+        let before = self.counter;
+        let total = u128::from(before) + u128::from(ticks);
         if total > u128::from(MASK) { for raw in &mut self.raw { *raw |= OVERFLOW; } }
+        for i in 0..2 {
+            if self.enabled[i] && self.target[i] > before && u128::from(self.target[i]) <= total {
+                self.raw[0] |= WAKE; self.raw[1] |= WAKE;
+            }
+        }
         self.counter = (total & u128::from(MASK)) as u64;
     }
     /// Optional functional timing input: the RV32 interpreter accounts one cycle
@@ -41,24 +55,33 @@ impl RtcTimer {
         Ok(match off {
             0 | 8 => self.target[(off / 8) as usize] as u32,
             4 | 12 => (self.target[(off / 8) as usize] >> 32) as u32,
-            0x10 | 0x24 | 0x2c | 0x30 | 0x34 | 0x3c | 0x40 | 0x44 => 0,
+            0x10 | 0x24 | 0x34 | 0x44 => 0,
             0x14 | 0x1c => self.snapshot as u32, 0x18 | 0x20 => (self.snapshot >> 32) as u32,
             0x28 => self.raw[0], 0x38 => self.raw[1],
+            0x2c => self.raw[0] & self.ena[0], 0x3c => self.raw[1] & self.ena[1],
+            0x30 => self.ena[0], 0x40 => self.ena[1],
             _ => return Err(Fault::Unmapped),
         })
     }
     pub fn write(&mut self, off: u32, value: u32) -> Result<(), Fault> {
         match off {
             0 | 8 => { let t = &mut self.target[(off / 8) as usize]; *t = (*t & !0xffff_ffff) | u64::from(value); }
-            4 | 12 if value & !0xffff == 0 => { let t = &mut self.target[(off / 8) as usize]; *t = (*t & 0xffff_ffff) | (u64::from(value) << 32); }
+            // TARn_HIGH: bits[15:0] target high, bit31 TAR_ENn WT arms the alarm.
+            4 | 12 if value & !(0xffff | (1 << 31)) == 0 => {
+                let i = (off / 8) as usize;
+                self.target[i] = (self.target[i] & 0xffff_ffff) | (u64::from(value & 0xffff) << 32);
+                if value & (1 << 31) != 0 { self.enabled[i] = true; }
+            }
             0x10 if value & !(1 << 27) == 0 => {
                 if value & (1 << 27) != 0 && !self.reset { self.snapshot = self.counter; for raw in &mut self.raw { *raw |= DONE; } }
             }
             0x14 | 0x18 | 0x1c | 0x20 | 0x2c | 0x3c => {}, // read-only
-            0x28 | 0x34 => self.raw[0] &= !(value & (DONE | OVERFLOW)),
-            0x38 | 0x44 => self.raw[1] &= !(value & (DONE | OVERFLOW)),
-            0x24 | 0x30 | 0x40 if value == 0 => {},
-            4 | 12 | 0x10 | 0x24 | 0x30 | 0x40 => return Err(Fault::Prohibited),
+            0x28 | 0x34 => self.raw[0] &= !(value & RAW_MASK),
+            0x38 | 0x44 => self.raw[1] &= !(value & RAW_MASK),
+            0x30 => self.ena[0] = value & RAW_MASK,
+            0x40 => self.ena[1] = value & RAW_MASK,
+            0x24 if value == 0 => {},
+            4 | 12 | 0x10 | 0x24 => return Err(Fault::Prohibited),
             _ => return Err(Fault::Unmapped),
         }
         Ok(())
@@ -77,11 +100,24 @@ mod tests {
         t.write(0x34, DONE).unwrap(); assert_eq!(t.read(0x28), Ok(0)); assert_eq!(t.read(0x38), Ok(DONE));
         t.write(0x14, 1).unwrap(); assert_eq!(t.read(0x14), Ok(u32::MAX));
         t.write(0x10, 1 << 27).unwrap(); assert_eq!(t.read(0x14), Ok(6));
-        assert_eq!(t.write(4, 1 << 31), Err(Fault::Prohibited)); assert_eq!(t.write(0x30, DONE), Err(Fault::Prohibited));
+        t.write(4, 1 << 31).unwrap(); assert_eq!(t.write(0x30, DONE), Ok(())); assert_eq!(t.read(0x30), Ok(DONE));
         assert_eq!(t.write(0x10, 1 << 26), Err(Fault::Prohibited));
         t.reset_write(1 << 31); t.advance(99); t.write(0x10, 1 << 27).unwrap();
         assert_eq!(t.counter(), 0); assert_eq!(t.read(0x28), Ok(0));
         t.reset_write(0); t.advance(MASK); t.advance(1); assert_eq!(t.counter(), 0); assert_eq!(t.read(0x28), Ok(OVERFLOW));
+    }
+    #[test]
+    fn armed_alarm_latches_soc_wakeup_in_both_raw_banks_on_crossing() {
+        let mut t = RtcTimer::default();
+        t.write(8, 100).unwrap(); t.write(12, 1 << 31).unwrap(); // TAR1 + EN1
+        t.advance(99); assert_eq!(t.hp_raw() & WAKE, 0);
+        t.write(0x40, WAKE).unwrap(); assert_eq!(t.read(0x40), Ok(WAKE));
+        t.advance(1);
+        assert_ne!(t.hp_raw() & WAKE, 0); assert_ne!(t.lp_raw() & WAKE, 0);
+        assert_eq!(t.read(0x3c), Ok(WAKE), "LP_INT_ST = raw&ena");
+        t.write(0x44, WAKE).unwrap(); assert_eq!(t.lp_raw() & WAKE, 0); assert_ne!(t.hp_raw() & WAKE, 0);
+        t.write(0x34, WAKE).unwrap(); assert_eq!(t.hp_raw() & WAKE, 0);
+        t.advance(10); assert_eq!(t.hp_raw() & WAKE, 0, "no re-fire past the target");
     }
     #[test]
     fn optional_cycle_conversion_preserves_fraction_and_clock_change() {

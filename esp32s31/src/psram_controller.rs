@@ -285,4 +285,14 @@ mod tests {
         assert_eq!(p.memory_ready(false), Ok(())); assert_eq!(p.memory_ready(true), Ok(()));
         p.write(0, 0x3c, 0x80000001, &mut memory).unwrap(); assert_eq!(p.memory_ready(false), Err(Fault::Prohibited));
     }
+    #[test]
+    fn mode_validation_port_bounds_and_bare_backing_ready() {
+        let mut p = PsramController::default(); let mut memory = vec![0; 16];
+        assert_eq!(p.memory_ready(false), Ok(())); assert_eq!(p.memory_ready(true), Ok(())); // no die attached: explicit backing
+        assert_eq!(p.attach_mode([0x40, 0, 0, 0, 0, 0]), Err(Fault::Prohibited));
+        assert_eq!(p.attach_mode([0, 0, 0, 0, 0, 0x80]), Err(Fault::Prohibited));
+        assert_eq!(p.read(2, 0), Err(Fault::Unmapped)); assert_eq!(p.write(2, 0, 0, &mut memory), Err(Fault::Unmapped));
+        assert_eq!(p.read(1, 0x58), Ok(0)); p.write(1, 0x58, 0xdead_beef, &mut memory).unwrap();
+        assert_eq!(p.read(1, 0x58), Ok(0xdead_beef)); // peripheral buffer window is plain storage
+    }
 }

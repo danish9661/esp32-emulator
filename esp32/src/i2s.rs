@@ -45,10 +45,9 @@ pub struct ClassicI2s {
     /// OUTLINK TX DMA cursor (descriptor addr / consumed bytes / running).
     tx_desc: u32,
     tx_pos: u32,
+    /// Descriptor before `tx_desc` in the OUTLINK chain (OUT_EOF_BFR_DES_ADDR source).
+    tx_prev_desc: u32,
     pub(crate) tx_running: bool,
-    pub(crate) tx_dbg_calls: u64,
-    pub(crate) tx_dbg_due: u64,
-    pub(crate) tx_dbg_ok: u32,
     /// Active TX slots and container bytes per sample, set by sync().
     tx_slots: u32,
     tx_container: u32,
@@ -65,7 +64,7 @@ impl ClassicI2s {
         ram.write(0x60, LC_CONF_RESET);
         Self { inner: I2s::new(CPU_HZ), ram, dma: esp_periph::gdma::GdmaInCh { conf1: LC_CONF_RESET & CHECK_OWNER, ..Default::default() }, clock_enabled: false,
             #[cfg(test)] step_calls: 0, camera_capable: port == 0, camera: None, camera_mode: false,
-            tx_desc: 0, tx_pos: 0, tx_running: false, tx_dbg_calls: 0, tx_dbg_due: 0, tx_dbg_ok: 0, tx_slots: 2, tx_container: 2 }
+            tx_desc: 0, tx_pos: 0, tx_prev_desc: 0, tx_running: false, tx_slots: 2, tx_container: 2 }
     }
     /// RXEOF_NUM (0x24) in words: IDF v5.5.4 hal/esp32/include/hal/i2s_ll.h:639-643.
     pub(crate) fn rx_eof_words(&self) -> u32 { self.ram.read(0x24) }
@@ -125,25 +124,37 @@ impl ClassicI2s {
         // shared model's tx_running/frames_due) and synthesize TX_CONF1 so
         // sample_bytes()/bytes_per_frame match the classic sample width.
         // Classic 24-bit samples ride in 32-bit FIFO words (see RX note).
-        // Classic TX_START is bit 4 (i2s_reg.h); the shared model polls
-        // bit 2 (S3 layout). Translate so tx_running()/frames_due work.
-        let tx_conf_raw = self.ram.read(0x24);
-        Device::write(&mut self.inner, 0x24, (tx_conf_raw & !(1 << 4)) | ((tx_conf_raw >> 4) & 1) << 2);
-        Device::write(&mut self.inner, 0x2c, (bits.max(1) - 1) << 13);
+        // Classic TX_START is CONF bit 4 at offset 0x08 (i2s_reg.h:105-128);
+        // offset 0x24 is RXEOF_NUM, so reading TX_START there left the shared
+        // tx_running permanently clear and frames_due() always 0. The shared
+        // model polls bit 2 (S3 layout). Translate so tx_running()/frames_due work.
         self.tx_slots = mask.count_ones().max(1);
         self.tx_container = if bits == 24 { 4 } else { (bits / 8).max(1) };
+        Device::write(&mut self.inner, 0x24, (conf & !(1 << 4)) | ((conf >> 4) & 1) << 2);
+        let half = (self.tx_container * 8 * self.tx_slots / 2).saturating_sub(1);
+        Device::write(&mut self.inner, 0x2c, (bck.saturating_sub(1) << 7) | (bits.max(1) - 1) << 13 | (half << 18));
         // Shared RX_CONF bit 0 RX_RESET <- CONF bit 1; bit 1 RX_FIFO_RESET <- CONF bit 3 (CONF
         // bit 2 is TX_FIFO_RESET); bit 2 RX_START <- bit 5; bit 3 RX_SLAVE_MOD <- bit 7.
         // Classic keeps a 24-bit sample in a 32-bit word (i2s_ll.h:676-680 sets RX_FIFO_MOD 2;
         // esp_driver_i2s/i2s_common.c:447-448 allocates 4 bytes), so 24-bit RX sets RX_24_FILL_EN.
         let fill24 = if bits == 24 { 1 << 16 } else { 0 };
-        Device::write(&mut self.inner, 0x20, ((conf >> 1) & 1) | ((conf >> 2) & 2) | ((conf >> 3) & 4) | ((conf & (1 << 7)) >> 4) | fill24);
+        // PDM_CONF (0xb4, i2s_reg.h:1398): TX_PDM_EN 0, RX_PDM_EN 1, PCM2PDM_CONV_EN 2,
+        // PDM2PCM_CONV_EN 3, RX_PDM_SINC_DSR_16_EN 24. Forward to the shared S3-shaped
+        // RX_CONF bits 20 (PDM_EN) / 21 (PDM2PCM_EN) / 22 (decimation scale); the shared
+        // model converts at the PCM seam (sample-level approximation, see esp-periph rx).
+        // PDM TX is a passthrough seam: DMA still carries PCM, both slots (see `set_tx_pdm`).
+        let pdm = self.ram.read(0xb4);
+        let pdm_rx = if pdm & 2 != 0 { (1 << 20) | if pdm & 8 != 0 { 1 << 21 } else { 0 } | if pdm & (1 << 24) != 0 { 1 << 22 } else { 0 } } else { 0 };
+        self.inner.set_tx_pdm(pdm & 1 != 0);
+        Device::write(&mut self.inner, 0x20, ((conf >> 1) & 1) | ((conf >> 2) & 2) | ((conf >> 3) & 4) | ((conf & (1 << 7)) >> 4) | fill24 | pdm_rx);
     }
     #[inline]
     pub(crate) fn data(&mut self, cycles: u64, now: u64, port: usize, gpio: &ClassicGpio, sources: Option<&mut PcmSources>) -> Vec<u8> {
         let (data, clock) = [(155, [27, 28]), (181, [164, 165])][port];
         let signals = esp_periph::i2s::RxSignals { data, clock, input_select_bit: 7, output_mask: 0x3ff };
-        self.inner.receive(cycles, now, false, &gpio.gpio, signals, sources)
+        // pdm2pcm=true: the shared model only converts when sync() forwarded RX_PDM_EN+
+        // PDM2PCM_CONV_EN from PDM_CONF, so standard stereo paths are unchanged.
+        self.inner.receive(cycles, now, true, &gpio.gpio, signals, sources)
     }
     pub(crate) fn abort_camera_dma(&mut self) {
         self.camera = None;
@@ -208,17 +219,16 @@ impl Device for ClassicI2s {
             // I2S_OUT_LINK (0x30): START bit29 / RESTART bit30 / STOP bit28,
             // ADDR [19:0] — mirror IN_LINK (0x34) handling for TX.
             0x30 => {
-                self.tx_dbg_calls += 1;
-                self.tx_dbg_due = value as u64;
                 if value & (1 << 28) != 0 { self.tx_running = false; }
                 if value & (1 << 29) != 0 || value & (1 << 30) != 0 {
                     self.tx_desc = 0x3ff0_0000 | (value & 0xfffff);
                     self.tx_pos = 0;
+                    self.tx_prev_desc = 0;
                     self.tx_running = true;
                     self.ram.write(off, value & !(1 << 29));
                 }
             }
-            8 | 0x24 | 0x2c | 0xa8 | 0xac | 0xb0 => self.sync(),
+            8 | 0x24 | 0x2c | 0xa8 | 0xac | 0xb0 | 0xb4 => self.sync(),
             _ => {}
         }
         WriteEffect::NONE
@@ -267,19 +277,31 @@ impl SocBus {
     /// PCM bank. Descriptor format mirrors the GDMA walker (dw0 size[11:0]
     /// length[23:12] suc_eof[30] owner[31], dw1 buf, dw2 next); a consumed
     /// suc_eof descriptor raises OUT_EOF (INT_RAW bit 12).
+    ///
+    /// On OUT_EOF the hardware also publishes the finished descriptor in
+    /// OUT_EOF_DES_ADDR (0x38, IDF v5.5.4 i2s_reg.h:770-776) and the one
+    /// before it in OUT_EOF_BFR_DES_ADDR (0x40): the legacy IDF ISR
+    /// (`i2s_intr_handler_default`) dereferences OUT_EOF_DES_ADDR
+    /// unconditionally on bit 12, so leaving it 0 panics the guest with
+    /// LoadProhibited at 0x0 before `i2s_write` can ever return. With
+    /// LC_CONF OUT_AUTO_WRBACK (0x60 bit 6, i2s_reg.h:889-894) the finished
+    /// descriptor's owner bit is cleared back to the CPU, as on S3 GDMA.
+    /// If several descriptors finish in one step only the last EOF
+    /// address is retained, matching the single hardware register.
     fn i2s_tx_capture(&mut self, port: usize, frames: u32) {
-        let (mut desc, mut pos, slots, container) = {
+        let (mut desc, mut pos, mut prev, slots, container, auto_wrback) = {
             let p = &self.periph.i2s[port];
-            (p.tx_desc, p.tx_pos, p.tx_slots.max(1) as usize, p.tx_container.max(1) as usize)
+            (p.tx_desc, p.tx_pos, p.tx_prev_desc, p.tx_slots.max(1) as usize, p.tx_container.max(1) as usize, p.ram.read(0x60) & (1 << 6) != 0)
         };
         let bpf = slots * container;
         let mut want = frames as usize;
         let mut samples: Vec<i16> = Vec::new();
-        let mut eof = false;
+        let mut eof_desc = 0u32;
+        let mut eof_bfr_desc = 0u32;
         let mut guard = 0;
         while want > 0 && guard < 4096 {
             guard += 1;
-            let Ok((_, d)) = self.read_dma_descriptor(desc) else { break };
+            let Ok((dw0, d)) = self.read_dma_descriptor(desc) else { break };
             if !d.owner_dma { break; }
             let avail = (d.length.saturating_sub(pos) as usize) / bpf;
             let take = avail.min(want);
@@ -300,8 +322,10 @@ impl SocBus {
                 want -= take;
             }
             if pos >= d.length {
-                if d.eof { eof = true; }
+                if auto_wrback { self.dma_write_word(desc, dw0 & !(1 << 31)); }
+                if d.eof { eof_desc = desc; eof_bfr_desc = prev; }
                 if d.next == 0 { break; }
+                prev = desc;
                 desc = d.next;
                 pos = 0;
             } else if take == 0 {
@@ -311,8 +335,11 @@ impl SocBus {
         let p = &mut self.periph.i2s[port];
         p.tx_desc = desc;
         p.tx_pos = pos;
-        if !samples.is_empty() { p.tx_dbg_ok += 1; p.inner.capture(&samples); }
-        if eof {
+        p.tx_prev_desc = prev;
+        if !samples.is_empty() { p.inner.capture(&samples); }
+        if eof_desc != 0 {
+            p.ram.write(0x38, eof_desc); // I2S_OUT_EOF_DES_ADDR_REG
+            p.ram.write(0x40, eof_bfr_desc); // I2S_OUT_EOF_BFR_DES_ADDR_REG
             p.inner.int_raw |= 1 << 12; // I2S_OUT_EOF_INT_RAW
             self.irq_dirty = true;
         }
@@ -547,6 +574,73 @@ mod tests {
             assert_eq!(b.periph.i2s[port].step_calls, 1);
         }
     }
+    /// Legacy-driver TX start sequence: CONF TX_START (bit 4, offset 0x08) plus
+    /// OUT_LINK START (bit 29, offset 0x30) must arm the OUTLINK walk so frames
+    /// land in the shared PCM bank. Regression for sync() reading TX_START from
+    /// RXEOF_NUM (0x24) instead of CONF (0x08).
+    #[test]
+    fn classic_tx_outlink_capture_produces_frames() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap(); // DPORT I2S0 clock gate
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        b.write32(base + 0xac, 25 | (1 << 8) | (2 << 14)).unwrap();
+        b.write32(base + 0xb0, (25 << 6) | (16 << 18)).unwrap();
+        // One descriptor: 64 bytes = 16 stereo 16-bit frames, suc_eof, owner=DMA.
+        let (desc, buf) = (0x3ffb_0000u32, 0x3ffb_1000u32);
+        b.write32(desc, (1 << 31) | (1 << 30) | (64 << 12) | 64).unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        for f in 0..16u32 {
+            b.write32(buf + f * 4, 0x4000 | (0xC000 << 16)).unwrap();
+        }
+        rmw(&mut b, base, 8, 0, 1 << 4); // CONF TX_START
+        b.write32(base + 0x30, 0xb0000 | (1 << 29)).unwrap(); // OUT_LINK START + addr
+        assert!(b.periph.i2s[0].tx_running);
+        b.i2s_step(240_000_000); // one virtual second
+        let inner = &b.periph.i2s[0].inner;
+        assert_eq!(inner.frames_out, 16);
+        assert_eq!(inner.pcm, vec![0x4000; 16]);
+        assert_ne!(inner.int_raw & (1 << 12), 0, "OUT_EOF raised");
+        // The legacy ISR dereferences OUT_EOF_DES_ADDR on bit 12; it must
+        // name the finished descriptor (i2s_reg.h:770-776), with no
+        // predecessor on this first descriptor (0x40).
+        assert_eq!(b.read32(base + 0x38).unwrap(), desc, "OUT_EOF_DES_ADDR");
+        assert_eq!(b.read32(base + 0x40).unwrap(), 0, "OUT_EOF_BFR_DES_ADDR");
+    }
+
+    /// Two-descriptor chain with OUT_AUTO_WRBACK (LC_CONF 0x60 bit 6): the
+    /// second descriptor's EOF publishes BFR = first descriptor, and both
+    /// finished descriptors have their owner bit cleared back to the CPU.
+    #[test]
+    fn classic_tx_eof_bfr_and_auto_wrback_owner_clear() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap();
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        b.write32(base + 0xac, 25 | (1 << 8) | (2 << 14)).unwrap();
+        b.write32(base + 0xb0, (25 << 6) | (16 << 18)).unwrap();
+        b.write32(base + 0x60, (1 << 8) | (1 << 6)).unwrap(); // OUT_EOF_MODE | OUT_AUTO_WRBACK
+        let (d0, d1, buf) = (0x3ffb_0000u32, 0x3ffb_0010u32, 0x3ffb_1000u32);
+        b.write32(d0, (1 << 31) | (64 << 12) | 64).unwrap();
+        b.write32(d0 + 4, buf).unwrap();
+        b.write32(d0 + 8, d1).unwrap();
+        b.write32(d1, (1 << 31) | (1 << 30) | (64 << 12) | 64).unwrap();
+        b.write32(d1 + 4, buf + 64).unwrap();
+        b.write32(d1 + 8, 0).unwrap();
+        for f in 0..32u32 {
+            b.write32(buf + f * 4, 0x4000 | (0xC000 << 16)).unwrap();
+        }
+        rmw(&mut b, base, 8, 0, 1 << 4);
+        b.write32(base + 0x30, 0xb0000 | (1 << 29)).unwrap();
+        b.i2s_step(240_000_000);
+        assert_eq!(b.periph.i2s[0].inner.frames_out, 32);
+        assert_eq!(b.read32(base + 0x38).unwrap(), d1, "OUT_EOF_DES_ADDR = last eof desc");
+        assert_eq!(b.read32(base + 0x40).unwrap(), d0, "OUT_EOF_BFR_DES_ADDR = previous desc");
+        assert_eq!(b.read32(d0).unwrap() >> 31, 0, "auto-wrback clears owner d0");
+        assert_eq!(b.read32(d1).unwrap() >> 31, 0, "auto-wrback clears owner d1");
+    }
+
     #[test]
     fn classic_i2s_dma_reach_reads_and_writes() {
         for address in [DRAM_LOW, DRAM_HIGH - 4, crate::bus::ROM_DRAM_LOW,
@@ -624,5 +718,26 @@ mod tests {
             let mut i = receiver(bits, 1 << 5);
             assert_eq!(i.inner.rx_data(cycles, false, |_| [1, -2]), frame, "{bits}-bit");
         }
+    }
+
+    /// PDM_CONF (0xb4) forwarding: RX_PDM_EN+PDM2PCM_CONV_EN converts the PCM seam stimulus
+    /// into the RX buffer at the decimated (64-BCK) rate; PDM_EN alone or no PDM_CONF leaves
+    /// the standard path. TX_PDM_EN reaches the shared passthrough seam.
+    #[test]
+    fn classic_pdm_conf_forwards_to_pcm_conversion() {
+        let mut i = receiver(16, 1 << 5);
+        let std_rate = i.inner.rx_rate().unwrap();
+        i.write(0xb4, 2); // RX_PDM_EN only
+        assert!(i.inner.rx_data(400_000, true, |_| [1000, -1000]).is_empty(), "no converter, no PDM RX");
+        i.write(0xb4, 2 | 8); // RX_PDM_EN | PDM2PCM_CONV_EN
+        assert!((i.inner.rx_rate().unwrap() * 2).abs_diff(std_rate) <= 2, "64 BCK per PCM frame here");
+        let bytes = i.inner.rx_data(400_000, true, |_| [1000, -1000]);
+        let frame: Vec<u8> = [1000i16, -1000].into_iter().flat_map(i16::to_le_bytes).collect();
+        assert!(bytes.len() >= frame.len() && bytes[..4] == frame[..], "stimulus PCM in RX buffer: {bytes:02x?}");
+        i.write(0xb4, 0);
+        assert_eq!(i.inner.rx_rate().unwrap(), std_rate);
+        assert!(!i.inner.tx_pdm());
+        i.write(0xb4, 1); // TX_PDM_EN passthrough seam
+        assert!(i.inner.tx_pdm());
     }
 }

@@ -104,6 +104,31 @@ impl Device for UsbSerialJtag {
 mod tests {
     use super::*;
 
+    /// Register staging around the serial path: CONF0 and INT_ENA read back what was written,
+    /// TX bytes sit in the FIFO until WR_DONE (or a full 64-byte packet) flushes them to the
+    /// host with TX_DONE raw/st/masked, and a host byte raises the FIFO-status recv bit.
+    #[test]
+    fn conf_int_and_tx_done_registers_stage_the_serial_path() {
+        let mut u = UsbSerialJtag::new(240_000_000);
+        u.write(0x18, 0x1_2345); assert_eq!(u.read(0x18), 0x1_2345, "USB_CONF0");
+        u.write(0x10, (1 << 2) | (1 << 3)); assert_eq!(u.read(0x10), (1 << 2) | (1 << 3), "INT_ENA");
+        for b in b"ok" { u.write(0x0, u32::from(*b)); }
+        assert!(u.tx_out.is_empty() && u.tx_fifo == b"ok", "bytes stage until WR_DONE");
+        assert_eq!(u.read(0x8) & (1 << 3), 0, "no TX_DONE before the flush");
+        u.write(0x4, 1);
+        assert_eq!(u.tx_out, b"ok"); assert!(u.tx_fifo.is_empty());
+        assert_ne!(u.read(0x8) & (1 << 3), 0, "TX_DONE raw");
+        assert_ne!(u.read(0xc) & (1 << 3), 0, "INT_ST masked by INT_ENA bit 3");
+        assert!(u.irq());
+        u.write(0x14, 1 << 3); assert_eq!(u.read(0xc) & (1 << 3), 0, "INT_CLR drops TX_DONE"); assert!(!u.irq());
+        for i in 0..64u32 { u.write(0x0, i); }
+        assert_eq!(u.tx_out.len(), 66, "a full packet flushes without WR_DONE"); assert!(u.tx_fifo.is_empty());
+        assert_eq!(&u.tx_out[2..], &(0..64u8).collect::<Vec<_>>()[..]);
+        u.host_input(b"Z");
+        assert_ne!(u.read(0x4) & (1 << 2), 0, "FIFO_ST recv bit once host bytes arrive");
+        assert_eq!(u.read(0x0), b'Z' as u32);
+    }
+
     /// A host that writes faster than the firmware reads fills the queue up to `RX_QUEUE_MAX`,
     /// counting each packet's cost; the rest is dropped and counted. What was queued comes out in
     /// order, a packet at a time, and the queue gives its memory back once it is read out.

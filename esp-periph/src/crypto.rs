@@ -734,6 +734,281 @@ pub fn bn_modexp(x: &[u32], y: &[u32], m: &[u32]) -> Vec<u32> {
     acc
 }
 
+// ------------------------------------------------------------------ ECDSA P-256 verify (FIPS 186-4)
+//
+// Software model over the bn_* primitives above: no elliptic-curve
+// crate exists in this workspace (Cargo.lock contains only path
+// dependencies) and the C6 ECC_MULT block is a point-multiplication
+// engine the ROM sequences, not a signature-verify register file, so
+// this is a model-level helper with no register mount. Field/group
+// arithmetic follows the Jacobian formulas the C6 ECC model
+// (esp32c6/src/ecc.rs) already proves against OpenSSL vectors;
+// inverses use Fermat's little theorem (p and n are prime).
+// Curve constants are the FIPS 186-4 Appendix D.1.2 / SEC2 secp256r1
+// parameters (p = 2^256-2^224+2^192+2^96-1, a = p-3), little-endian limbs.
+
+const EC_P: [u32; 8] = [0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0, 0, 0, 1, 0xffff_ffff];
+const EC_B: [u32; 8] = [0x27d2_604b, 0x3bce_3c3e, 0xcc53_b0f6, 0x651d_06b0, 0x7698_86bc, 0xb3eb_bd55, 0xaa3a_93e7, 0x5ac6_35d8];
+const EC_N: [u32; 8] = [0xfc63_2551, 0xf3b9_cac2, 0xa717_9e84, 0xbce6_faad, 0xffff_ffff, 0xffff_ffff, 0, 0xffff_ffff];
+const EC_GX: [u32; 8] = [0xd898_c296, 0xf4a1_3945, 0x2deb_33a0, 0x7703_7d81, 0x63a4_40f2, 0xf8bc_e6e5, 0xe12c_4247, 0x6b17_d1f2];
+const EC_GY: [u32; 8] = [0x37bf_51f5, 0xcbb6_4068, 0x6b31_5ece, 0x2bce_3357, 0x7c0f_9e16, 0x8ee7_eb4a, 0xfe1a_7f9b, 0x4fe3_42e2];
+
+fn ec_is_zero(a: &[u32]) -> bool { a.iter().all(|&x| x == 0) }
+fn ec_add(a: &[u32], b: &[u32], m: &[u32]) -> Vec<u32> {
+    let mut out = vec![0u32; a.len().max(b.len()) + 1];
+    let mut carry = 0u64;
+    for (i, word) in out.iter_mut().enumerate() {
+        let v = a.get(i).copied().unwrap_or(0) as u64 + b.get(i).copied().unwrap_or(0) as u64 + carry;
+        *word = v as u32;
+        carry = v >> 32;
+    }
+    bn_mod(&out, m)
+}
+fn ec_sub(a: &[u32], b: &[u32], m: &[u32]) -> Vec<u32> {
+    let a = bn_mod(a, m);
+    let b = bn_mod(b, m);
+    let mut out = vec![0u32; m.len() + 1];
+    let mut carry = 0u64;
+    for i in 0..m.len() {
+        let v = a.get(i).copied().unwrap_or(0) as u64 + m[i] as u64 + carry;
+        out[i] = v as u32;
+        carry = v >> 32;
+    }
+    out[m.len()] = carry as u32;
+    let mut borrow = 0i64;
+    for (i, word) in out.iter_mut().enumerate() {
+        let v = *word as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
+        *word = v as u32;
+        borrow = i64::from(v < 0);
+    }
+    bn_mod(&out, m)
+}
+fn ec_mul(a: &[u32], b: &[u32], m: &[u32]) -> Vec<u32> { bn_mod(&bn_mul(a, b), m) }
+fn ec_sub_small(a: &[u32], v: u32) -> Vec<u32> {
+    let mut out = bn_trim(a);
+    let mut borrow = v as i64;
+    for w in out.iter_mut() {
+        let x = *w as i64 - borrow;
+        *w = x as u32;
+        borrow = i64::from(x < 0);
+    }
+    bn_trim(&out)
+}
+fn ec_modinv(a: &[u32], prime: &[u32]) -> Option<Vec<u32>> {
+    let a = bn_mod(a, prime);
+    if ec_is_zero(&a) { return None; }
+    Some(bn_modexp(&a, &ec_sub_small(prime, 2), prime))
+}
+fn ec_be32(bytes: &[u8; 32]) -> Vec<u32> {
+    let limbs: [u32; 8] = std::array::from_fn(|i| u32::from_be_bytes(bytes[28 - 4 * i..32 - 4 * i].try_into().unwrap()));
+    limbs.to_vec()
+}
+fn ec_on_curve(x: &[u32], y: &[u32]) -> bool {
+    if bn_cmp(x, &EC_P) != std::cmp::Ordering::Less || bn_cmp(y, &EC_P) != std::cmp::Ordering::Less { return false; }
+    let lhs = ec_mul(y, y, &EC_P);
+    let rhs = ec_add(&ec_sub(&ec_mul(&ec_mul(x, x, &EC_P), x, &EC_P), &ec_mul(x, &[3], &EC_P), &EC_P), &EC_B, &EC_P);
+    bn_cmp(&lhs, &rhs) == std::cmp::Ordering::Equal
+}
+
+#[derive(Clone)]
+struct EcPoint { x: Vec<u32>, y: Vec<u32>, z: Vec<u32> }
+fn ec_infinity() -> EcPoint { EcPoint { x: vec![], y: vec![], z: vec![0] } }
+fn ec_double(pt: &EcPoint) -> EcPoint {
+    if ec_is_zero(&pt.z) || ec_is_zero(&pt.y) { return ec_infinity(); }
+    let xx = ec_mul(&pt.x, &pt.x, &EC_P);
+    let yy = ec_mul(&pt.y, &pt.y, &EC_P);
+    let yyyy = ec_mul(&yy, &yy, &EC_P);
+    let zz = ec_mul(&pt.z, &pt.z, &EC_P);
+    let xy = ec_add(&pt.x, &yy, &EC_P);
+    let s = ec_mul(&ec_sub(&ec_sub(&ec_mul(&xy, &xy, &EC_P), &xx, &EC_P), &yyyy, &EC_P), &[2], &EC_P);
+    let m = ec_mul(&ec_sub(&xx, &ec_mul(&zz, &zz, &EC_P), &EC_P), &[3], &EC_P);
+    let x = ec_sub(&ec_mul(&m, &m, &EC_P), &ec_mul(&s, &[2], &EC_P), &EC_P);
+    let y = ec_sub(&ec_mul(&m, &ec_sub(&s, &x, &EC_P), &EC_P), &ec_mul(&yyyy, &[8], &EC_P), &EC_P);
+    let yz = ec_add(&pt.y, &pt.z, &EC_P);
+    let z = ec_sub(&ec_sub(&ec_mul(&yz, &yz, &EC_P), &yy, &EC_P), &zz, &EC_P);
+    EcPoint { x, y, z }
+}
+fn ec_add_affine(pt: &EcPoint, ax: &[u32], ay: &[u32]) -> EcPoint {
+    if ec_is_zero(&pt.z) { return EcPoint { x: ax.to_vec(), y: ay.to_vec(), z: vec![1] }; }
+    let zz = ec_mul(&pt.z, &pt.z, &EC_P);
+    let h = ec_sub(&ec_mul(ax, &zz, &EC_P), &pt.x, &EC_P);
+    let r = ec_sub(&ec_mul(&ec_mul(ay, &pt.z, &EC_P), &zz, &EC_P), &pt.y, &EC_P);
+    if ec_is_zero(&h) {
+        return if ec_is_zero(&r) { ec_double(pt) } else { ec_infinity() };
+    }
+    let hh = ec_mul(&h, &h, &EC_P);
+    let hhh = ec_mul(&h, &hh, &EC_P);
+    let v = ec_mul(&pt.x, &hh, &EC_P);
+    let nx = ec_sub(&ec_sub(&ec_mul(&r, &r, &EC_P), &hhh, &EC_P), &ec_mul(&v, &[2], &EC_P), &EC_P);
+    let ny = ec_sub(&ec_mul(&r, &ec_sub(&v, &nx, &EC_P), &EC_P), &ec_mul(&pt.y, &hhh, &EC_P), &EC_P);
+    EcPoint { x: nx, y: ny, z: ec_mul(&pt.z, &h, &EC_P) }
+}
+fn ec_scalar_mul(k: &[u32], ax: &[u32], ay: &[u32]) -> EcPoint {
+    let k = bn_trim(k);
+    let mut pt = ec_infinity();
+    for bit in (0..256).rev() {
+        pt = ec_double(&pt);
+        if k.get(bit / 32).copied().unwrap_or(0) >> (bit % 32) & 1 != 0 { pt = ec_add_affine(&pt, ax, ay); }
+    }
+    pt
+}
+fn ec_to_affine(pt: &EcPoint) -> Option<(Vec<u32>, Vec<u32>)> {
+    if ec_is_zero(&pt.z) { return None; }
+    let inv = ec_modinv(&pt.z, &EC_P)?;
+    let inv2 = ec_mul(&inv, &inv, &EC_P);
+    Some((ec_mul(&pt.x, &inv2, &EC_P), ec_mul(&ec_mul(&pt.y, &inv2, &EC_P), &inv, &EC_P)))
+}
+fn ec_add_affine_points(a: &(Vec<u32>, Vec<u32>), b: &(Vec<u32>, Vec<u32>)) -> Option<(Vec<u32>, Vec<u32>)> {
+    let (x1, y1, x2, y2) = (&a.0, &a.1, &b.0, &b.1);
+    if bn_cmp(x1, x2) == std::cmp::Ordering::Equal {
+        if ec_is_zero(&ec_add(y1, y2, &EC_P)) { return None; }
+        let slope = ec_mul(&ec_mul(&ec_sub(&ec_mul(x1, x1, &EC_P), &[1], &EC_P), &[3], &EC_P),
+                           &ec_modinv(&ec_mul(y1, &[2], &EC_P), &EC_P)?, &EC_P);
+        let x3 = ec_sub(&ec_sub(&ec_mul(&slope, &slope, &EC_P), x1, &EC_P), x1, &EC_P);
+        let y3 = ec_sub(&ec_mul(&slope, &ec_sub(x1, &x3, &EC_P), &EC_P), y1, &EC_P);
+        Some((x3, y3))
+    } else {
+        let slope = ec_mul(&ec_sub(y2, y1, &EC_P), &ec_modinv(&ec_sub(x2, x1, &EC_P), &EC_P)?, &EC_P);
+        let x3 = ec_sub(&ec_sub(&ec_mul(&slope, &slope, &EC_P), x1, &EC_P), x2, &EC_P);
+        let y3 = ec_sub(&ec_mul(&slope, &ec_sub(x1, &x3, &EC_P), &EC_P), y1, &EC_P);
+        Some((x3, y3))
+    }
+}
+
+/// ECDSA P-256 verification (FIPS 186-4 6.4) over a prehashed SHA-256
+/// digest, the shape SBV2 ECDSA signature blocks use. Public-key
+/// coordinates and (r, s) are 32-byte big-endian. Out-of-range or
+/// off-curve guest values verify as false, never a panic.
+pub fn ecdsa_p256_verify_sha256_digest(qx: &[u8; 32], qy: &[u8; 32], digest: &[u8; 32], r: &[u8; 32], s: &[u8; 32]) -> bool {
+    let (x, y) = (ec_be32(qx), ec_be32(qy));
+    if !ec_on_curve(&x, &y) { return false; }
+    let (r, s) = (ec_be32(r), ec_be32(s));
+    if ec_is_zero(&r) || bn_cmp(&r, &EC_N) != std::cmp::Ordering::Less { return false; }
+    if ec_is_zero(&s) || bn_cmp(&s, &EC_N) != std::cmp::Ordering::Less { return false; }
+    let Some(w) = ec_modinv(&s, &EC_N) else { return false };
+    let e = bn_mod(&ec_be32(digest), &EC_N);
+    let u1 = bn_mod(&bn_mul(&e, &w), &EC_N);
+    let u2 = bn_mod(&bn_mul(&r, &w), &EC_N);
+    let p1 = ec_to_affine(&ec_scalar_mul(&u1, &EC_GX, &EC_GY));
+    let p2 = ec_to_affine(&ec_scalar_mul(&u2, &x, &y));
+    let sum = match (p1, p2) {
+        (Some(a), Some(b)) => ec_add_affine_points(&a, &b),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(sum) = sum else { return false };
+    bn_cmp(&bn_mod(&sum.0, &EC_N), &r) == std::cmp::Ordering::Equal
+}
+
+/// ECDSA P-256 verification over a message (SHA-256 inside).
+pub fn ecdsa_p256_verify_sha256(qx: &[u8; 32], qy: &[u8; 32], message: &[u8], r: &[u8; 32], s: &[u8; 32]) -> bool {
+    ecdsa_p256_verify_sha256_digest(qx, qy, &sha256(message), r, s)
+}
+
+fn ec_limbs_to_be32(limbs: &[u32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[28 - 4 * i..32 - 4 * i].copy_from_slice(&limbs.get(i).copied().unwrap_or(0).to_be_bytes());
+    }
+    out
+}
+
+fn ec_scalar_in_range(scalar_be: &[u8; 32]) -> Option<Vec<u32>> {
+    let k = ec_be32(scalar_be);
+    if ec_is_zero(&k) || bn_cmp(&k, &EC_N) != std::cmp::Ordering::Less { return None; }
+    Some(k)
+}
+
+/// P-256 scalar multiplication `scalar * G`, all values 32-byte
+/// big-endian. `None` for a scalar outside [1, n). Exists for the Key
+/// Manager ECDH0/ECDH1 deployments (C5/S31), whose deployed key is the
+/// big-endian x-coordinate of the shared point (IDF v6.1
+/// `gen_key_manager_test_cases.py` `compute_ecdh1_x`, and
+/// `km_ecdh0_verify.h` for ECDH0); the KM models are the callers.
+pub fn p256_scalar_mul_g_be(scalar_be: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+    let k = ec_scalar_in_range(scalar_be)?;
+    let (x, y) = ec_to_affine(&ec_scalar_mul(&k, &EC_GX, &EC_GY))?;
+    Some((ec_limbs_to_be32(&x), ec_limbs_to_be32(&y)))
+}
+
+/// P-256 scalar multiplication `scalar * (x, y)`, all values 32-byte
+/// big-endian. `None` for a scalar outside [1, n) or a point that is not
+/// on the curve (the KM refuses such ECDH inputs rather than deploying
+/// garbage key material).
+pub fn p256_scalar_mul_point_be(scalar_be: &[u8; 32], x_be: &[u8; 32], y_be: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+    let k = ec_scalar_in_range(scalar_be)?;
+    let (x, y) = (ec_be32(x_be), ec_be32(y_be));
+    if !ec_on_curve(&x, &y) { return None; }
+    let (x, y) = ec_to_affine(&ec_scalar_mul(&k, &x, &y))?;
+    Some((ec_limbs_to_be32(&x), ec_limbs_to_be32(&y)))
+}
+
+#[cfg(test)]
+mod ecdsa_tests {
+    use super::*;
+    fn h32(s: &str) -> [u8; 32] {
+        (0..32).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>().try_into().unwrap()
+    }
+    #[test]
+    fn p256_verify_matches_nist_example() {
+        // NIST CSRC P256_SHA256 example (FIPS 186-4 example parameters),
+        // message "Example of ECDSA with P-256": Q, R, S below are the
+        // published values; the SHA-256 digest a41a41a1... is the
+        // published H and was reproduced with Python hashlib at
+        // authoring time, and the whole vector was cross-verified with
+        // Python `cryptography` (OpenSSL) before pinning. Not Rust-derived.
+        let qx = h32("b7e08afdfe94bad3f1dc8c734798ba1c62b3a0ad1e9ea2a38201cd0889bc7a19");
+        let qy = h32("3603f747959dbf7a4bb226e41928729063adc7ae43529e61b563bbc606cc5e09");
+        let r = h32("2b42f576d07f4165ff65d1f3b1500f81e44c316f1f0b3ef57325b69aca46104f");
+        let s = h32("dc42c2122d6392cd3e3a993a89502a8198c1886fe69d262c4b329bdb6b63faf1");
+        let digest = h32("a41a41a12a799548211c410c65d8133afde34d28bdd542e4b680cf2899c8a8c4");
+        assert_eq!(sha256(b"Example of ECDSA with P-256"), digest);
+        assert!(ecdsa_p256_verify_sha256(&qx, &qy, b"Example of ECDSA with P-256", &r, &s));
+        assert!(ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &r, &s));
+    }
+    #[test]
+    fn p256_verify_rejects_tamper_and_out_of_range() {
+        let qx = h32("b7e08afdfe94bad3f1dc8c734798ba1c62b3a0ad1e9ea2a38201cd0889bc7a19");
+        let qy = h32("3603f747959dbf7a4bb226e41928729063adc7ae43529e61b563bbc606cc5e09");
+        let r = h32("2b42f576d07f4165ff65d1f3b1500f81e44c316f1f0b3ef57325b69aca46104f");
+        let mut s = h32("dc42c2122d6392cd3e3a993a89502a8198c1886fe69d262c4b329bdb6b63faf1");
+        let digest = h32("a41a41a12a799548211c410c65d8133afde34d28bdd542e4b680cf2899c8a8c4");
+        assert!(ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &r, &s));
+        s[31] ^= 1;
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &r, &s));
+        assert!(!ecdsa_p256_verify_sha256(&qx, &qy, b"Example of ECDSA with P-256!", &r, &s));
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &[0; 32], &s), "r = 0");
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &r, &[0; 32]), "s = 0");
+        let n = h32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &n, &s), "r = n");
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &qy, &digest, &r, &n), "s = n");
+        let mut bad_qy = qy; bad_qy[31] ^= 1;
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &bad_qy, &digest, &r, &s), "off-curve Q");
+        let p = h32("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff");
+        assert!(!ecdsa_p256_verify_sha256_digest(&p, &qy, &digest, &r, &s), "x = p");
+        assert!(!ecdsa_p256_verify_sha256_digest(&qx, &p, &digest, &r, &s), "y = p");
+    }
+    #[test]
+    fn p256_scalar_mul_matches_python_cryptography_vectors() {
+        // 1*G and 2*G on secp256r1, produced with Python `cryptography`
+        // (OpenSSL) at authoring time — independent of this Rust model.
+        let one = [0u8; 31].into_iter().chain([1]).collect::<Vec<u8>>().try_into().unwrap();
+        let two = [0u8; 31].into_iter().chain([2]).collect::<Vec<u8>>().try_into().unwrap();
+        assert_eq!(p256_scalar_mul_g_be(&one), Some((h32("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"), h32("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"))));
+        assert_eq!(p256_scalar_mul_g_be(&two), Some((h32("7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978"), h32("07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1"))));
+        assert_eq!(p256_scalar_mul_g_be(&[0; 32]), None, "scalar 0");
+        let n = h32("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+        assert_eq!(p256_scalar_mul_g_be(&n), None, "scalar n");
+        // Point form agrees with the generator form at scalar 1 and
+        // refuses an off-curve point.
+        let (gx, gy) = p256_scalar_mul_g_be(&one).unwrap();
+        assert_eq!(p256_scalar_mul_point_be(&one, &gx, &gy), Some((gx, gy)));
+        let mut bad = gy; bad[31] ^= 1;
+        assert_eq!(p256_scalar_mul_point_be(&one, &gx, &bad), None, "off-curve point");
+    }
+}
+
 #[cfg(test)]
 mod bn_tests {
     use super::*;

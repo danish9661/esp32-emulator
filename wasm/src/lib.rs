@@ -177,11 +177,13 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
                   "waveshare-lcd4b", "lcd4b", "waveshare-amoled18-v2", "amoled18-v2", "none", "bare"];
         let c6 = ["esp32c6", "c6", "none", "bare", "waveshare-c6-lcd147", "c6-lcd147", "lcd147",
                   "xiao-esp32c6", "xiao-c6", "xiao"];
+        let c5 = ["esp32c5", "c5", "waveshare-c5-lcd147", "c5-lcd147", "xiao-esp32c5", "xiao-c5"];
+        let s31b = ["esp32s31", "s31", "mosaico"];
         let classic = ["esp32", "esp32dev", "ttgo-tdisplay", "tdisplay", "ai-thinker-cam", "esp32cam",
                        "cyd", "esp32-2432s028", "ulanzi-tc001", "tc001"];
-        if board != "esp32c3" && board != "c3" && !s3.contains(&board.as_str()) && !c6.contains(&board.as_str())
+        if board != "esp32c3" && board != "c3" && !s3.contains(&board.as_str()) && !c6.contains(&board.as_str()) && !c5.contains(&board.as_str()) && !s31b.contains(&board.as_str())
             && !classic.contains(&board.as_str()) {
-            log("[emu] the host bridge supports only S3, C3, C6 and classic ESP32 boards");
+            log("[emu] the host bridge supports only S3, C3, C6, C5, S31 and classic ESP32 boards");
             return std::ptr::null_mut();
         }
     }
@@ -194,6 +196,11 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
     } else {
         esp32c6::board::make_board(&board)
     };
+    let c5_board = if matches!(board.as_str(), "esp32c5" | "c5") {
+        esp32c5::board::make_board("none")
+    } else if matches!(board.as_str(), "waveshare-c5-lcd147" | "c5-lcd147" | "xiao-esp32c5" | "xiao-c5") {
+        esp32c5::board::make_board(&board)
+    } else { None };
     // The classic ESP32: `esp32` is the bare module (esp32dev); its boards are named like the CLI's
     // `--board` (ttgo-tdisplay). `none`/`bare` stay the S3's, so the classic factory is not asked.
     // `esp32p4` is rev < 3, `esp32p4-rev3` rev >= 3; `+c6` adds the ESP32-C6 co-processor on SDIO
@@ -207,7 +214,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
     let s31 = s31_board.is_some() || matches!(board.as_str(), "esp32s31" | "s31");
     let classic_board = if board == "esp32" {
         esp32::board::make_board("esp32dev")
-    } else if p4 || s31 || c6_board.is_some() || matches!(board.as_str(), "none" | "bare") {
+    } else if p4 || s31 || c6_board.is_some() || c5_board.is_some() || matches!(board.as_str(), "none" | "bare") {
         None
     } else {
         esp32::board::make_board(&board)
@@ -267,7 +274,9 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
             else { esp32s31::soc::BoardInputs::devkit_sized(flash_bytes) };
         let Some(inputs) = inputs else { log(&format!("[emu] S31 flash of {} bytes: 1, 2, 4, 8 or 16 MiB", flash_bytes)); return std::ptr::null_mut(); };
         if let Err(reason) = m.bus.set_board_inputs(inputs) { log(&format!("[emu] {}", reason)); return std::ptr::null_mut(); }
-        if let Some(b) = s31_board { m.bus.board = b; }
+        let b = s31_board.unwrap_or_else(|| Box::new(esp_soc::NoBoard));
+        let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
+        m.bus.board = b;
         m.bus.attach_board_devices();
         m.bus.set_strap(0x10);
         m.console.mask = 2;
@@ -282,6 +291,15 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         m.console.mask = 2;
         prepare(&mut m);
         MachineKind::C6(Box::new(m))
+    } else if let Some(b) = c5_board {
+        let mut m = esp32c5::machine([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdd], flash_bytes);
+        let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
+        m.bus.board = b;
+        m.bus.attach_board_devices();
+        m.bus.set_flash_size(flash_bytes);
+        m.console.mask = 2;
+        prepare(&mut m);
+        MachineKind::C5(Box::new(m))
     } else {
         let mut m = esp32s3::machine([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]);
         let Some(b) = esp32s3::board::make_board(&board) else { log(&format!("[emu] unknown board '{}'", board)); return std::ptr::null_mut() };

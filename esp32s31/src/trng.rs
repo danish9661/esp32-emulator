@@ -73,6 +73,38 @@ mod tests {
         r.write(0, SAMPLE | NOISE_CRC); assert_ne!(r.read(0x44), Some(0));
     }
     #[test]
+    fn register_masks_clock_gates_and_stale_sample_hold() {
+        let mut r = Trng::default();
+        assert_eq!(r.read(0), Some(NOISE_CRC));
+        assert_eq!(r.ctrl_read(), BUS_CLOCK);
+        // ctrl_write keeps only BUS_CLOCK|RESET; RESET also clears conf/data.
+        r.ctrl_write(u32::MAX);
+        assert_eq!(r.ctrl_read(), BUS_CLOCK | RESET);
+        assert_eq!(r.read(0), Some(NOISE_CRC));
+        // While RESET is held in ctrl, CONF writes are ignored.
+        r.write(0, SAMPLE | NOISE_CRC | 0x1234);
+        assert_eq!(r.read(0), Some(NOISE_CRC));
+        // DATE write masks to 29 bits and keeps CLK_EN (bit 28) when written.
+        r.write(0xfc, u32::MAX);
+        assert_eq!(r.read(0xfc), Some(0x1fff_ffff));
+        r.ctrl_write(BUS_CLOCK);
+        // CONF bit 28 is not a stored field; other bits pass through.
+        r.write(0, SAMPLE | NOISE_CRC | MODULE_CLOCK | 0x1234);
+        assert_eq!(r.read(0), Some(SAMPLE | NOISE_CRC | 0x1234));
+        let sampled = r.read(0x44).unwrap();
+        assert_ne!(sampled, 0);
+        // With the bus clock gate off the last sample is held, and the
+        // data registers stay read-only.
+        r.ctrl_write(0);
+        assert_eq!(r.read(0x44), Some(sampled));
+        assert!(r.write(0x48, 123));
+        assert_eq!(r.read(0x48), Some(sampled));
+        // Clearing CLK_EN in DATE also freezes sampling.
+        r.ctrl_write(BUS_CLOCK);
+        r.write(0xfc, 0);
+        assert_eq!(r.read(0x44), Some(sampled));
+    }
+    #[test]
     fn unsupported_health_and_conditioning_remain_explicit() {
         let mut r = Trng::default();
         for off in [4, 8, 0x28, 0x38, 0x3c, 0x40] { assert_eq!(r.read(off), None); assert!(!r.write(off, u32::MAX)); }

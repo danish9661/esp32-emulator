@@ -34,10 +34,17 @@ impl Soc for S3 {
     #[inline]
     fn reset_core_with_bus(c: &mut Cpu, bus: &mut SocBus, i: usize) {
         Self::reset_core(c, i);
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP { c.waiting = true; c.intenable = 0; c.interrupt = 0; }
         // Reset clears external levels and edge history even if no source changed.
         // Force the existing routing refresh past its unchanged-source filter once.
         bus.irq_dirty = true;
         bus.periph.intmatrix_dirty = true;
+    }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Deep sleep only (sleep.rs, as classic): park snapshots on the existing idle path.
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP {
+            for core in cores { core.waiting = true; core.intenable = 0; core.interrupt = 0; }
+        }
     }
     fn boot_core(c: &mut Cpu, entry: u32) {
         Cpu::reset(c);
@@ -218,6 +225,7 @@ impl esp_soc::SocBus for SocBus {
     /// Digital peripherals re-initialised, cache MMU invalid; SRAM, RTC memories, efuses and the
     /// RTC-domain registers survive, as on silicon. Returns the cause the ROM will report.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.sleep_mode = 0;
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset(self.cycles, periph::CPU_HZ);
         self.flush_ticks();
@@ -233,6 +241,7 @@ impl esp_soc::SocBus for SocBus {
         p.efuse = old.efuse;
         p.i2s0.keep_rx_input(&mut old.i2s0); p.i2s1.keep_rx_input(&mut old.i2s1);
         p.rtc.analog = old.rtc.analog;
+        p.rtc.touch_touched = old.rtc.touch_touched; // host-set pads, like the analog sources
         p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
@@ -256,6 +265,10 @@ impl esp_soc::SocBus for SocBus {
         p.i2s0.take_capture(&mut old.i2s0); p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
         self.mmu = [MMU_INVALID; MMU_ENTRIES];
         self.invalidate_tlb();
+        // LP RISC-V hart (ulp_riscv.rs): held in reset by the chip reset, edges re-synced
+        // to the surviving RTC ram so only a fresh start trigger restarts it.
+        self.lp_cpu = None; self.lp_done = false; self.lp_done_ticks = 0; self.lp_acc = 0;
+        self.lp_sync_prev();
         self.reset_approximate_cache();
         self.board.guest_reset(self.cycles, cause);
         self.attach_board_devices();
@@ -294,12 +307,15 @@ impl esp_soc::SocBus for SocBus {
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
         ((1..=20).contains(&pin)).then(|| self.periph.rtc.analog.observation(pin))
     }
+    fn set_touch_input(&mut self, pin: u8, touched: bool) { self.periph.rtc.set_touch_input(pin, touched); }
+    fn has_touch_pad(&self, pin: u8) -> bool { esp_periph::RtcCntl::touch_pad(pin) }
     fn gpio_release_input(&mut self, pin: u8) {
         self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin);
         self.refresh_tick_budget();
     }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+        self.ext0_wake(); // gated on sleep_mode inside
         // Host edges queue PCNT work without going through the MMIO refresh hook.
         // Recompute the threshold without dropping cycles already pending.
         self.refresh_tick_budget();
@@ -432,6 +448,29 @@ mod tests {
             m.sync_irq();
             assert_ne!(m.cores[0].interrupt & (1 << irq), 0);
         }
+    }
+
+    /// SENS touch through the Peripherals at the SENS base (0x60008800 = RTC+0x800):
+    /// a START_EN pulse like `touch_ll_trigger_oneshot_measurement` sets MEAS_DONE and
+    /// PAD1_DATA (SENS+0xa4) 300 touched / 1000 untouched, as classic `measure_touch`.
+    #[test]
+    fn sens_touch_oneshot_reports_done_and_touched_count() {
+        use xtensa_lx7::bus::Bus as _;
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        assert!(esp_soc::SocBus::has_touch_pad(&bus, 1) && esp_soc::SocBus::has_touch_pad(&bus, 14));
+        assert!(!esp_soc::SocBus::has_touch_pad(&bus, 0) && !esp_soc::SocBus::has_touch_pad(&bus, 15));
+        bus.write32(0x6000_8110, 1 << 10).unwrap(); // TOUCH_SCAN_CTRL.SCAN_PAD_MAP pad1
+        bus.write32(0x6000_885c, 1).unwrap(); // SENS SAR_TOUCH_CONF.OUTEN pad1
+        esp_soc::SocBus::set_touch_input(&mut bus, 1, true);
+        bus.write32(0x6000_810c, 1 << 15).unwrap(); bus.write32(0x6000_810c, 0).unwrap(); // START_EN pulse
+        assert_ne!(bus.read32(0x6000_889c).unwrap() & (1 << 31), 0, "TOUCH_MEAS_DONE");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & 1, 1, "PAD_ACTIVE pad1");
+        assert_eq!(bus.read32(0x6000_88a4).unwrap() & 0x3f_ffff, 300, "touched PAD1_DATA");
+        esp_soc::SocBus::set_touch_input(&mut bus, 1, false);
+        bus.write32(0x6000_810c, 1 << 15).unwrap();
+        assert_eq!(bus.read32(0x6000_88a4).unwrap() & 0x3f_ffff, 1000, "untouched PAD1_DATA");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & 1, 0, "PAD_ACTIVE clears");
+        assert!(!bus.periph.rtc.set_touch_input(0, true) && !bus.periph.rtc.set_touch_input(15, true));
     }
 
     #[test]

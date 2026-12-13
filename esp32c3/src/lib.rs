@@ -5,6 +5,7 @@
 pub mod bus;
 pub mod periph;
 pub mod soc;
+mod sleep;
 
 pub use esp_soc::Stop;
 pub use soc::{machine, Machine, C3};

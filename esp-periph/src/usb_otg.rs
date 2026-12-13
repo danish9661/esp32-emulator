@@ -18,7 +18,36 @@
 //! are pushed into the per-endpoint TX FIFOs by writing 0x1000 + ep*0x1000 (TinyUSB's
 //! `fifo[epnum]`) and `DTXFSTS`/`DIEPINT.TXFE` report the space left (the TXFE refill interrupt
 //! through `DIEPEMPMSK`). FIFO sizing registers (`GRXFSIZ`, `GNPTXFSIZ`, `DIEPTXFn`) are stored
-//! and bound the queued bytes and the RX backpressure. Host mode is not modelled.
+//! and bound the queued bytes and the RX backpressure.
+//!
+//! Host mode (`GUSBCFG.FHMOD`): the host window at 0x400-0x5fc (IDF v5.5.4
+//! `components/soc/esp32s3/include/soc/usb_dwc_struct.h:1096-1109`) carries HCFG/HFIR/HFNUM,
+//! HAINT/HAINTMSK, the HPRT port state machine (power on, connect detect, a bus reset held at
+//! least the 50 ms of USB 2.0 TDRSTR, then PrtEna/PrtEnChng at PrtSpd; suspend and resume) and
+//! host channels 0-7's HCCHAR/HCINT/HCINTMSK/HCTSIZ/HCDMA (0x20 stride, struct.h host channel
+//! array; OTG_NUM_HOST_CHAN 8, usb_dwc_cfg.h:40), with PRTINT/HCHINT raised in GINTSTS
+//! (struct.h:162-163) and HAINT the OR of the enabled channels' summaries. The downstream
+//! device hangs on the `UsbHostPeer` slot installed by `set_host_peer` (the `link` cable's peer
+//! is a *host*, the wrong end for tokens; the older `set_host_device(Option<Speed>)` slot
+//! installs only presence/speed for the port machine and clears any peer). The host scheduler
+//! issues one packet per tick-budget step, round-robin over the enabled channels (see
+//! `host_sched_step`): a port with no device never enables, a peer that never answers halts
+//! that channel bounded retries later with `CHHLTD|XACTERR`, and a vanished device likewise —
+//! a completion is never faked. In DMA mode (`GAHBCFG.DMAEN`) packet payloads move through
+//! HCDMAn; in slave mode (DMAEN clear) OUT/SETUP packets are popped from the DFIFO staging the
+//! guest wrote (DFIFO0 for channel 0, the shared non-periodic TX FIFO port) and IN packets
+//! land in the shared RX FIFO behind host GRXSTSP status words (see `host_rxsts`), read back
+//! from DFIFO0. Periodic (isochronous/interrupt) channels are gated by `HCFG.PerSchedEna`
+//! and HCCHAR.OddFrm against HFNUM (see `host_periodic_ready`); with descriptor DMA
+//! enabled (`HCFG.DescDMA`) and a frame list at `HFLBADDR`, the frame-list slot for the
+//! current HFNUM (see `host_frame_list_due`) gates them instead of the OddFrm parity.
+//! A high-speed periodic channel without a split may also carry a MultiCnt
+//! (HCCHAR.EC[21:20], see `hcchar`): up to that many packets issue in one
+//! (micro)frame slot before the next slot is armed.
+//! In descriptor-DMA mode (`HCFG.DescDMA`, IDF v5.5.4 hal/esp32p4/include/hal/usb_dwc_ll.h:
+//! 442-444) an active head QTD at HCDMAn's list address runs as a scatter/gather chain
+//! (see `qtd` and `host_qtd_complete`); HCSPLT split transactions and HS bulk-OUT PING
+//! tokens wrap the scheduler's packets (see `hcsplt`, `Pid::Ping`/`Pid::SplitStart`).
 pub mod link;
 pub use link::{BusEvent, Completion, Handshake, InReply, LinkFault, LinkStats, Outcome, PortStatus, Request, Speed, UsbFunction, UsbLink, UsbTiming};
 use crate::device::{Device, WriteEffect};
@@ -88,6 +117,23 @@ pub mod reg {
     pub const GRXSTSP: u32 = 0x020; pub const GRXFSIZ: u32 = 0x024; pub const GNPTXFSIZ: u32 = 0x028; pub const GNPTXSTS: u32 = 0x02c;
     pub const GSNPSID: u32 = 0x040; pub const GHWCFG1: u32 = 0x044; pub const GHWCFG4: u32 = 0x050; pub const GDFIFOCFG: u32 = 0x05c;
     pub const DIEPTXF1: u32 = 0x104;
+    /// HPTXFSIZ (0x100; usb_dwc_struct.h:351-357 ptxfstaddr/ptxfsize, layout :1090) sizes the
+    /// host periodic TX FIFO; HPTXSTS (0x410, struct.h:402-409, layout :1100) reports its space.
+    pub const HPTXFSIZ: u32 = 0x100; pub const HPTXSTS: u32 = 0x410;
+    /// HFLBADDR (0x41c; struct.h:427-432, layout :1103): descriptor-DMA frame-list base.
+    pub const HFLBADDR: u32 = 0x41c;
+    /// Host window (usb_dwc_struct.h:1096-1109): HCFG/HFIR/HFNUM at 0x400, HAINT at 0x414, HPRT
+    /// at 0x440, host channels 0-7 at 0x500 + 0x20 n (HCCHAR +0, HCSPLT +4, HCINT +8, HCINTMSK
+    /// +0xc, HCTSIZ +0x10, HCDMA +0x14; struct.h:1028-1033 and the host channel array that
+    /// follows it; OTG_NUM_HOST_CHAN 8 in usb_dwc_cfg.h:40). HCSPLT (+4) is per-channel state
+    /// (`hcsplt` module; the field exists only in the esp32p4 struct, its host channel array
+    /// at :1235 — the S3 struct has a reserved word there, :1029, FS only); the remaining
+    /// reserved slots keep RAM storage.
+    pub const HCFG: u32 = 0x400; pub const HFIR: u32 = 0x404; pub const HFNUM: u32 = 0x408;
+    pub const HAINT: u32 = 0x414; pub const HAINTMSK: u32 = 0x418; pub const HPRT: u32 = 0x440;
+    pub const HC0: u32 = 0x500; pub const HC_STRIDE: u32 = 0x20; pub const NUM_HOST_CHAN: usize = 8;
+    pub const HCCHAR0: u32 = 0x500; pub const HCINT0: u32 = 0x508; pub const HCINTMSK0: u32 = 0x50c;
+    pub const HCTSIZ0: u32 = 0x510; pub const HCDMA0: u32 = 0x514;
     pub const DCFG: u32 = 0x800; pub const DCTL: u32 = 0x804; pub const DSTS: u32 = 0x808; pub const DIEPMSK: u32 = 0x810;
     pub const DOEPMSK: u32 = 0x814; pub const DAINT: u32 = 0x818; pub const DAINTMSK: u32 = 0x81c; pub const DIEPEMPMSK: u32 = 0x834;
     pub const DEACHINT: u32 = 0x838;
@@ -129,7 +175,13 @@ pub mod gint {
     pub const OTGINT: u32 = 1 << 2; pub const SOF: u32 = 1 << 3; pub const RXFLVL: u32 = 1 << 4; pub const NPTXFEMP: u32 = 1 << 5;
     pub const GINAKEFF: u32 = 1 << 6; pub const BOUTNAKEFF: u32 = 1 << 7;
     pub const ESUSP: u32 = 1 << 10; pub const USBSUSP: u32 = 1 << 11; pub const USBRST: u32 = 1 << 12; pub const ENUMDNE: u32 = 1 << 13;
-    pub const IEPINT: u32 = 1 << 18; pub const OEPINT: u32 = 1 << 19; pub const RSTDET: u32 = 1 << 23; pub const SRQINT: u32 = 1 << 30;
+    pub const IEPINT: u32 = 1 << 18; pub const OEPINT: u32 = 1 << 19; pub const RSTDET: u32 = 1 << 23;
+    /// host mode (usb_dwc_struct.h:138,162-163,167): CURMOD, and PRTINT/HCHINT as levels over
+    /// the HPRT/HCINT interrupt bits (cleared there, not by writing GINTSTS), DISCONNINT latched
+    pub const CURMOD: u32 = 1; pub const PRTINT: u32 = 1 << 24; pub const HCHINT: u32 = 1 << 25; pub const DISCONNINT: u32 = 1 << 29;
+    /// PTXFEMP (usb_dwc_ll.h:44): periodic TX FIFO empty, the periodic twin of NPTXFEMP (ll:62)
+    pub const PTXFEMP: u32 = 1 << 26;
+    pub const SRQINT: u32 = 1 << 30;
     pub const WKUINT: u32 = 1 << 31;
     /// the latched bits software clears by writing 1: MMIS, SOF, ESUSP to EOPF, IISOIXFR to RSTDET, CIDSCHG to WKUINT
     pub const W1C: u32 = 1 << 1 | SOF | 0x3f << 10 | 0xf << 20 | 0xf << 28;
@@ -164,15 +216,279 @@ pub mod rxsts {
     pub const GLOBAL_OUT_NAK: u32 = 1; pub const RX_DATA: u32 = 2; pub const RX_COMPLETE: u32 = 3;
     pub const SETUP_DONE: u32 = 4; pub const SETUP_RX: u32 = 6;
 }
-/// One queued RxFIFO status word (slave mode): endpoint, byte count, packet status, data PID.
+/// Host GRXSTSP.PktSts: the same register (usb_dwc_struct.h:225-236: ChNum 3:0, BCnt 14:4,
+/// DPID 16:15 (0 DATA0, 2 DATA1), PktSts 20:17, FN 24:21) carries these codes in host mode
+/// (dwc2_type.h:163-169 host entries) — IN data received / IN transfer complete / data-toggle
+/// error / channel halted. They are not the device codes above (SETUP_RX/SETUP_DONE have no
+/// host meaning here, and 2/3 name IN packets, not OUT packets), so host status words are
+/// built only from this module and never raise device DOEPINT0 SETUP/STPKTRX.
+pub mod host_rxsts {
+    pub const IN_DATA: u32 = 2; pub const IN_COMPLETE: u32 = 3;
+    pub const DATA_TOGGLE_ERR: u32 = 5; pub const CHANNEL_HALTED: u32 = 7;
+}
+/// HCFG (usb_dwc_struct.h:369-380): the FS/LS clock select and support, the 32 kHz suspend
+/// enable, RESVALID, descriptor DMA, the frame-list length and the periodic schedule enable.
+pub mod hcfg {
+    pub const FSLSPCLKSEL: u32 = 3; pub const FSLS_SUPP_ONLY: u32 = 1 << 2;
+    /// read/write storage: FSLSPClkSel, FSLSSupp, ENA32KhzSusp (7), ResValid (15:8), DescDMA
+    /// (23), FRListEn (25:24), PerSchedEna (26), ModeChTimEn (31)
+    pub const RW: u32 = 0x8780_ff87;
+    pub const DESC_DMA: u32 = 1 << 23; pub const FR_LIST_EN: u32 = 3 << 24; pub const PER_SCHED_ENA: u32 = 1 << 26;
+    /// FRListEn (25:24, struct.h:369-380) frame-list length encoding
+    /// (usb_dwc_ll_hcfg_set_num_frame_list_entries, usb_dwc_ll.h:398-419): 0=8, 1=16, 2=32, 3=64 entries
+    pub const FR_LIST_SHIFT: u32 = 24;
+}
+/// Descriptor-DMA frame-list entry (one 32-bit word per (micro)frame slot in the list at
+/// HFLBADDR, struct.h:427-432; base set by usb_dwc_ll_hflbaddr_set_base_addr, ll:529-531,
+/// 512-byte aligned; length by FRListEn, ll:398-419): a host-channel bitmask — bit `ch` set
+/// schedules channel `ch` in that slot. Sourced from the frame-list writers (no entry struct
+/// exists in esp32s3/esp32p4/s2 usb_dwc_ll.h or usb_dwc_struct.h, nor in TinyUSB dwc2_type.h —
+/// machine-wide search 2026-12-13: IDF v5.5.4 tree, Arduino-ESP32 3.3.10 libs (these headers
+/// byte-identical), pico-sdk TinyUSB copies, QEMU dwc2-regs.h, ESP32-S3 TRM v1.8 ch.32; all
+/// define only HFLBADDR/FRListEn, zero entry-layout hits): IDF v5.5.4 hal/usb_dwc_hal.c
+/// schedules a periodic channel with `periodic_frame_list[index] |= 1 << chan_idx` (:383-386),
+/// unschedules with `&= ~(1 << chan_idx)` (:326-328), hcd_dwc.c zeroing the list first
+/// (:1007,1415,1566); mainline Linux dwc2_update_frame_list writes the identical
+/// `frame_list[j] |= 1 << hc_num` (drivers/usb/dwc2/hcd_ddma.c:200-234). SCHED_INFO is not an
+/// entry field — it is the per-channel HCTSIZn.XferSize[7:0] pattern
+/// (usb_dwc_ll_hctsiz_set_sched_info; S3 FS ll:824-837 ignores tokens/offset and forces 0xFF,
+/// P4 ll:859-888 computes it), and the walk does not gate on it. The earlier modelled
+/// VALID(31)/CHNL(30:27)/SCHED_INFO(26:19) entry layout is gone: no writer produced it, and
+/// an IDF/Linux-programmed list never matched it. Descriptor DMA itself is HCFG.DescDMA
+/// (usb_dwc_ll_hcfg_en_scatt_gatt_dma, ll:418-421).
+pub mod frlist {
+    /// The entry bit scheduling host channel `ch` (HAL `1 << chan_idx`, hal.c:386).
+    pub const fn chan_bit(ch: usize) -> u32 { 1 << ch }
+}
+/// Scatter/gather QTD (Queue Transfer Descriptor), 64 bits in guest DMA memory: word 0 is
+/// `buffer_status_val`, word 1 the buffer pointer (IDF v5.5.4
+/// hal/esp32p4/include/hal/usb_dwc_ll.h:120-167; the S3 copy is :112-166 and its setters
+/// :890-977, the P4 setters :941-1028). Word 0 by flavour: in_non_iso xfer_size 16:0 (17 bits),
+/// aqtd_offset 22:17, aqtd_valid 23, intr_cplt 25, eol 26, rx_status 29:28, active 31
+/// (ll:122-133); in_iso xfer_size 11:0 (12 bits), intr_cplt 25, rx_status 29:28, active 31
+/// (ll:135-142); out_non_iso xfer_size 16:0, is_setup 24, intr_cplt 25, eol 26, tx_status
+/// 29:28, active 31 (ll:144-153; ll:985 sets is_setup for a control setup packet); out_iso
+/// like in_iso with eol 26 (ll:155-163). The setters zero word 0, set xfer_size, intr_cplt+eol
+/// when halt-on-complete, then active=1 (usb_dwc_ll_qtd_set_in ll:956-966, _set_out
+/// ll:979-992); a NULL QTD is all-zero (usb_dwc_ll_qtd_set_null ll:1002-1006). On completion
+/// the core clears active and writes status + remaining xfer_size back (software reads them
+/// via usb_dwc_ll_qtd_get_status ll:1017-1028, statuses ll:941-945: 0 success, 1 packet
+/// error, 3 AHB error; NOT_EXECUTED 4 is just "active still set"). The list is 512-byte
+/// aligned (ll:30) at HCDMAn[31:9] with the current index in HCDMAn[8:3] (6 bits, 64 entries;
+/// usb_dwc_ll_hcdma_set_qtd_list_addr ll:893-906, _get_cur_qtd_idx ll:908-912) and its length
+/// NTD+1 in HCTSIZn.xfersize[15:8] (usb_dwc_ll_hctsiz_set_qtd_list_len ll:824-832;
+/// xfersize[7:0] is SCHED_INFO, ll:802,853-888). There is no per-channel QTD-mode bit in the
+/// ll or struct headers — descriptor DMA is the global HCFG.DescDMA (ll:442-444; HCFG
+/// descdma at bit 23, esp32s3 usb_dwc_struct.h:369-383) — so this model enters QTD mode on a
+/// channel whose head QTD is active (the setters' mark) and keeps the HCDMAn buffer path when
+/// it is not, which is exactly the buffer programmes the frame-list tests ran under DescDMA.
+pub mod qtd {
+    pub const XFER_MASK_NONISO: u32 = 0x1_ffff; pub const XFER_MASK_ISO: u32 = 0xfff;
+    pub const IS_SETUP: u32 = 1 << 24; pub const INTR_CPLT: u32 = 1 << 25; pub const EOL: u32 = 1 << 26;
+    pub const STATUS_SHIFT: u32 = 28; pub const STATUS_MASK: u32 = 3 << STATUS_SHIFT; pub const ACTIVE: u32 = 1 << 31;
+    pub const NTD_SHIFT: u32 = 8; pub const NTD_MASK: u32 = 0xff << NTD_SHIFT;
+    pub const LIST_BASE_MASK: u32 = !0x1ff; pub const IDX_SHIFT: u32 = 3; pub const IDX_MASK: u32 = 0x3f << IDX_SHIFT;
+    /// 512-byte list (ll:30), 8 bytes per QTD, 6-bit index (ll:902): at most 64 entries walked.
+    pub const MAX_ENTRIES: u32 = 64;
+    pub const STATUS_SUCCESS: u32 = 0; pub const STATUS_PKTERR: u32 = 1; pub const STATUS_BUFFER: u32 = 3;
+    pub const STATUS_NOT_EXECUTED: u32 = 4;
+}
+/// HFIR (struct.h:387-388): frame interval in PHY clocks (IDF's usb_dwc_ll_hfir_set_frame_interval
+/// writes 48000 at full speed, 6000 at low speed, hal/esp32s3/include/hal/usb_dwc_ll.h:453-464).
+pub const HFIR_FRINT: u32 = 0xffff; pub const HFIR_RLDCTRL: u32 = 1 << 16;
+/// HPRT, the root port (struct.h:436-449). The W1C bits are CONNDET/ENA/ENCHNG/OVRCURRCHNG
+/// (USB_DWC_LL_HPRT_W1C_MSK 0x2e, usb_dwc_ll.h:77), and CONNDET/ENCHNG/OVRCURRCHNG OR into
+/// GINTSTS.PRTINT (usb_dwc_ll.h:79-81); every ll write preserves the W1C bits by masking them
+/// out, so a written 1 is the only way to clear them (ENA written 1 disables the port,
+/// usb_dwc_ll_hprt_port_dis, usb_dwc_ll.h:643-649).
+pub mod hprt {
+    pub const CONNSTS: u32 = 1; pub const CONNDET: u32 = 1 << 1; pub const ENA: u32 = 1 << 2; pub const ENCHNG: u32 = 1 << 3;
+    pub const OVRCURRACT: u32 = 1 << 4; pub const OVRCURRCHNG: u32 = 1 << 5; pub const RES: u32 = 1 << 6; pub const SUSP: u32 = 1 << 7;
+    pub const RST: u32 = 1 << 8; pub const LNSTS_SHIFT: u32 = 9; pub const PWR: u32 = 1 << 12;
+    pub const TSTCTL_SHIFT: u32 = 13; pub const SPD_SHIFT: u32 = 17;
+    pub const W1C: u32 = 0x2e;
+    /// PrtLnSts encodings used here: SE0 under reset or suspend, J (FS/HS idle) otherwise, SE0 unpowered
+    pub const LNSTS_SE0: u32 = 0; pub const LNSTS_J: u32 = 2;
+}
+/// HCCHARn (struct.h:457-467: MPSiz 10:0, EPNum 14:11, EPDir 15, LSPDDev 17, EPType 19:18,
+/// EC 21:20, DevAddr 28:22, OddFrm 29, ChDis 30, ChEna 31). ChEna is set by software (ll:678-683)
+/// and cleared by the core on halt/complete; ChDis is a strobe whose write halts the channel
+/// (ll:688-691), taking precedence over a ChEna written in the same read-modify-write.
+/// EC[21:20] is dual-meaning: `ec` in both IDF structs (esp32p4
+/// soc/usb_dwc_struct.h:539, esp32s3 :463), named `err_multi_count` in TinyUSB's
+/// dwc2_type.h:425 ("Error (splitEn = 1) / Multi (SplitEn = 0) count", bits 20..21) and
+/// `HCCHAR_MULTICNT_MASK (0x3 << 20)` in QEMU's dwc2-regs.h:761-762. With SpltEna clear
+/// it is MultiCnt, the number of packets a periodic channel issues per (micro)frame
+/// (mainline Linux dwc2: `ec_mc = chan->multi_count` for non-split, qh maxp_mult 1..3,
+/// written to HCCHAR_MULTICNT in dwc2_hc_start_transfer{,_ddma}; 0 is reserved in the
+/// databook, and the ll hcchar_init never sets the field, esp32p4 ll:759-767, so 0 is
+/// modelled as the one-packet default). With SpltEna set the same bits are the split
+/// error count and no multi-packet budget applies. Distinct from HCTSIZn's SCHED_INFO
+/// (XferSize[7:0], the HS microframe bitmap, esp32p4 ll:859-888 tokens_per_frame
+/// patterns) and from PktCnt[28:19] (struct.h esp32p4:604-605, the transfer's total
+/// packet count, decremented per packet by `host_tsiz_dec`).
+pub mod hcchar {
+    pub const MPSIZ: u32 = 0x7ff; pub const EPNUM_SHIFT: u32 = 11; pub const EPDIR: u32 = 1 << 15;
+    pub const LSPDEV: u32 = 1 << 17; pub const EPTYPE_SHIFT: u32 = 18; pub const EC_SHIFT: u32 = 20;
+    /// EC[21:20] as MultiCnt when HCSPLTn.SpltEna is clear (see module doc); EC_SHIFT when set.
+    pub const MULTICNT_SHIFT: u32 = EC_SHIFT;
+    pub const DEVADDR_SHIFT: u32 = 22; pub const ODDFRM: u32 = 1 << 29; pub const CHDIS: u32 = 1 << 30; pub const CHENA: u32 = 1 << 31;
+    /// the stored fields (ENA sticky-set, DIS strobe): MPSiz, EPNum, EPDir, LSPDDev, EPType, EC, DevAddr, OddFrm
+    pub const RW: u32 = MPSIZ | 0xf << EPNUM_SHIFT | EPDIR | LSPDEV | 3 << EPTYPE_SHIFT | 3 << EC_SHIFT | 0x7f << DEVADDR_SHIFT | ODDFRM;
+    /// EPType field values (19:18): control, isochronous, bulk, interrupt.
+    pub const EPTYPE_CONTROL: u32 = 0; pub const EPTYPE_ISO: u32 = 1; pub const EPTYPE_BULK: u32 = 2; pub const EPTYPE_INTR: u32 = 3;
+}
+/// HCSPLTn (esp32p4 usb_dwc_struct.h:548-558, host channel +4 at :1235): PrtAddr 6:0 (the hub
+/// port), HubAddr 13:7, XactPos 15:14 (start/middle/end position bits, carried verbatim — the
+/// meanings are guest-programmed), CompSplt 16 (this activation is the complete-split),
+/// SpltEna 31 (split transaction enable). The low-speed-behind-hub select is HCCHARn.LSPDDev
+/// (bit 17, esp32p4 struct.h:537), already in `hcchar::RW`. No ll setter for HCSPLTn exists in
+/// the IDF v5.5.4 tree (grep over hal/esp32p4 and usb_dwc_hal.c: 0 hits for `hcsplt`), and the
+/// S3 struct keeps only a reserved word at +4 (:1029): fields are sourced, the SSPLIT/CSPLIT
+/// invoice around each packet in `host_sched_step` is this model's sequencing.
+pub mod hcsplt {
+    pub const PRTADDR_SHIFT: u32 = 0; pub const PRTADDR_MASK: u32 = 0x7f << PRTADDR_SHIFT;
+    pub const HUBADDR_SHIFT: u32 = 7; pub const HUBADDR_MASK: u32 = 0x7f << HUBADDR_SHIFT;
+    pub const XACTPOS_SHIFT: u32 = 14; pub const XACTPOS_MASK: u32 = 3 << XACTPOS_SHIFT;
+    pub const COMPSPLT: u32 = 1 << 16; pub const SPLTENA: u32 = 1 << 31;
+    pub const RW: u32 = PRTADDR_MASK | HUBADDR_MASK | XACTPOS_MASK | COMPSPLT | SPLTENA;
+}
+/// HCINTn (struct.h:474-487): write-1-to-clear status (usb_dwc_ll_hcint_read_and_clear_intrs
+/// writes the read value back, usb_dwc_ll.h:748-754). Raised by the scheduler and the port
+/// machine: XFERCOMPL on completion, STALL on a stalled endpoint, XACTERR when retries run
+/// out or the device vanishes, AHBERR on a DMA fault, CHHLTD whenever the channel halts.
+pub mod hcint {
+    pub const XFERCOMPL: u32 = 1; pub const CHHLTD: u32 = 1 << 1; pub const AHBERR: u32 = 1 << 2; pub const STALL: u32 = 1 << 3;
+    pub const NAK: u32 = 1 << 4; pub const ACK: u32 = 1 << 5; pub const NYET: u32 = 1 << 6; pub const XACTERR: u32 = 1 << 7;
+    pub const BBLEERR: u32 = 1 << 8; pub const FRMOVRUN: u32 = 1 << 9; pub const DATATGLERR: u32 = 1 << 10;
+    pub const BNAINTR: u32 = 1 << 11; pub const XCSXACTERR: u32 = 1 << 12; pub const DESCLSTROLL: u32 = 1 << 13;
+    pub const W1C: u32 = 0x3fff;
+}
+/// HCTSIZn (struct.h:516-519): XferSize, PktCnt at 28:19 (the device PKTCNT_SHIFT), PID at
+/// 30:29 (0 DATA0, 2 DATA1 as usb_dwc_ll_hctsiz_set_pid stores it, usb_dwc_ll.h:782-789),
+/// DoPING at 31. Field widths follow the instance's OTG_TRANS_COUNT_WIDTH /
+/// OTG_PACKET_COUNT_WIDTH (usb_dwc_cfg.h:54-55 on the S3: 16 and 7), as DxEPTSIZ does.
+pub const HCTSIZ_PID_SHIFT: u32 = 29; pub const HCTSIZ_DOPNG: u32 = 1 << 31;
+
+/// The token the host scheduler issues to the downstream device (`UsbHostPeer::token`).
+/// `Setup` is an OUT token whose data packet is the 8-byte setup packet; `Out(data1)` carries
+/// a DATA0/DATA1 data packet (`data1` set for DATA1); `In(data1)` asks for a data packet whose
+/// PID is that toggle (DATA1 first in a control data stage, `usb_dwc_ll_hctsiz_set_pid`,
+/// usb_dwc_ll.h:782-789). `SplitStart`/`SplitComplete` are the hub tokens of a split
+/// transaction (see `hcsplt`): the scheduler issues them around each data packet with the
+/// hub address, port and transaction position taken verbatim from HCSPLTn (`addr`/`ep` of
+/// the token call carry hub/port too), and the peer — in this model the hub+device combined
+/// mock behind the one `UsbHostPeer` slot — answers them like the hub's handshake. The
+/// fields are sourced (esp32p4 usb_dwc_struct.h:548-558); no ll setter for HCSPLTn exists in
+/// the IDF v5.5.4 tree, so the around-each-packet sequencing is modelled here, not ll text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pid {
+    Setup, In(bool), Out(bool),
+    /// HS bulk-OUT PING probe (no data packet): issued before an OUT data packet when
+    /// HCTSIZn.DoPING is set (usb_dwc_ll_hctsiz_set_dopng, esp32p4 usb_dwc_ll.h:844-847,
+    /// OUT only) or the previous packet drew NYET; Ack lets the data packet flow.
+    Ping,
+    SplitStart { hub: u8, port: u8, xactpos: u8 },
+    SplitComplete { hub: u8, port: u8, xactpos: u8, complete: bool },
+}
+
+/// The downstream device's answer to a token, mirroring the USB 2.0 handshake flow: `Ack`
+/// (packet taken / data returned), `Nak` (retry later), `Stall` (endpoint stalled), `None`
+/// (no response at all, as from an absent device), `Nyet` (HS device accepted the packet
+/// but cannot take the next yet — HCINT.NYET; esp32p4 usb_dwc_ll.h:837-838).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostStatus { Ack, Nak, Stall, None, Nyet }
+
+/// A downstream USB device function on the host port, at the token level: the mirror image of
+/// `UsbFunction` (the device end a host drives), for the end this core drives as host. The
+/// scheduler fills `data` before an `Out`/`Setup` token (the packet to send) and hands an
+/// empty buffer of the packet capacity before an `In` token; the returned count is the bytes
+/// placed for `In` (clamped to the buffer) and ignored for `Out`/`Setup`, whose packets are
+/// atomic. A real device function (or a test mock) implements this; the speed it runs at is
+/// given to `Dwc2::set_host_peer`.
+pub trait UsbHostPeer {
+    fn token(&mut self, pid: Pid, addr: u8, ep: u8, data: &mut [u8]) -> (HostStatus, usize);
+}
+
+/// One queued RxFIFO status word (slave mode): endpoint/channel, byte count, packet status,
+/// data PID (device: bit 15 only, 0/1 as before; host: the 2-bit DPID field, DATA1 = 2).
 #[derive(Clone, Copy, Debug)]
-struct RxStatus { ep: u8, bcnt: u16, pktsts: u32, dpid: bool }
+struct RxStatus { ep: u8, bcnt: u16, pktsts: u32, dpid: u8 }
 /// DOEPTSIZ0.STUPCNT (30:29): back-to-back SETUP packets endpoint 0 may still take.
 pub const STUPCNT_SHIFT: u32 = 29;
 pub const PKTCNT_SHIFT: u32 = 19;
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Ep { ctl: u32, int: u32, tsiz: u32, dma: u32, pid: bool }
+
+/// One host channel's registers (`char` holds the stored HCCHAR fields with CHENA sticky until
+/// a halt clears it; the scheduler snapshot below reads them at enable). Channels 0-7 share
+/// this (usb_dwc_struct.h host channel array at 0x500, 0x20 stride).
+#[derive(Clone, Copy, Default, Debug)]
+struct HostChan { char: u32, splt: u32, int: u32, intmsk: u32, tsiz: u32, dma: u32 }
+
+/// One packet attempt may fail (NAK or no answer) this many retries before the channel halts
+/// with XACTERR: the initial try plus `HOST_MAX_RETRIES` retries.
+const HOST_MAX_RETRIES: u8 = 3;
+/// MPSiz is 11 bits (HCCHAR MPSiz 10:0, struct.h:457-467), so one packet fits this stack buffer.
+const HOST_MAX_PACKET: usize = 2048;
+
+/// The host scheduler's phase within one channel activation (one ChEna rising edge to halt):
+/// the SETUP packet of a control transfer begun with HCTSIZ.PID=SETUP, its data packets, then
+/// the reverse-direction zero-length status packet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HostPhase { Setup, Data, Status }
+
+/// Outcome of one frame-list slot walk for a periodic channel (`host_frame_list_due`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FlDue { Match, Defer, Fault }
+
+/// One channel's activation snapshot, taken from its HCCHAR/HCTSIZ/HCDMA at the first scheduler
+/// step after ChEna rises (the ll programs channel then enables it, usb_dwc_ll.h:678-683; the
+/// host channel layout is struct.h:457-519). `offset`/`data_rem` count bytes moved against
+/// `dma_base`, the setup packet included for a full control activation; HCTSIZ's XferSize/
+/// PktCnt readback is decremented per packet alongside.
+#[derive(Clone, Copy, Debug)]
+struct HostSched {
+    active: bool, phase: HostPhase,
+    /// the activation began at the SETUP pid: data and status stages follow in this activation
+    control_full: bool,
+    /// SETUP with PktCnt 1: a setup-only stage, completing right after the setup packet
+    setup_only: bool,
+    devaddr: u8, ep: u8, ep_type: u32, mps: usize,
+    /// data-stage direction (from the setup packet's bmRequestType for a full control
+    /// activation, else HCCHAR.EPDir)
+    dir_in: bool,
+    dma_base: u32, offset: u32, data_rem: u32,
+    /// next data packet's toggle (HCTSIZ.PID's DATA1 for a data activation, DATA1 first after
+    /// SETUP; isochronous stays DATA0)
+    toggle: bool,
+    /// status stage direction for a full control activation
+    status_in: bool,
+    retries: u8,
+    /// descriptor-DMA QTD chain (`qtd` module): list base/index/count from HCDMAn/HCTSIZn at
+    /// the snapshot, the current QTD's word 0, buffer and bytes left in it (`qtd_rem` is
+    /// written back into word 0's xfer_size at completion), and its eol/intr_cplt bits
+    qtd: bool, qtd_base: u32, qtd_idx: u32, qtd_count: u32, qtd_word: u32, qtd_buf: u32,
+    qtd_rem: u32, qtd_off: u32, qtd_eol: bool, qtd_intr: bool,
+    /// split transaction (`hcsplt`): SpltEna snapshot and its hub/port/xactpos/compsplt bits
+    split: bool, split_hub: u8, split_port: u8, split_xactpos: u8, split_complete: bool,
+    /// HS bulk-OUT PING: HCTSIZ.DoPING snapshot, and the auto-PING armed by a NYET data
+    /// handshake for the next packet (esp32p4 usb_dwc_ll.h:837-838)
+    ping: bool, ping_next: bool,
+    /// HS periodic multi-packet budget (`hcchar` MultiCnt): packets allowed in the
+    /// current (micro)frame slot, and how many ACKed/NYET-taken packets have issued
+    /// in it; `host_sched_next` (the next-slot arming on every defer/retry/end path)
+    /// resets the count, a QTD advance inside one activation does not
+    multi: u8, multi_used: u8,
+}
+impl Default for HostSched {
+    fn default() -> Self { HostSched { active: false, phase: HostPhase::Data, control_full: false, setup_only: false,
+        devaddr: 0, ep: 0, ep_type: 0, mps: 0, dir_in: false, dma_base: 0, offset: 0, data_rem: 0, toggle: false, status_in: false, retries: 0,
+        qtd: false, qtd_base: 0, qtd_idx: 0, qtd_count: 0, qtd_word: 0, qtd_buf: 0, qtd_rem: 0, qtd_off: 0, qtd_eol: false, qtd_intr: false,
+        split: false, split_hub: 0, split_port: 0, split_xactpos: 0, split_complete: false, ping: false, ping_next: false,
+        multi: 1, multi_used: 0 } }
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Dwc2Stats {
@@ -184,6 +500,22 @@ pub struct Dwc2 {
     pub cfg: Dwc2Config,
     gotgctl: u32, gotgint: u32, gahbcfg: u32, gusbcfg: u32, grstctl: u32, gintsts: u32, gintmsk: u32,
     grxfsiz: u32, gnptxfsiz: u32, gdfifocfg: u32, dieptxf: [u32; 15], pcgcctl: u32,
+    hcfg: u32, hfir: u32, haintmsk: u32, hc: [HostChan; 8], hptxfsiz: u32, hflbaddr: u32,
+    /// host slave mode: bytes the guest wrote to DFIFO[ch] (DFIFO0 = channel 0 / the shared
+    /// NP TX FIFO port), popped packet by packet by the scheduler; counted against the
+    /// GNPTXFSIZ/HPTXFSIZ depths by each channel's EPType for GNPTXSTS/HPTXSTS
+    host_tx: [VecDeque<u8>; 8],
+    /// the downstream device on the host port (the scheduler seam's slot; the speed is sampled
+    /// at reset completion, as the PHY detects it then) and the HPRT port state; `host_peer`
+    /// is the device function tokens are issued to when one is installed (`set_host_peer`),
+    /// `host_device` alone is presence/speed only
+    host_device: Option<Speed>, host_speed: Option<Speed>, host_peer: Option<Box<dyn UsbHostPeer>>,
+    hprt_power: bool, hprt_connsts: bool, hprt_conndet: bool, hprt_prtena: bool, hprt_enchng: bool, hprt_ovrchng: bool,
+    hprt_susp: bool, hprt_res: bool, hprt_tstctl: u32,
+    host_reset_active: bool, host_reset_pending: bool, host_reset_at: u64, host_resume_at: Option<u64>, host_enabled_at: u64,
+    /// per-channel scheduler activations and when each next packet may issue (one per frame,
+    /// round-robin across channels), and the round-robin cursor
+    host_sched: [HostSched; 8], host_sched_at: [Option<u64>; 8], host_sched_rr: usize,
     dcfg: u32, dctl: u32, diepmsk: u32, doepmsk: u32, daintmsk: u32, diepempmsk: u32,
     ep_in: [Ep; 16], ep_out: [Ep; 16],
     /// slave mode: the shared RxFIFO (status words, then each packet's words padded to a word)
@@ -219,7 +551,13 @@ pub struct Dwc2 {
 impl Dwc2 {
     pub fn new(cfg: Dwc2Config) -> Self {
         let mut d = Dwc2 { cfg, gotgctl: 0, gotgint: 0, gahbcfg: 0, gusbcfg: 0, grstctl: 0, gintsts: 0, gintmsk: 0, grxfsiz: 0, gnptxfsiz: 0, gdfifocfg: 0,
-            dieptxf: [0; 15], pcgcctl: 0, dcfg: 0, dctl: 0, diepmsk: 0, doepmsk: 0, daintmsk: 0, diepempmsk: 0,
+            dieptxf: [0; 15], pcgcctl: 0, hcfg: 0, hfir: 0, haintmsk: 0, hc: [HostChan::default(); 8], hptxfsiz: 0, hflbaddr: 0,
+            host_tx: std::array::from_fn(|_| VecDeque::new()),
+            host_device: None, host_speed: None, host_peer: None, hprt_power: false, hprt_connsts: false, hprt_conndet: false,
+            hprt_prtena: false, hprt_enchng: false, hprt_ovrchng: false, hprt_susp: false, hprt_res: false, hprt_tstctl: 0,
+            host_reset_active: false, host_reset_pending: false, host_reset_at: 0, host_resume_at: None, host_enabled_at: 0,
+            host_sched: [HostSched::default(); 8], host_sched_at: [None; 8], host_sched_rr: 0,
+            dcfg: 0, dctl: 0, diepmsk: 0, doepmsk: 0, daintmsk: 0, diepempmsk: 0,
             ep_in: [Ep::default(); 16], ep_out: [Ep::default(); 16], rx_status: VecDeque::new(), rx_data: VecDeque::new(),
             tx_data: std::array::from_fn(|_| VecDeque::new()), ram: RegRam::new(), vbus: false, speed: None, sof_since: None,
             sof_ack: 0, suspended: false, setup_phase: false, setup_stash: None, pullup_seen: false, now: 0, link: None, pending: false,
@@ -256,6 +594,15 @@ impl Dwc2 {
         self.gotgctl = 0; self.gotgint = 0; self.gahbcfg = 0; self.gusbcfg &= gusbcfg::KEPT | 0xf << 10; self.gintsts = 0; self.gintmsk = 0;
         self.dcfg &= DCFG_DSPD; self.dctl &= dctl::SDIS; self.diepmsk = 0; self.doepmsk = 0; self.daintmsk = 0; self.diepempmsk = 0;
         self.ep_in = [Ep::default(); 16]; self.ep_out = [Ep::default(); 16];
+        // host window to reset values (masks at 0: the driver unmasks, usb_dwc_ll_hcintmsk_set_intr_mask,
+        // usb_dwc_ll.h:758); the plugged-in downstream device stays, like the cable and VBUS
+        self.hcfg = 0; self.hfir = 0; self.haintmsk = 0; self.hc = [HostChan::default(); 8]; self.hptxfsiz = 0; self.hflbaddr = 0;
+        for f in &mut self.host_tx { f.clear(); }
+        self.host_sched = [HostSched::default(); 8]; self.host_sched_at = [None; 8]; self.host_sched_rr = 0;
+        self.host_speed = None; self.hprt_power = false; self.hprt_connsts = false; self.hprt_conndet = false;
+        self.hprt_prtena = false; self.hprt_enchng = false; self.hprt_ovrchng = false;
+        self.hprt_susp = false; self.hprt_res = false; self.hprt_tstctl = 0;
+        self.host_reset_active = false; self.host_reset_pending = false; self.host_resume_at = None;
         self.ep_in[0].ctl = epctl::USBAEP;
         self.ep_out[0].ctl = epctl::USBAEP;
         self.rx_status.clear(); self.rx_data.clear();
@@ -298,9 +645,11 @@ impl Dwc2 {
     #[inline]
     pub fn pending(&self) -> bool { self.pending }
 
-    /// Let the link carry out what is due at the current time.
+    /// Let the link carry out what is due at the current time, and (in host DMA mode) issue
+    /// the one scheduler packet `tick` armed: both move payload through `mem`.
     pub fn run(&mut self, mem: &mut dyn DmaMemory) {
         self.pending = false;
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { self.host_sched_step(mem); }
         let Some(mut link) = self.link.take() else { return };
         link.service(self.now, self, mem);
         self.link = Some(link);
@@ -312,8 +661,23 @@ impl Dwc2 {
 
     fn frame_ticks(&self) -> u64 { self.frame }
 
-    /// GINTSTS.SOF: a (micro)frame has started since software last cleared it.
+    /// Next host (micro)frame boundary after now (HFNUM frames run from port enable).
+    fn host_next_frame_at(&self) -> u64 {
+        let f = self.frame_ticks().max(1);
+        self.host_enabled_at.saturating_add((self.now.saturating_sub(self.host_enabled_at) / f + 1) * f)
+    }
+
+    /// GINTSTS.SOF: a (micro)frame has started since software last cleared it. In host
+    /// mode the frame counter is HFNUM's (struct.h:394-400 frnum/frrem from port enable),
+    /// so SOFs are generated there too — the guest's cue for its own bInterval countdown
+    /// over periodic channels (TinyUSB handle_sof_irq's uframe_countdown).
     fn sof_due(&self) -> bool {
+        if self.gusbcfg & gusbcfg::FHMOD != 0 && self.hprt_prtena && !self.host_reset_active {
+            if self.now < self.host_enabled_at { return false; }
+            let f = self.frame_ticks().max(1);
+            let last = self.host_enabled_at + (self.now - self.host_enabled_at) / f * f;
+            return last > self.sof_ack;
+        }
         let Some(since) = self.sof_since else { return false };
         let f = self.frame_ticks().max(1);
         let last = self.now / f * f;
@@ -324,7 +688,8 @@ impl Dwc2 {
     fn bvalid(&self) -> bool { if self.gotgctl & gotgctl::BVALOEN != 0 { self.gotgctl & gotgctl::BVALOVAL != 0 } else { self.vbus } }
 
     /// D+ pulled up where the host sees it: a session, device mode, no soft disconnect, and a
-    /// PHY connecting the core to the cable.
+    /// PHY connecting the core to the cable. With FHMOD the PHY belongs to the host port
+    /// (HPRT.PrtPwr drives VBUS instead), so the device pull-up yields and reads disconnected.
     pub fn pullup(&self) -> bool { self.phy && self.bvalid() && self.gusbcfg & gusbcfg::FHMOD == 0 && self.dctl & dctl::SDIS == 0 }
 
     /// Connect the core to the cable's PHY or take it away. Without one the host sees no pull-up,
@@ -333,6 +698,7 @@ impl Dwc2 {
         if on == self.phy { return; }
         self.phy = on;
         self.notify_pullup();
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { self.host_port_sync(); }
     }
 
     fn notify_pullup(&mut self) {
@@ -340,6 +706,776 @@ impl Dwc2 {
         if p == self.pullup_seen { return; }
         let now = self.now;
         if let Some(l) = &mut self.link { self.pullup_seen = p; l.device_pullup(now, p); }
+    }
+
+    // ---- host mode (GUSBCFG.FHMOD set; every entry below is gated on it, so device mode pays
+    // one bit test): the root-port state machine, host channel 0, and the channel-0 token
+    // scheduler (`host_sched_step`, DMA mode) issuing tokens to the `UsbHostPeer` in
+    // `host_peer` (a speed-only `host_device` leaves tokens unanswered).
+
+    /// `ms` in `cfg.hz` ticks, at least 1 (the reset/resume widths the port machine holds).
+    fn host_ms_ticks(&self, ms: u64) -> u64 { ((self.cfg.hz as u128 * ms as u128 / 1000) as u64).max(1) }
+    /// Bus-reset width: TDRSTR, 50 ms from a root port (USB 2.0 §7.1.7.5; `UsbTiming`'s
+    /// `reset_ns` default in link.rs is the same 50 ms).
+    fn host_reset_ticks(&self) -> u64 { self.host_ms_ticks(50) }
+    /// Resume signaling width: TDRSMDN, 20 ms (USB 2.0 §7.1.7.7; link.rs `resume_ns`).
+    fn host_resume_ticks(&self) -> u64 { self.host_ms_ticks(20) }
+
+    /// Plug (or unplug) the downstream device on the root port, presence and speed only: no
+    /// token function hangs on the port, so the scheduler's tokens go unanswered. Connect is
+    /// only detected with host mode forced, the PHY routed to this core and HPRT.PrtPwr set,
+    /// as on the wire.
+    pub fn set_host_device(&mut self, dev: Option<Speed>) {
+        self.host_peer = None;
+        self.host_device = dev;
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { self.host_port_sync(); }
+    }
+    /// The downstream device currently plugged in, if any.
+    pub fn host_device(&self) -> Option<Speed> { self.host_device }
+    /// Plug a downstream device function (`UsbHostPeer`) in on the root port at `speed`: the
+    /// token slot of the host scheduler, and the presence the port machine connects to (it
+    /// replaces any earlier peer). The speed stands until `set_host_device`/`set_host_peer`
+    /// replaces the device.
+    pub fn set_host_peer(&mut self, peer: Box<dyn UsbHostPeer>, speed: Speed) {
+        self.host_peer = Some(peer);
+        self.host_device = Some(speed);
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { self.host_port_sync(); }
+    }
+    /// A downstream device function is installed on the port (tokens have somewhere to go).
+    pub fn has_host_peer(&self) -> bool { self.host_peer.is_some() }
+
+    /// PrtConnSts follows power & presence; a rising edge latches PrtConnDet, a falling edge
+    /// latches GINTSTS.DisconnInt, disables the port (PrtEnChng) and halts every channel — the
+    /// timeout-shaped status a vanished device gets, never a completion.
+    fn host_port_sync(&mut self) {
+        let conn = self.gusbcfg & gusbcfg::FHMOD != 0 && self.phy && self.hprt_power && self.host_device.is_some();
+        if conn == self.hprt_connsts { return; }
+        self.hprt_connsts = conn;
+        if conn { self.hprt_conndet = true; return; }
+        self.gintsts |= gint::DISCONNINT;
+        if self.hprt_prtena { self.hprt_prtena = false; self.hprt_enchng = true; }
+        self.hprt_susp = false; self.hprt_res = false; self.host_resume_at = None; self.host_speed = None;
+        for ch in 0..reg::NUM_HOST_CHAN {
+            self.host_sched[ch] = HostSched::default(); self.host_sched_at[ch] = None;
+            if self.hc[ch].char & hcchar::CHENA != 0 { self.hc[ch].char &= !hcchar::CHENA; self.hc[ch].int |= hcint::CHHLTD | hcint::XACTERR; }
+        }
+    }
+
+    /// A bus reset whose minimum width has elapsed and whose deassert is written or fallen due:
+    /// with a device connected the port enables at its speed (PrtSpd: high 0, full 1, low 2 —
+    /// `usb_dwc_speed_t`, IDF v5.5.4 hal/include/hal/usb_dwc_types.h:27-29; no low-speed device
+    /// exists in `Speed`), with none it simply ends.
+    fn complete_host_reset(&mut self) {
+        self.host_reset_active = false; self.host_reset_pending = false;
+        self.hprt_susp = false; self.hprt_res = false; self.host_resume_at = None;
+        if self.hprt_connsts {
+            if let Some(spd) = self.host_device {
+                self.hprt_prtena = true; self.hprt_enchng = true;
+                self.host_speed = Some(spd); self.host_enabled_at = self.now; self.sof_ack = self.now;
+                self.set_speed(Some(spd));
+            }
+        }
+    }
+
+    /// HPRT readback: RO status composed from the port state, RW bits as stored.
+    fn hprt(&self) -> u32 {
+        let lnsts = if self.hprt_power && self.hprt_connsts && !self.host_reset_active && !self.hprt_susp { hprt::LNSTS_J } else { hprt::LNSTS_SE0 };
+        let spd = if self.hprt_prtena { match self.host_speed { Some(Speed::High) => 0, Some(Speed::Full) | None => 1 } } else { 0 };
+        (self.hprt_connsts as u32) | (self.hprt_conndet as u32) << 1 | (self.hprt_prtena as u32) << 2 | (self.hprt_enchng as u32) << 3
+            | (self.hprt_ovrchng as u32) << 5 | (self.hprt_res as u32) << 6 | (self.hprt_susp as u32) << 7
+            | (self.host_reset_active as u32) << 8 | lnsts << hprt::LNSTS_SHIFT | (self.hprt_power as u32) << 12
+            | self.hprt_tstctl << hprt::TSTCTL_SHIFT | (spd & 3) << hprt::SPD_SHIFT
+    }
+
+    /// HPRT write, as the ll read-modify-writes present it (usb_dwc_ll.h:562-671): W1C bits clear
+    /// on a written 1, RW bits (Pwr/Res/Susp/Rst/TstCtl) take the written level. The reset level
+    /// is held for at least the bus-reset width: deasserting early leaves PrtRst reading 1 until
+    /// the width elapses (`host_tick` completes it), deasserting late completes at the write.
+    fn write_hprt(&mut self, v: u32) {
+        if v & hprt::CONNDET != 0 { self.hprt_conndet = false; }
+        if v & hprt::ENCHNG != 0 { self.hprt_enchng = false; }
+        if v & hprt::OVRCURRCHNG != 0 { self.hprt_ovrchng = false; }
+        if v & hprt::ENA != 0 && self.hprt_prtena {
+            self.hprt_prtena = false; self.hprt_enchng = true; self.hprt_susp = false; self.hprt_res = false;
+            self.host_resume_at = None; self.host_speed = None;
+        }
+        self.hprt_tstctl = (v >> hprt::TSTCTL_SHIFT) & 0xf;
+        if v & hprt::RST != 0 {
+            if !self.host_reset_active {
+                self.host_reset_active = true; self.host_reset_at = self.now;
+                self.hprt_prtena = false; self.host_speed = None; self.hprt_susp = false; self.hprt_res = false; self.host_resume_at = None;
+            }
+            self.host_reset_pending = false;
+        } else if self.host_reset_active {
+            if self.now >= self.host_reset_at.saturating_add(self.host_reset_ticks()) { self.complete_host_reset(); } else { self.host_reset_pending = true; }
+        }
+        self.hprt_susp = v & hprt::SUSP != 0 && !self.host_reset_active;
+        if v & hprt::RES != 0 && !self.hprt_res {
+            // resume signaling: K for the resume width, suspend dropped; the core clears PrtRes
+            self.hprt_res = true; self.hprt_susp = false; self.host_resume_at = Some(self.now.saturating_add(self.host_resume_ticks()));
+        } else if v & hprt::RES == 0 { self.hprt_res = false; self.host_resume_at = None; }
+        self.hprt_power = v & hprt::PWR != 0;
+        if !self.hprt_power {
+            if self.hprt_prtena { self.hprt_enchng = true; }
+            self.hprt_prtena = false; self.hprt_susp = false; self.hprt_res = false; self.host_resume_at = None;
+            self.host_reset_active = false; self.host_reset_pending = false; self.host_speed = None;
+        }
+        self.host_port_sync();
+    }
+
+    /// HCCHARn write (usb_dwc_struct.h:457-467): stored fields take the written value, ChEna is
+    /// sticky-set-only (the ll enables with a bitfield set, usb_dwc_ll.h:678-683), and a ChDis
+    /// write halts the channel (ll:688-691) — ChEna cleared, CHHLTD raised — whatever ChEna the
+    /// same write carried.
+    fn write_hcchar(&mut self, ch: usize, v: u32) {
+        let old = self.hc[ch].char;
+        let mut c = (old & !hcchar::RW) | (v & hcchar::RW);
+        if v & hcchar::CHENA != 0 || old & hcchar::CHENA != 0 { c |= hcchar::CHENA; }
+        self.hc[ch].char = c;
+        // a rising ChEna starts a fresh scheduler activation, due at the next tick
+        if old & hcchar::CHENA == 0 && v & hcchar::CHENA != 0 { self.host_sched[ch] = HostSched::default(); self.host_sched_at[ch] = Some(self.now); }
+        if v & hcchar::CHDIS != 0 { self.hc[ch].char &= !hcchar::CHENA; self.hc[ch].int |= hcint::CHHLTD; self.host_sched[ch] = HostSched::default(); self.host_sched_at[ch] = None; }
+    }
+
+    /// HCTSIZn's stored mask for this instance (see `hctsiz`): guest values masked, never panic.
+    fn hctsiz_mask(&self) -> u32 { self.xfer_mask(1) | (self.pkt_mask(1, false) << PKTCNT_SHIFT) | 3 << HCTSIZ_PID_SHIFT | HCTSIZ_DOPNG }
+
+    /// Decode a host channel register offset (0x500 + 0x20 n, field at +0/+4/+8/+0xc/+0x10/+0x14,
+    /// usb_dwc_struct.h host channel array): `Some((channel, field offset))`, else `None` so
+    /// the remaining reserved slots keep their RAM storage.
+    fn host_chan_reg(off: u32) -> Option<(usize, u32)> {
+        if !(reg::HC0..reg::HC0 + reg::NUM_HOST_CHAN as u32 * reg::HC_STRIDE).contains(&off) { return None; }
+        let rel = off - reg::HC0;
+        Some(((rel / reg::HC_STRIDE) as usize, rel % reg::HC_STRIDE))
+    }
+
+    /// HAINT: each channel's summary bit (HCINTn & HCINTMSKn non-empty), as the databook ORs channels.
+    fn haint(&self) -> u32 {
+        let mut v = 0;
+        for (ch, c) in self.hc.iter().enumerate() { if c.int & c.intmsk != 0 { v |= 1 << ch; } }
+        v
+    }
+
+    /// HFNUM: frames since the port enabled, and ticks left in the current frame (tick-domain
+    /// FrRem; periodic scheduling is the deferred scheduler's business, not readback's).
+    fn hfnum(&self) -> u32 {
+        if !self.hprt_prtena || self.hprt_susp || self.host_reset_active { return 0; }
+        let f = self.frame_ticks().max(1);
+        let e = self.now.saturating_sub(self.host_enabled_at);
+        ((e / f) & 0xffff) as u32 | ((f - e % f).min(0xffff) as u32) << 16
+    }
+
+    /// The host machine's next absolute deadline (reset-width completion, resume end).
+    fn host_deadline(&self) -> Option<u64> {
+        let rst = (self.host_reset_pending && self.host_reset_active).then(|| self.host_reset_at.saturating_add(self.host_reset_ticks()));
+        match (rst, self.host_resume_at) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+    }
+
+    /// One host tick: connect edges, a due reset completion, a finished resume signal.
+    fn host_tick(&mut self) {
+        self.host_port_sync();
+        if self.host_reset_pending && self.host_reset_active && self.now >= self.host_reset_at.saturating_add(self.host_reset_ticks()) { self.complete_host_reset(); }
+        if let Some(at) = self.host_resume_at { if self.now >= at { self.hprt_res = false; self.host_resume_at = None; } }
+        // a due scheduler packet arms `run` (the DMA-memory seam): `tick` has no memory, so
+        // the packet itself issues there, one per armed tick
+        if (0..reg::NUM_HOST_CHAN).any(|ch| self.host_sched_due(ch)) { self.pending = true; }
+    }
+
+    // ---- host scheduler, channels 0-7: one packet per armed tick, round-robin over the
+    // enabled channels, paced one packet per channel per (micro)frame. DMA mode moves
+    // payload through HCDMAn; slave mode (GAHBCFG.DMAEN clear) pops OUT/SETUP packets from
+    // the guest's DFIFO[ch] staging (DFIFO0 for channel 0, the shared NP TX FIFO port, also
+    // the fallback NP source) and pushes IN packets into the shared RX FIFO behind host
+    // GRXSTSP words (`host_rxsts`). Seams, named: split transactions and HS bulk-OUT PING
+    // (HCTSIZ.DoPING) are not modelled; a data
+    // activation (PID DATA0/DATA1) runs its packets with no status stage, a SETUP activation
+    // (control endpoint 0 only, on any channel) runs setup+data+status whole (a SETUP
+    // programmed with PktCnt 1 completes as a setup-only stage).
+    //
+    // Slave-mode host datapath: `rxsts` carries only the device GRXSTSP codes (used only
+    // when FHMOD is clear; `pop_rx_status` raises DOEPINT0 SETUP/STPKTRX for those alone),
+    // host status words come from `host_rxsts`, DFIFO writes under FHMOD stage per host
+    // channel (`host_tx[ch]`) instead of per device IN endpoint, and GNPTXSTS/HPTXSTS
+    // report the staged FIFO/queue space (`gnptxsts_host`/`hptxsts_host`). Device-mode
+    // FIFO behaviour is unchanged: every host branch above is gated on FHMOD.
+
+    // Periodic scheduling assessment: modelled here is the buffer-DMA/slave path —
+    // PerSchedEna + OddFrm/HFNUM parity (`host_periodic_ready`), one packet per channel
+    // per (micro)frame, host SOFs from HFNUM for a guest bInterval countdown — plus, when
+    // HCFG.DescDMA is set (usb_dwc_ll_hcfg_en_scatt_gatt_dma, usb_dwc_ll.h:418-421) and
+    // HFLBADDR is non-zero, the descriptor-DMA frame-list walk (`host_frame_list_due`):
+    // FRListEn (struct.h:377; usb_dwc_ll_hcfg_set_num_frame_list_entries, ll:398-419:
+    // 8/16/32/64 entries) sizes the list in memory at HFLBADDR (struct.h:427-432;
+    // usb_dwc_ll_hflbaddr_set_base_addr, ll:529-531, 512-byte aligned, masked here), each
+    // entry's channel bitmask per `frlist` above; the slot for the current HFNUM
+    // gates periodic channels (the OddFrm parity is superseded in this mode, PerSchedEna
+    // still applies), non-periodic channels run as before. Within a due slot, a
+    // high-speed periodic channel with HCCHAR MultiCnt > 1 (no split; see `hcchar`)
+    // issues up to that many packets before the next slot is armed: the frame-list
+    // walk (or the OddFrm parity, unflipped until the slot's last attempt) still
+    // gates the slot, MPS/QTD boundaries and per-packet toggle progression apply
+    // per packet inside it, and the budget resets at every next-slot arming
+    // (`host_sched_next`). At full speed the budget is 1 whatever EC holds: the FS
+    // SCHED_INFO setter ignores tokens_per_frame and forces 0xFF (esp32s3
+    // usb_dwc_ll.h:824-837; hal.c:388-403 "For FS endpoints sched_info is always
+    // 0xFF"), and a FS endpoint's maxp_mult is 1. The three seams that were
+    // deferred here are sourced from the IDF v5.5.4 tree on the build machine (the headers
+    // are not in this repo tree; paths are ~/esp-idf-v5.5.4/...):
+    // - QTD scatter/gather: struct + setters in hal/esp32p4/include/hal/usb_dwc_ll.h:120-167,
+    //   941-1028 (S3 copy ll:112-166, 890-977); walked by `host_qtd_complete` below when the
+    //   head QTD at HCDMAn is active (no per-channel mode bit exists — see `qtd` module).
+    // - Split transactions: HCSPLTn fields in soc/esp32p4/include/soc/usb_dwc_struct.h:
+    //   548-558 (the S3 struct has only a reserved word at +4, :1028-1036, S3 is FS-only);
+    //   no ll setter exists in the IDF tree (grep hcsplt over hal/esp32p4 + usb_dwc_hal.c:
+    //   0 hits), so SSPLIT/CSPLIT sequencing around each packet is this model's, flagged as
+    //   such at `Pid::SplitStart`.
+    // - HS bulk-OUT PING: usb_dwc_ll_hctsiz_set_dopng, hal/esp32p4 usb_dwc_ll.h:834-848
+    //   (dopng = enable && !epdir; NYET in scatter/gather auto-enables PING, the application
+    //   disables it for the next transfer; the S3 setter is a no-op, ll:817-819, FS only).
+    //
+    /// Host slave (FIFO) mode: FHMOD forced and DMAEN clear. Device slave mode is the same
+    /// DMAEN bit without FHMOD; the two datapaths dispatch on FHMOD at DFIFO/RX-status time.
+    fn host_slave(&self) -> bool { self.gusbcfg & gusbcfg::FHMOD != 0 && self.slave_mode() }
+    /// Channel `ch` is periodic by its live HCCHAR EPType (isochronous/interrupt,
+    /// struct.h HCCHAR eptype 19:18): its TX staging counts against the periodic FIFO.
+    fn host_is_periodic(&self, ch: usize) -> bool {
+        let t = (self.hc[ch].char >> hcchar::EPTYPE_SHIFT) & 3;
+        t == hcchar::EPTYPE_ISO || t == hcchar::EPTYPE_INTR
+    }
+    /// Request-queue depth of the NP/periodic TX queue (GHWCFG2 NPTxQDepth 23:22 /
+    /// PTxQDepth 25:24, dwc2_type.h dwc2_ghwcfg2_t: 0 = 2, 1 = 4, 2 = 8).
+    fn host_queue_depth(&self, periodic: bool) -> u32 {
+        let bits = if periodic { (self.cfg.ghwcfg[1] >> 24) & 3 } else { (self.cfg.ghwcfg[1] >> 22) & 3 };
+        match bits { 0 => 2, 1 => 4, _ => 8 }
+    }
+    /// Bytes staged in DFIFO windows of channels of one class (NP or periodic) at once.
+    fn host_tx_staged(&self, periodic: bool) -> usize {
+        let mut n = 0;
+        for ch in 0..reg::NUM_HOST_CHAN { if self.host_is_periodic(ch) == periodic { n += self.host_tx[ch].len(); } }
+        n
+    }
+    fn host_tx_empty(&self, periodic: bool) -> bool { self.host_tx_staged(periodic) == 0 }
+    /// Free words of the NP (GNPTXFSIZ depth, struct.h:246-252) or periodic (HPTXFSIZ depth,
+    /// struct.h:351-357) TX FIFO: depth less the staged whole words.
+    fn host_tx_free_words(&self, periodic: bool) -> u32 {
+        let depth = if periodic { (self.hptxfsiz >> 16) & 0xffff } else { (self.gnptxfsiz >> 16) & 0xffff };
+        depth.saturating_sub(self.host_tx_staged(periodic).div_ceil(4) as u32)
+    }
+    /// Queue space left: depth less one request entry per enabled channel of the class
+    /// (the entry an IN token or an OUT packet occupies in this model); QTop reads 0 idle.
+    fn host_req_avail(&self, periodic: bool) -> u32 {
+        let mut used = 0;
+        for ch in 0..reg::NUM_HOST_CHAN { if self.host_is_periodic(ch) == periodic && self.hc[ch].char & hcchar::CHENA != 0 { used += 1; } }
+        self.host_queue_depth(periodic).saturating_sub(used)
+    }
+    /// GNPTXSTS (struct.h:254-262) in host slave mode: NP FIFO space + NP queue space.
+    fn gnptxsts_host(&self) -> u32 { self.host_tx_free_words(false) | self.host_req_avail(false) << 16 }
+    /// HPTXSTS (struct.h:402-409, 0x410) in host slave mode: periodic FIFO + queue space
+    /// (usb_dwc_ll_hptxsts_get_ptxq_space_avail / usb_dwc_ll_ptxsts_get_ptxf_space_avail,
+    /// usb_dwc_ll.h:487-494).
+    fn hptxsts_host(&self) -> u32 { self.host_tx_free_words(true) | self.host_req_avail(true) << 16 }
+    /// Copy the next `len` staged bytes for channel `ch` without consuming them (a NAKed
+    /// packet stays queued for its retry, as a DMA buffer does). False when the packet is
+    /// not fully staged yet: the scheduler defers a frame rather than issuing a short or
+    /// fabricated packet. Source order: the channel's own DFIFO window, then (non-periodic
+    /// only) DFIFO0's shared NP staging.
+    fn host_fifo_peek(&self, ch: usize, periodic: bool, len: usize, buf: &mut [u8]) -> bool {
+        let src = if self.host_tx[ch].len() >= len { Some(ch) }
+            else if !periodic && ch != 0 && !self.host_is_periodic(0) && self.host_tx[0].len() >= len { Some(0) } else { None };
+        let Some(src) = src else { return false };
+        for (i, slot) in buf[..len].iter_mut().enumerate() { *slot = self.host_tx[src][i]; }
+        true
+    }
+    /// Consume one ACKed packet from the staging `host_fifo_peek` read, pad bytes of its
+    /// last word included (DFIFO writes are whole words, as in device slave TX).
+    fn host_fifo_drain(&mut self, ch: usize, len: usize) {
+        if len == 0 { return; }
+        let src = if self.host_tx[ch].len() >= len { ch } else { 0 };
+        let n = len.min(self.host_tx[src].len());
+        self.host_tx[src].drain(..n).count();
+        let pad = (4 - len % 4) % 4;
+        let keep = pad.min(self.host_tx[src].len());
+        self.host_tx[src].drain(..keep).count();
+    }
+    /// Push one IN packet's host RX status (+ a complete status at a stage/transfer end):
+    /// IN_DATA with the packet's bytes (padded by `push_rx` as the FIFO stores them), then
+    /// IN_COMPLETE with BCnt 0. A zero-length packet carries no IN_DATA word.
+    fn host_push_in(&mut self, ch: usize, data: &[u8], toggle: bool, complete: bool) {
+        let dpid = if toggle { 2 } else { 0 }; // DPID field (struct.h:225-236): DATA1 = 2
+        if !data.is_empty() { self.push_rx(ch as u8, data.len() as u16, host_rxsts::IN_DATA, dpid, data); }
+        if complete { self.push_rx(ch as u8, 0, host_rxsts::IN_COMPLETE, dpid, &[]); }
+    }
+
+    /// Base enable for channel `ch`, time and schedule aside: FHMOD, port enabled and not
+    /// suspended or resetting, ChEna set and ChDis clear (HCCHARn/HCTSIZn/HCDMAn layout,
+    /// usb_dwc_struct.h:457-519; channel enable/disable sequencing usb_dwc_ll.h:678-691).
+    fn host_chan_enabled(&self, ch: usize) -> bool {
+        self.gusbcfg & gusbcfg::FHMOD != 0 && self.hprt_prtena && !self.hprt_susp && !self.host_reset_active
+            && self.hc[ch].char & hcchar::CHENA != 0 && self.hc[ch].char & hcchar::CHDIS == 0
+    }
+    /// Periodic frame gate (usb_dwc_struct.h:369-383 HCFG perschedena/frlisten; HCCHAR
+    /// OddFrm; HFNUM frnum struct.h:394-400): a periodic channel issues only while
+    /// HCFG.PerSchedEna (usb_dwc_ll_hcfg_en_perio_sched, usb_dwc_ll.h:383-386) is set and —
+    /// in buffer-DMA/slave mode — the frame counter's parity matches HCCHAR.OddFrm
+    /// (usb_dwc_ll_hcchar_set_odd_frame / _set_even_frame, ll:693-700). In descriptor-DMA
+    /// frame-list mode (`host_frame_list_active`) the frame-list slot is the gate instead
+    /// (`host_frame_list_due`, checked with DMA memory in `host_sched_step`); the parity
+    /// check is superseded there, not duplicated (a slot recurs at one parity only, so
+    /// applying both would deadlock a channel scheduled every Nth frame). Non-periodic
+    /// channels always pass. The core flips OddFrm after each periodic attempt that
+    /// ends its slot (`host_sched_step`; a MultiCnt channel's intra-slot packets leave
+    /// it unflipped, so this parity still matches the current (micro)frame for them),
+    /// so successive packets land in successive (micro)frames at the
+    /// one-packet-per-frame pace `host_sched_next` sets (MultiCnt: up to that many
+    /// packets in the slot first, see `hcchar`).
+    fn host_periodic_ready(&self, ch: usize) -> bool {
+        if !self.host_is_periodic(ch) { return true; }
+        if self.hcfg & hcfg::PER_SCHED_ENA == 0 { return false; }
+        if self.host_frame_list_active() { return true; }
+        ((self.hfnum() & 1) != 0) == (self.hc[ch].char & hcchar::ODDFRM != 0)
+    }
+    /// Frame-list walk active: descriptor DMA on (HCFG.DescDMA, ll:418-421) with a
+    /// programmed base (HFLBADDR, struct.h:427-432). FRListEn always encodes a length
+    /// (ll:398-419), so it needs no separate enable; with DescDMA clear the list is never
+    /// walked and buffer-DMA periodic scheduling (OddFrm parity above) applies, as before.
+    fn host_frame_list_active(&self) -> bool { self.hcfg & hcfg::DESC_DMA != 0 && self.hflbaddr != 0 }
+    /// Frame-list length in entries (FRListEn, ll:398-419: 0=8, 1=16, 2=32, 3=64); the
+    /// walk is capped at this count, the index wrapping modulo it.
+    fn host_frame_list_count(&self) -> u32 {
+        match (self.hcfg >> hcfg::FR_LIST_SHIFT) & 3 { 0 => 8, 1 => 16, 2 => 32, _ => 64 }
+    }
+    /// The current frame's slot: HFNUM frnum (struct.h:394-400) modulo the list length
+    /// (FS frames and HS microframes alike in this model, HFNUM counting each).
+    fn host_frame_list_index(&self) -> u32 { (self.hfnum() & 0xffff) % self.host_frame_list_count() }
+    /// Walk the current frame-list slot for periodic channel `ch` (DescDMA + HFLBADDR
+    /// active, see `host_frame_list_active`): read the 32-bit entry at the 512-byte-masked
+    /// HFLBADDR (ll:529-531) plus `index` words through the DMA seam — never a guest-pointer
+    /// dereference, so an unmapped base is a DMA fault, not a panic. `Match` when the entry
+    /// has channel `ch`'s bit set (`frlist` channel-bitmask layout, hal.c:383-386); `Defer`
+    /// when the slot is empty or names only other channels (the caller retries next frame);
+    /// `Fault` when the entry read faults — `ch` is halted at once with AHBERR|CHHLTD
+    /// (`host_dma_fault`, HCINT struct.h:474-487) and counted in `stats.dma_faults`.
+    fn host_frame_list_due(&mut self, mem: &mut dyn DmaMemory, ch: usize) -> FlDue {
+        let addr = (self.hflbaddr & !0x1ff).wrapping_add(self.host_frame_list_index() * 4);
+        let mut b = [0u8; 4];
+        if mem.read(addr, &mut b).is_err() { self.host_dma_fault(ch); return FlDue::Fault; }
+        let e = u32::from_le_bytes(b);
+        if e & frlist::chan_bit(ch) != 0 { FlDue::Match } else { FlDue::Defer }
+    }
+    /// Channel `ch` may issue a packet now, time aside: base enable plus the periodic
+    /// frame gate. Both datapaths are modelled, so GAHBCFG.DMAEN no longer gates
+    /// readiness; it selects the payload source instead (see `host_sched_step`).
+    fn host_ready(&self, ch: usize) -> bool { self.host_chan_enabled(ch) && self.host_periodic_ready(ch) }
+    fn host_sched_due(&self, ch: usize) -> bool { self.host_ready(ch) && self.host_sched_at[ch].is_none_or(|at| self.now >= at) }
+    /// Halt channel `ch` with `bits` (CHHLTD always): ChEna cleared, scheduler activation ended.
+    fn host_channel_halt(&mut self, ch: usize, bits: u32) {
+        self.hc[ch].int |= bits | hcint::CHHLTD;
+        self.hc[ch].char &= !hcchar::CHENA;
+        self.host_sched[ch] = HostSched::default(); self.host_sched_at[ch] = None;
+    }
+    fn host_dma_fault(&mut self, ch: usize) { self.stats.dma_faults += 1; self.host_channel_halt(ch, hcint::AHBERR); }
+    /// HCTSIZn's XferSize/PktCnt fields (instance counter widths, as `hctsiz_mask`).
+    fn host_tsiz_fields(&self, ch: usize) -> (u32, u32) {
+        (self.hc[ch].tsiz & self.xfer_mask(1), self.hc[ch].tsiz >> PKTCNT_SHIFT & self.pkt_mask(1, false))
+    }
+    /// Decrement XferSize by `bytes` and PktCnt by one (saturating, masked); returns PktCnt left.
+    fn host_tsiz_dec(&mut self, ch: usize, bytes: u32) -> u32 {
+        let (x, p) = self.host_tsiz_fields(ch);
+        let (x, p) = (x.saturating_sub(bytes), p.saturating_sub(1));
+        self.hc[ch].tsiz = (self.hc[ch].tsiz & !(self.xfer_mask(1) | self.pkt_mask(1, false) << PKTCNT_SHIFT))
+            | (x & self.xfer_mask(1)) | (p & self.pkt_mask(1, false)) << PKTCNT_SHIFT;
+        p
+    }
+    /// Bounded retry after a Nak/no-answer token (data, SSPLIT or CSPLIT): NAK is reported in
+    /// HCINT, the activation retries next frame and halts XACTERR past `HOST_MAX_RETRIES`
+    /// (the current QTD, if any, is written back PKTERR first). Always returns: the caller
+    /// ends its step here (deferred or halted).
+    fn host_token_retry(&mut self, mem: &mut dyn DmaMemory, ch: usize, status: HostStatus, qtd_mode: bool) {
+        if status == HostStatus::Nak { self.hc[ch].int |= hcint::NAK; self.stats.naks += 1; }
+        if status == HostStatus::Nyet { self.hc[ch].int |= hcint::NYET; }
+        let r = self.host_sched[ch].retries + 1;
+        self.host_sched[ch].retries = r;
+        if r > HOST_MAX_RETRIES {
+            if qtd_mode { self.host_qtd_writeback(mem, ch, qtd::STATUS_PKTERR); }
+            self.host_channel_halt(ch, hcint::XACTERR); return;
+        }
+        self.host_sched_next(ch);
+    }
+    /// Issue one token to the installed peer; no peer installed answers `None` (no response).
+    fn host_peer_token(&mut self, pid: Pid, addr: u8, ep: u8, data: &mut [u8]) -> (HostStatus, usize) {
+        let Some(mut peer) = self.host_peer.take() else { return (HostStatus::None, 0) };
+        let r = peer.token(pid, addr, ep, data);
+        self.host_peer = Some(peer);
+        r
+    }
+    /// One QTD at `base + idx*8` through the DMA seam: (word 0, buffer pointer). The address
+    /// arithmetic wraps and the seam bounds-checks, so a wild list base is an Err, never a
+    /// panic on a guest pointer (`qtd` module layouts).
+    fn host_qtd_read(mem: &mut dyn DmaMemory, base: u32, idx: u32) -> Result<(u32, u32), ()> {
+        let mut b = [0u8; 8];
+        mem.read(base.wrapping_add(idx.wrapping_mul(8)), &mut b).map_err(|_| ())?;
+        Ok((u32::from_le_bytes(b[..4].try_into().unwrap()), u32::from_le_bytes(b[4..].try_into().unwrap())))
+    }
+    /// QTD word 0's xfer_size mask for this endpoint type (12 bits areochronous, else 17,
+    /// usb_dwc_ll.h:122-163).
+    fn host_qtd_xfer_mask(ep_type: u32) -> u32 { if ep_type == hcchar::EPTYPE_ISO { qtd::XFER_MASK_ISO } else { qtd::XFER_MASK_NONISO } }
+    /// Write back the current QTD: active cleared (ll:1020-1024 read it as NOT_EXECUTED while
+    /// set), status code and the bytes remaining in word 0's xfer_size, every other programmed
+    /// bit (intr_cplt/eol/is_setup/aqtd) preserved. Best-effort: a faulting writeback address
+    /// was read fault-free moments ago, and the caller halts AHBERR on the fault that matters.
+    fn host_qtd_writeback(&mut self, mem: &mut dyn DmaMemory, ch: usize, status_code: u32) {
+        let s = self.host_sched[ch];
+        let mask = Self::host_qtd_xfer_mask(s.ep_type);
+        let word = (s.qtd_word & !(qtd::ACTIVE | qtd::STATUS_MASK | mask))
+            | (s.qtd_rem & mask) | (status_code & 3) << qtd::STATUS_SHIFT;
+        let _ = mem.write(s.qtd_base.wrapping_add(s.qtd_idx.wrapping_mul(8)), &word.to_le_bytes());
+    }
+    /// Finish the current QTD successfully (writeback `STATUS_SUCCESS`): halt the channel
+    /// XFERCOMPL when its eol bit is set (ll:961-964 "halt the channel at this qtd"), when
+    /// the NTD count is exhausted, or when the next entry is NULL/inactive (the all-zero
+    /// null QTD, ll:1002-1006, terminates the chain here); otherwise load the next QTD —
+    /// a read fault halts AHBERR — and mirror its index into HCDMAn[8:3] (ll:901-902,908-911).
+    /// Returns true when the channel halted (the caller returns without arming a packet).
+    fn host_qtd_complete(&mut self, mem: &mut dyn DmaMemory, ch: usize) -> bool {
+        self.host_qtd_writeback(mem, ch, qtd::STATUS_SUCCESS);
+        let s = self.host_sched[ch];
+        if s.qtd_intr { self.hc[ch].int |= hcint::XFERCOMPL; } // intr_cplt: interrupt at this QTD (ll:961-963)
+        if s.qtd_eol || s.qtd_idx + 1 >= s.qtd_count { self.host_channel_halt(ch, hcint::XFERCOMPL); return true; }
+        let (word, buf) = match Self::host_qtd_read(mem, s.qtd_base, s.qtd_idx + 1) {
+            Ok(v) => v, Err(()) => { self.host_dma_fault(ch); return true; }
+        };
+        if word & qtd::ACTIVE == 0 { self.host_channel_halt(ch, hcint::XFERCOMPL); return true; }
+        let mask = Self::host_qtd_xfer_mask(s.ep_type);
+        let sc = &mut self.host_sched[ch];
+        sc.qtd_idx += 1; sc.qtd_word = word; sc.qtd_buf = buf;
+        sc.qtd_rem = word & mask; sc.qtd_off = 0; sc.data_rem = sc.qtd_rem;
+        sc.qtd_eol = word & qtd::EOL != 0; sc.qtd_intr = word & qtd::INTR_CPLT != 0;
+        sc.phase = if word & qtd::IS_SETUP != 0 && !sc.dir_in && sc.ep_type == hcchar::EPTYPE_CONTROL { HostPhase::Setup } else { HostPhase::Data };
+        self.hc[ch].dma = (self.hc[ch].dma & qtd::LIST_BASE_MASK) | (sc.qtd_idx & 0x3f) << qtd::IDX_SHIFT;
+        false
+    }
+    /// Snapshot one activation from HCCHARn/HCTSIZn/HCDMAn; false when it halted at once
+    /// (MPSiz 0 cannot move a packet, or a SETUP PID outside control EP0 — SETUP is a control
+    /// EP0 token only, usb_dwc_ll_hctsiz_set_pid, usb_dwc_ll.h:782-789, and the hardware
+    /// defines no SETUP packet for bulk/interrupt channels, so none is faked). In descriptor
+    /// DMA (`HCFG.DescDMA`, ll:442-444) with DMA mode on, an active head QTD at the HCDMAn
+    /// list address (base masked to 512 bytes, index [8:3], ll:893-906) selects the QTD
+    /// chain instead: its is_setup bit (OUT control only) or the channel direction picks the
+    /// first phase, its xfer_size the first QTD's byte count, and NTD+1 (capped at the
+    /// 64-entry list, ll:30,824-832) the chain length; a faulting head read halts AHBERR.
+    /// An inactive head keeps the buffer path below byte-for-byte (see the `qtd` module).
+    fn host_sched_snapshot(&mut self, ch: usize, mem: &mut dyn DmaMemory) -> bool {
+        let (c, t) = (self.hc[ch].char, self.hc[ch].tsiz);
+        let (xfer, pkt) = self.host_tsiz_fields(ch);
+        let pidf = t >> HCTSIZ_PID_SHIFT & 3;
+        let ep_type = (c >> hcchar::EPTYPE_SHIFT) & 3;
+        let ep = ((c >> hcchar::EPNUM_SHIFT) & 0xf) as u8;
+        let setup = pidf == 3 && ep_type == hcchar::EPTYPE_CONTROL && ep == 0;
+        let mps = (c & hcchar::MPSIZ) as usize;
+        let dir_in = c & hcchar::EPDIR != 0;
+        let sp = self.hc[ch].splt;
+        let (split, split_hub, split_port, split_xactpos, split_complete) = (
+            sp & hcsplt::SPLTENA != 0, ((sp >> hcsplt::HUBADDR_SHIFT) & 0x7f) as u8,
+            ((sp >> hcsplt::PRTADDR_SHIFT) & 0x7f) as u8, ((sp >> hcsplt::XACTPOS_SHIFT) & 3) as u8,
+            sp & hcsplt::COMPSPLT != 0);
+        // MultiCnt budget for this activation (`hcchar`): HS periodic only, and only
+        // with no split (split re-reads EC as its error count). EC 0 (databook-reserved,
+        // the value the ll hcchar_init leaves) and 1 both mean one packet per slot, as
+        // before; FS ignores the field (see the periodic assessment above).
+        let ec = ((c >> hcchar::MULTICNT_SHIFT) & 3) as u8;
+        let multi = if (ep_type == hcchar::EPTYPE_ISO || ep_type == hcchar::EPTYPE_INTR)
+            && !split && self.host_speed == Some(Speed::High) && ec > 1 { ec } else { 1 };
+        if self.hcfg & hcfg::DESC_DMA != 0 && !self.host_slave() {
+            let (base, idx) = (self.hc[ch].dma & qtd::LIST_BASE_MASK, (self.hc[ch].dma >> qtd::IDX_SHIFT) & 0x3f);
+            match Self::host_qtd_read(mem, base, idx) {
+                Err(()) => { self.host_dma_fault(ch); return false; }
+                Ok((word, buf)) if word & qtd::ACTIVE != 0 => {
+                    let rem = word & Self::host_qtd_xfer_mask(ep_type);
+                    let qsetup = word & qtd::IS_SETUP != 0 && !dir_in && ep_type == hcchar::EPTYPE_CONTROL;
+                    self.host_sched[ch] = HostSched { active: true, phase: if qsetup { HostPhase::Setup } else { HostPhase::Data },
+                        control_full: false, setup_only: false,
+                        devaddr: ((c >> hcchar::DEVADDR_SHIFT) & 0x7f) as u8, ep,
+                        ep_type, mps, dir_in, dma_base: self.hc[ch].dma, offset: 0, data_rem: rem,
+                        toggle: pidf == 2, status_in: !dir_in, retries: 0,
+                        qtd: true, qtd_base: base, qtd_idx: idx,
+                        qtd_count: (((t >> qtd::NTD_SHIFT) & 0xff) + 1).min(qtd::MAX_ENTRIES),
+                        qtd_word: word, qtd_buf: buf, qtd_rem: rem, qtd_off: 0,
+                        qtd_eol: word & qtd::EOL != 0, qtd_intr: word & qtd::INTR_CPLT != 0,
+                        split, split_hub, split_port, split_xactpos, split_complete,
+                        ping: t & HCTSIZ_DOPNG != 0, ping_next: false, multi, multi_used: 0 };
+                    if mps == 0 { self.host_channel_halt(ch, hcint::XACTERR); return false; }
+                    return true;
+                }
+                Ok(_) => {}
+            }
+        }
+        self.host_sched[ch] = HostSched { active: true, phase: if setup { HostPhase::Setup } else { HostPhase::Data },
+            control_full: setup, setup_only: setup && pkt == 1,
+            devaddr: ((c >> hcchar::DEVADDR_SHIFT) & 0x7f) as u8, ep,
+            ep_type, mps, dir_in, dma_base: self.hc[ch].dma, offset: 0, data_rem: xfer,
+            toggle: pidf == 2, status_in: c & hcchar::EPDIR == 0, retries: 0,
+            split, split_hub, split_port, split_xactpos, split_complete,
+            ping: t & HCTSIZ_DOPNG != 0, ping_next: false, multi, multi_used: 0,
+            ..HostSched::default() };
+        if mps == 0 || (pidf == 3 && !setup) { self.host_channel_halt(ch, hcint::XACTERR); return false; }
+        true
+    }
+    /// Arm channel `ch`'s next packet one (micro)frame out (NAK retries wait a frame, as on the wire).
+    /// This is the next-slot arming every defer/retry/end path takes, so it also resets
+    /// the MultiCnt budget count for the slot being entered.
+    fn host_sched_next(&mut self, ch: usize) {
+        self.host_sched[ch].multi_used = 0;
+        self.host_sched_at[ch] = Some(self.now.saturating_add(self.frame_ticks().max(1)));
+    }
+
+    /// One scheduler packet: the armed step of `tick`, executed here because only `run`
+    /// carries DMA memory (device endpoints move theirs the same way, `token_in`/`token_out`).
+    /// SETUP reads its 8 bytes from HCDMAn (DMA mode) or DFIFO staging (slave mode) and the
+    /// data stage follows the setup packet's bmRequestType/wLength in the same activation;
+    /// IN packets fill the DMA buffer at `offset` or land in the RX FIFO behind host GRXSTSP
+    /// words, OUT packets drain the buffer or the DFIFO staging, next packet's toggle flips
+    /// after each (control data starts DATA1). Channels are picked round-robin from the due
+    /// set (one packet per step, as before for the single-channel case); in descriptor-DMA
+    /// frame-list mode a due periodic channel first walks its frame slot (`host_frame_list_due`).
+    /// A QTD activation (snapshot took an active head QTD, `qtd` module) moves each packet
+    /// in/out of the current QTD's own buffer instead, writes the QTD back at its end and
+    /// advances the chain (`host_qtd_complete`); HCTSIZn is not decremented there.
+    /// One step issues one packet; a HS periodic MultiCnt channel whose slot budget
+    /// is not yet spent re-arms at `now` instead of next slot (see the tail below),
+    /// so its next packet is the next step in the same (micro)frame.
+    fn host_sched_step(&mut self, mem: &mut dyn DmaMemory) {
+        let start = self.host_sched_rr % reg::NUM_HOST_CHAN;
+        // frame-list mode: a due periodic channel runs only in its frame slot (walked here,
+        // the one place with DMA memory); a slot mismatch defers it one frame and offers
+        // this step to the next due channel, a walk fault halts it AHBERR and ends the step
+        let mut picked = None;
+        for i in 0..reg::NUM_HOST_CHAN {
+            let c = (start + i) % reg::NUM_HOST_CHAN;
+            if !self.host_sched_due(c) { continue; }
+            if self.host_is_periodic(c) && self.host_frame_list_active() {
+                match self.host_frame_list_due(mem, c) {
+                    FlDue::Match => { picked = Some(c); break; }
+                    FlDue::Defer => { self.host_sched_next(c); continue; }
+                    FlDue::Fault => { self.host_sched_rr = c + 1; return; }
+                }
+            }
+            picked = Some(c); break;
+        }
+        let Some(ch) = picked else { return };
+        self.host_sched_rr = ch + 1;
+        if !self.host_sched[ch].active && !self.host_sched_snapshot(ch, mem) { return; }
+        let s = self.host_sched[ch];
+        let slave = self.host_slave();
+        let periodic = s.ep_type == hcchar::EPTYPE_ISO || s.ep_type == hcchar::EPTYPE_INTR;
+        let mut buf = [0u8; HOST_MAX_PACKET];
+        let (pid, packet_len) = match s.phase {
+            HostPhase::Setup => {
+                if slave {
+                    if !self.host_fifo_peek(ch, periodic, 8, &mut buf) { self.host_sched_next(ch); return; }
+                } else if s.qtd {
+                    if mem.read(s.qtd_buf.wrapping_add(s.qtd_off), &mut buf[..8]).is_err() { self.host_qtd_writeback(mem, ch, qtd::STATUS_BUFFER); self.host_dma_fault(ch); return; }
+                } else if mem.read(s.dma_base.wrapping_add(s.offset), &mut buf[..8]).is_err() { self.host_dma_fault(ch); return; }
+                (Pid::Setup, 8usize)
+            }
+            HostPhase::Data if s.dir_in => (Pid::In(s.toggle), s.mps.min((if s.qtd { s.qtd_rem } else { s.data_rem }) as usize)),
+            HostPhase::Data => {
+                let n = s.mps.min((if s.qtd { s.qtd_rem } else { s.data_rem }) as usize);
+                if slave {
+                    if !self.host_fifo_peek(ch, periodic, n, &mut buf) { self.host_sched_next(ch); return; }
+                } else if s.qtd {
+                    if n > 0 && mem.read(s.qtd_buf.wrapping_add(s.qtd_off), &mut buf[..n]).is_err() { self.host_qtd_writeback(mem, ch, qtd::STATUS_BUFFER); self.host_dma_fault(ch); return; }
+                } else if n > 0 && mem.read(s.dma_base.wrapping_add(s.offset), &mut buf[..n]).is_err() { self.host_dma_fault(ch); return; }
+                (Pid::Out(s.toggle), n)
+            }
+            HostPhase::Status if s.status_in => (Pid::In(true), 0usize),
+            HostPhase::Status => (Pid::Out(true), 0usize),
+        };
+        // split transaction (`hcsplt`): SSPLIT to the hub wraps the data packet, CSPLIT
+        // after it (below) — the packet's bookkeeping (offset/toggle/QTD advance) applies
+        // only once both hub handshakes Ack, so a failed CSPLIT retries the whole packet
+        if s.split {
+            let spid = Pid::SplitStart { hub: s.split_hub, port: s.split_port, xactpos: s.split_xactpos };
+            let (st, _) = self.host_peer_token(spid, s.split_hub, s.split_port, &mut []);
+            match st {
+                HostStatus::Ack => {}
+                HostStatus::Stall => {
+                    self.stats.stalls += 1;
+                    if s.qtd { self.host_qtd_writeback(mem, ch, qtd::STATUS_PKTERR); }
+                    self.host_channel_halt(ch, hcint::STALL); return;
+                }
+                HostStatus::Nak | HostStatus::None | HostStatus::Nyet => { self.host_token_retry(mem, ch, st, s.qtd); return; }
+            }
+        }
+        // HS bulk-OUT PING (esp32p4 usb_dwc_ll.h:834-848: dopng = enable && !epdir, OUT
+        // only; the S3 setter is a no-op for FS, ll:817-819): a Ping token precedes the
+        // data packet when DoPING is programmed or the last packet drew NYET, at high
+        // speed on the enabled port snapshot. Ack lets the data flow below; Nak/Nyet/
+        // no-answer retry the Ping bounded (`host_token_retry`), never the data packet.
+        if !s.split && !s.dir_in && s.phase == HostPhase::Data && s.ep_type == hcchar::EPTYPE_BULK
+            && self.host_speed == Some(Speed::High) && (s.ping || s.ping_next) {
+            let (pst, _) = self.host_peer_token(Pid::Ping, s.devaddr, s.ep, &mut []);
+            match pst {
+                HostStatus::Ack => { self.host_sched[ch].ping_next = false; }
+                HostStatus::Stall => {
+                    self.stats.stalls += 1;
+                    if s.qtd { self.host_qtd_writeback(mem, ch, qtd::STATUS_PKTERR); }
+                    self.host_channel_halt(ch, hcint::STALL); return;
+                }
+                HostStatus::Nak | HostStatus::None | HostStatus::Nyet => { self.host_token_retry(mem, ch, pst, s.qtd); return; }
+            }
+        }
+        let (status, ret) = self.host_peer_token(pid, s.devaddr, s.ep, &mut buf[..packet_len]);
+        // The core toggles OddFrm after each periodic transaction attempt that ends
+        // its slot, so the next packet's frame parity is the next (micro)frame's
+        // (see `host_periodic_ready`). A MultiCnt channel's intra-slot packets
+        // (Ack/Nyet-taken, budget left) leave OddFrm unflipped: parity still matches
+        // this (micro)frame, and the flip lands with the slot-final attempt, a
+        // retry (Nak/no-answer re-arms next slot in `host_token_retry`) or a Stall.
+        let slot_final = s.multi_used + 1 >= s.multi || !matches!(status, HostStatus::Ack | HostStatus::Nyet);
+        if periodic && slot_final { self.hc[ch].char ^= hcchar::ODDFRM; }
+        match status {
+            HostStatus::Stall => {
+                self.stats.stalls += 1;
+                if self.log { eprintln!("[usb_otg] host ch{} {:?} ep{} STALL", ch, pid, s.ep); }
+                if s.qtd { self.host_qtd_writeback(mem, ch, qtd::STATUS_PKTERR); }
+                self.host_channel_halt(ch, hcint::STALL);
+                return;
+            }
+            HostStatus::Nak | HostStatus::None => { self.host_token_retry(mem, ch, status, s.qtd); return; }
+            HostStatus::Nyet => {
+                // HS data NYET (ll:837): the packet was taken (bookkeeping below applies
+                // as on Ack) but the device cannot take the next yet — PING is enabled
+                // for it; HCINT.NYET records the handshake
+                self.hc[ch].int |= hcint::NYET;
+                if matches!(pid, Pid::Out(_)) { self.host_sched[ch].ping_next = true; }
+            }
+            HostStatus::Ack => {}
+        }
+        if s.split {
+            let cpid = Pid::SplitComplete { hub: s.split_hub, port: s.split_port, xactpos: s.split_xactpos, complete: s.split_complete };
+            let (cst, _) = self.host_peer_token(cpid, s.split_hub, s.split_port, &mut []);
+            match cst {
+                HostStatus::Ack => {}
+                HostStatus::Stall => {
+                    self.stats.stalls += 1;
+                    if s.qtd { self.host_qtd_writeback(mem, ch, qtd::STATUS_PKTERR); }
+                    self.host_channel_halt(ch, hcint::STALL); return;
+                }
+                HostStatus::Nak | HostStatus::None | HostStatus::Nyet => { self.host_token_retry(mem, ch, cst, s.qtd); return; }
+            }
+        }
+        self.host_sched[ch].retries = 0;
+        // the packet is taken (Ack, or Nyet-as-taken above; a failed CSPLIT returned
+        // on its retry path): count it against this slot's MultiCnt budget
+        if periodic { self.host_sched[ch].multi_used += 1; }
+        match s.phase {
+            HostPhase::Setup if s.qtd => {
+                // a setup QTD (ll:979-992): its 8 bytes are the whole QTD; the following
+                // QTDs carry the data/status stages the software queued, toggle DATA1 first
+                // for the data stage (as the buffer control path does), HCTSIZ untouched —
+                // in descriptor DMA its xfersize field holds NTD/SCHED_INFO, not a byte count
+                self.stats.packets_out += 1; self.stats.bytes_out += 8;
+                self.host_sched[ch].qtd_rem = 0; self.host_sched[ch].toggle = true;
+                if self.host_qtd_complete(mem, ch) { return; }
+            }
+            HostPhase::Setup => {
+                self.host_tsiz_dec(ch, 8);
+                if slave { self.host_fifo_drain(ch, 8); }
+                self.stats.packets_out += 1; self.stats.bytes_out += 8;
+                let wlen = u32::from(u16::from_le_bytes([buf[6], buf[7]]));
+                let dir_in = buf[0] & 0x80 != 0;
+                let setup_only = self.host_sched[ch].setup_only;
+                let sc = &mut self.host_sched[ch];
+                sc.offset += 8; sc.dir_in = dir_in; sc.data_rem = wlen; sc.toggle = true; sc.status_in = !dir_in;
+                sc.phase = if wlen == 0 { HostPhase::Status } else { HostPhase::Data };
+                if setup_only { self.host_channel_halt(ch, hcint::XFERCOMPL); return; }
+            }
+            HostPhase::Data if s.qtd && s.dir_in => {
+                // scatter: this packet lands in the current QTD's buffer at its offset; the
+                // QTD ends when its bytes are spent or the device answers short (a short
+                // packet against a multi-packet QTD, whose xfer_size software promises as a
+                // multiple of MPS, ll:953), then the chain advances (`host_qtd_complete`)
+                let n = ret.min(packet_len);
+                if n > 0 && mem.write(s.qtd_buf.wrapping_add(s.qtd_off), &buf[..n]).is_err() {
+                    self.host_qtd_writeback(mem, ch, qtd::STATUS_BUFFER); self.host_dma_fault(ch); return;
+                }
+                self.stats.packets_in += 1; self.stats.bytes_in += n as u64;
+                let done = {
+                    let sc = &mut self.host_sched[ch];
+                    sc.qtd_off += n as u32; sc.qtd_rem = sc.qtd_rem.saturating_sub(n as u32); sc.data_rem = sc.qtd_rem;
+                    if sc.ep_type != hcchar::EPTYPE_ISO { sc.toggle = !sc.toggle; }
+                    sc.qtd_rem == 0 || n < packet_len
+                };
+                if done && self.host_qtd_complete(mem, ch) { return; }
+            }
+            HostPhase::Data if s.dir_in => {
+                let n = ret.min(packet_len);
+                if !slave && n > 0 && mem.write(s.dma_base.wrapping_add(s.offset), &buf[..n]).is_err() { self.host_dma_fault(ch); return; }
+                let pkt_left = self.host_tsiz_dec(ch, n as u32);
+                self.stats.packets_in += 1; self.stats.bytes_in += n as u64;
+                let done = {
+                    let sc = &mut self.host_sched[ch];
+                    sc.offset += n as u32; sc.data_rem = sc.data_rem.saturating_sub(n as u32);
+                    if sc.ep_type != hcchar::EPTYPE_ISO { sc.toggle = !sc.toggle; }
+                    sc.data_rem == 0 || pkt_left == 0 || (n < s.mps && sc.ep_type != hcchar::EPTYPE_ISO)
+                };
+                // slave IN: the packet lands behind a host IN_DATA word, and a stage or
+                // transfer end adds IN_COMPLETE (the status stage then follows, if any)
+                if slave { self.host_push_in(ch, &buf[..n], s.toggle, done); }
+                if done {
+                    if self.host_sched[ch].control_full { self.host_sched[ch].phase = HostPhase::Status; }
+                    else { self.host_channel_halt(ch, hcint::XFERCOMPL); return; }
+                }
+            }
+            HostPhase::Data if s.qtd => {
+                // gather: this packet came out of the current QTD's buffer at its offset
+                // (a zero-length QTD sends exactly one ZLP packet, ll:952), toggle flips
+                // per packet across the chain; spent QTDs advance the chain
+                self.stats.packets_out += 1; self.stats.bytes_out += packet_len as u64;
+                let done = {
+                    let sc = &mut self.host_sched[ch];
+                    sc.qtd_off += packet_len as u32; sc.qtd_rem = sc.qtd_rem.saturating_sub(packet_len as u32); sc.data_rem = sc.qtd_rem;
+                    if sc.ep_type != hcchar::EPTYPE_ISO { sc.toggle = !sc.toggle; }
+                    sc.qtd_rem == 0
+                };
+                if done && self.host_qtd_complete(mem, ch) { return; }
+            }
+            HostPhase::Data => {
+                let pkt_left = self.host_tsiz_dec(ch, packet_len as u32);
+                if slave { self.host_fifo_drain(ch, packet_len); }
+                self.stats.packets_out += 1; self.stats.bytes_out += packet_len as u64;
+                let done = {
+                    let sc = &mut self.host_sched[ch];
+                    sc.offset += packet_len as u32; sc.data_rem = sc.data_rem.saturating_sub(packet_len as u32);
+                    if sc.ep_type != hcchar::EPTYPE_ISO { sc.toggle = !sc.toggle; }
+                    // a bulk OUT whose count still has a packet left after XferSize sends its ZLP
+                    let zlp = !sc.control_full && sc.ep_type == hcchar::EPTYPE_BULK && sc.data_rem == 0 && pkt_left > 0;
+                    if sc.control_full { sc.data_rem == 0 } else { !zlp && (sc.data_rem == 0 || pkt_left == 0) }
+                };
+                if done {
+                    if self.host_sched[ch].control_full { self.host_sched[ch].phase = HostPhase::Status; }
+                    else { self.host_channel_halt(ch, hcint::XFERCOMPL); return; }
+                }
+            }
+            HostPhase::Status => {
+                self.host_tsiz_dec(ch, 0);
+                match pid { Pid::In(_) => self.stats.packets_in += 1, _ => self.stats.packets_out += 1 }
+                // a slave status IN completes the transfer in the RX FIFO (BCnt 0, DATA1)
+                if slave && matches!(pid, Pid::In(_)) { self.host_push_in(ch, &[], true, true); }
+                self.host_channel_halt(ch, hcint::XFERCOMPL);
+                return;
+            }
+        }
+        if self.log { eprintln!("[usb_otg] host ch{} {:?} addr{} ep{} {:?}", ch, pid, s.devaddr, s.ep, status); }
+        // MultiCnt budget left in this slot (and the activation is still running —
+        // halted paths returned above): re-arm at once so the next packet issues in
+        // the same (micro)frame, through the same pick/frame-list walk as any other
+        // step; the slot-final packet takes the usual next-slot arming (and resets
+        // the budget count there). Control phases never get here with multi > 1
+        // (snapshot sets 1 off periodic types), so this is data packets only.
+        let sc = &self.host_sched[ch];
+        if periodic && sc.active && sc.multi_used < sc.multi { self.host_sched_at[ch] = Some(self.now); }
+        else { self.host_sched_next(ch); }
     }
 
     /// Max packet size; both control endpoints take DIEPCTL0's (64, 32, 16 or 8 bytes).
@@ -385,21 +1521,26 @@ impl Dwc2 {
 
     /// Queue one RxFIFO status word and its packet bytes (padded to whole words, as the FIFO
     /// stores them; the driver reads ceil(bcnt/4) words and discards the pad).
-    fn push_rx(&mut self, ep: u8, bcnt: u16, pktsts: u32, dpid: bool, data: &[u8]) {
+    fn push_rx(&mut self, ep: u8, bcnt: u16, pktsts: u32, dpid: u8, data: &[u8]) {
         self.rx_status.push_back(RxStatus { ep, bcnt, pktsts, dpid });
         self.rx_data.extend(data.iter().copied());
         for _ in data.len()..data.len().div_ceil(4) * 4 { self.rx_data.push_back(0); }
     }
+    /// GRXSTSP word (struct.h:225-236): EP/ChNum 3:0, BCnt 14:4, DPID 16:15, PktSts 20:17,
+    /// frame number 24:21 (device SOFN low bits; host HFNUM low bits under FHMOD).
     fn rx_word(&self, s: &RxStatus) -> u32 {
-        let frame = self.dsts() >> 8 & 0xf;
-        u32::from(s.ep) | u32::from(s.bcnt) << 4 | u32::from(s.dpid) << 15 | s.pktsts << 17 | frame << 21
+        let frame = if self.gusbcfg & gusbcfg::FHMOD != 0 { self.hfnum() & 0xf } else { self.dsts() >> 8 & 0xf };
+        u32::from(s.ep & 15) | (u32::from(s.bcnt) & 0x7ff) << 4 | u32::from(s.dpid & 3) << 15 | (s.pktsts & 15) << 17 | frame << 21
     }
     /// GRXSTSP: pop the status word. Popping SETUP_DONE raises DOEPINT0's SETUP (and STPKTRX,
-    /// which the slave driver clears with it); popping SETUP_RX raises STPKTRX.
+    /// which the slave driver clears with it); popping SETUP_RX raises STPKTRX. Host words
+    /// never raise those (FHMOD gate): host codes are `host_rxsts`, not the device codes.
     fn pop_rx_status(&mut self) -> u32 {
         let Some(s) = self.rx_status.pop_front() else { return 0 };
-        if s.pktsts == rxsts::SETUP_DONE { self.ep_out[0].int |= epint::SETUP | epint::STPKTRX; }
-        if s.pktsts == rxsts::SETUP_RX { self.ep_out[0].int |= epint::STPKTRX; }
+        if self.gusbcfg & gusbcfg::FHMOD == 0 {
+            if s.pktsts == rxsts::SETUP_DONE { self.ep_out[0].int |= epint::SETUP | epint::STPKTRX; }
+            if s.pktsts == rxsts::SETUP_RX { self.ep_out[0].int |= epint::STPKTRX; }
+        }
         self.rx_word(&s)
     }
 
@@ -426,6 +1567,17 @@ impl Dwc2 {
         if d >> 16 != 0 { v |= gint::OEPINT; }
         if self.sof_due() { v |= gint::SOF; }
         if self.slave_mode() && !self.rx_status.is_empty() { v |= gint::RXFLVL; }
+        // host slave TX FIFO empty levels (struct.h GINTSTS nptxfemp/ptxfemp; ll:44,62):
+        // the guest's cue to stage the next OUT packet into DFIFO
+        if self.host_slave() {
+            if self.host_tx_empty(false) { v |= gint::NPTXFEMP; }
+            if self.host_tx_empty(true) { v |= gint::PTXFEMP; }
+        }
+        // host levels: CURMOD from FHMOD, PRTINT over HPRT's interrupt bits, HCHINT over
+        // HAINT & HAINTMSK over all channels; DISCONNINT is latched in `gintsts` above
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { v |= gint::CURMOD; }
+        if self.hprt_conndet || self.hprt_enchng || self.hprt_ovrchng { v |= gint::PRTINT; }
+        if self.haint() & self.haintmsk != 0 { v |= gint::HCHINT; }
         v
     }
 
@@ -492,11 +1644,16 @@ impl Dwc2 {
             self.grstctl = 0;
         }
         // The flushes finish at once; TxFNum reads back. Slave-mode FIFO contents go with them:
-        // TxFNum is the FIFO (endpoint) number, 0x10 all of them (dfifo_flush_tx).
+        // TxFNum is the FIFO (endpoint) number, 0x10 all of them (dfifo_flush_tx). Under FHMOD
+        // it selects the host FIFOs instead (usb_dwc_ll_grstctl_flush_nptx_fifo txfnum 0,
+        // usb_dwc_ll.h:241-246; flush_ptx_fifo txfnum 1, ll:251-256).
         if v & grstctl::RXFFLSH != 0 { self.rx_status.clear(); self.rx_data.clear(); }
         if v & grstctl::TXFFLSH != 0 {
             let n = (v & grstctl::TXFNUM) >> 6;
-            if n == 0x10 { for f in &mut self.tx_data { f.clear(); } }
+            if self.host_slave() {
+                let class = |d: &Dwc2, ch: usize| n == 0x10 || (n == 0 && !d.host_is_periodic(ch)) || (n == 1 && d.host_is_periodic(ch));
+                for ch in 0..reg::NUM_HOST_CHAN { if class(self, ch) { self.host_tx[ch].clear(); } }
+            } else if n == 0x10 { for f in &mut self.tx_data { f.clear(); } }
             else if (n as usize) < 16 { self.tx_data[n as usize].clear(); }
         }
         self.grstctl = (self.grstctl & (grstctl::CSRST | grstctl::CSRSTDONE)) | (v & grstctl::TXFNUM) | grstctl::AHBIDL;
@@ -541,7 +1698,7 @@ impl Dwc2 {
         if !self.setup_phase { return true; }
         if self.slave_mode() {
             self.setup_phase = false;
-            self.push_rx(0, 0, rxsts::SETUP_DONE, true, &[]);
+            self.push_rx(0, 0, rxsts::SETUP_DONE, 1, &[]);
             return true;
         }
         if let Some(pkt) = self.setup_stash {
@@ -610,7 +1767,7 @@ impl UsbFunction for Dwc2 {
             let o = &mut self.ep_out[0];
             let cnt = o.tsiz >> STUPCNT_SHIFT & 3;
             if cnt > 0 { o.tsiz = (o.tsiz & !(3 << STUPCNT_SHIFT)) | (cnt - 1) << STUPCNT_SHIFT; }
-            self.push_rx(0, 8, rxsts::SETUP_RX, true, &pkt);
+            self.push_rx(0, 8, rxsts::SETUP_RX, 1, &pkt);
             if self.log { eprintln!("[usb_otg] SETUP {:02x?} (slave RxFIFO)", pkt); }
             return;
         }
@@ -715,7 +1872,7 @@ impl UsbFunction for Dwc2 {
                 return Handshake::Nak;
             }
             let len = data.len().min(xfer as usize);
-            self.push_rx(n as u8, data.len() as u16, rxsts::RX_DATA, data1, data);
+            self.push_rx(n as u8, data.len() as u16, rxsts::RX_DATA, data1 as u8, data);
             let x = &mut self.ep_out[n];
             if data.len() > len { x.int |= epint::BBLEERR; }
             if x.ctl & epctl::EPTYP != epctl::EPTYP_ISO { x.pid = !x.pid; }
@@ -724,7 +1881,7 @@ impl UsbFunction for Dwc2 {
             let done = pkt == 1 || data.len() < mps;
             if done {
                 let x = &mut self.ep_out[n]; x.int |= epint::XFRC; x.ctl = (x.ctl & !epctl::EPENA) | epctl::NAKSTS;
-                self.push_rx(n as u8, 0, rxsts::RX_COMPLETE, true, &[]);
+                self.push_rx(n as u8, 0, rxsts::RX_COMPLETE, 1, &[]);
             }
             self.stats.packets_out += 1;
             self.stats.bytes_out += len as u64;
@@ -782,6 +1939,19 @@ impl Device for Dwc2 {
                 _ => 0,
             };
         }
+        // host channels 0-7 (usb_dwc_struct.h host channel array, 0x500 + 0x20 n): the six
+        // modelled fields come from per-channel state; reserved slots keep RAM storage
+        if let Some((ch, f)) = Self::host_chan_reg(off) {
+            return match f {
+                0x00 => self.hc[ch].char,
+                0x04 => self.hc[ch].splt,
+                0x08 => self.hc[ch].int,
+                0x0c => self.hc[ch].intmsk,
+                0x10 => self.hc[ch].tsiz,
+                0x14 => self.hc[ch].dma,
+                _ => self.ram.read(off),
+            };
+        }
         match off {
             GOTGCTL => (self.gotgctl & gotgctl::RW) | gotgctl::CIDSTS | (self.bvalid() as u32) << 19
                 | if self.gotgctl & gotgctl::AVALOEN != 0 && self.gotgctl & gotgctl::AVALOVAL != 0 { gotgctl::ASVLD } else { 0 },
@@ -796,8 +1966,13 @@ impl Device for Dwc2 {
             GRXSTSP => self.pop_rx_status(),
             GRXFSIZ => self.grxfsiz,
             GNPTXFSIZ => self.gnptxfsiz,
-            // non-periodic TX queue: four free entries; slave mode counts EP0 FIFO's free words
-            GNPTXSTS => 4 << 16 | if self.slave_mode() { self.tx_free_words(0) & 0xffff } else { self.gnptxfsiz >> 16 },
+            // non-periodic TX queue: four free entries; device slave mode counts EP0 FIFO's
+            // free words; host slave mode counts the staged NP FIFO/queue space
+            GNPTXSTS => if self.host_slave() { self.gnptxsts_host() } else { 4 << 16 | if self.slave_mode() { self.tx_free_words(0) & 0xffff } else { self.gnptxfsiz >> 16 } },
+            HPTXFSIZ => self.hptxfsiz,
+            // periodic TX FIFO/queue status (struct.h:402-409): computed in host slave mode,
+            // plain RAM storage otherwise (as before, device/DMA behaviour unchanged)
+            HPTXSTS => if self.host_slave() { self.hptxsts_host() } else { self.ram.read(off) },
             GSNPSID => self.cfg.gsnpsid,
             0x044..=0x050 => self.cfg.ghwcfg[((off - GHWCFG1) / 4) as usize],
             GDFIFOCFG => self.gdfifocfg,
@@ -811,6 +1986,13 @@ impl Device for Dwc2 {
             DAINTMSK => self.daintmsk,
             DIEPEMPMSK => self.diepempmsk,
             DEACHINT => 0,
+            HCFG => self.hcfg,
+            HFIR => self.hfir,
+            HFNUM => self.hfnum(),
+            HFLBADDR => self.hflbaddr,
+            HAINT => self.haint(),
+            HAINTMSK => self.haintmsk,
+            HPRT => self.hprt(),
             PCGCCTL => self.pcgcctl,
             _ => self.ram.read(off),
         }
@@ -821,8 +2003,15 @@ impl Device for Dwc2 {
         if self.held { return WriteEffect::NONE; }
         if (DFIFO0..DFIFO0 + 16 * DFIFO_STRIDE).contains(&off) {
             if !self.slave_mode() { self.ram.write(off, v); return WriteEffect::NONE; }
-            // data FIFO write: one word into IN endpoint (off-0x1000)/0x1000's TX FIFO
             let ep = ((off - DFIFO0) / DFIFO_STRIDE) as usize;
+            // host slave: one word into host channel ep's TX staging (HCFIFO(ch) windows;
+            // DFIFO0 is channel 0 / the shared NP TX FIFO). Device slave keeps its
+            // per-IN-endpoint TX FIFO keyed by the same index, unchanged.
+            if self.host_slave() {
+                if ep < reg::NUM_HOST_CHAN { self.host_tx[ep].extend(v.to_le_bytes().iter().copied()); }
+                return WriteEffect::NONE;
+            }
+            // data FIFO write: one word into IN endpoint (off-0x1000)/0x1000's TX FIFO
             self.tx_data[ep].extend(v.to_le_bytes().iter().copied());
             return WriteEffect::NONE;
         }
@@ -843,18 +2032,42 @@ impl Device for Dwc2 {
             }
             return WriteEffect::NONE;
         }
+        // host channels 0-7 (usb_dwc_struct.h host channel array): HCCHAR/HCSPLT/HCINT(W1C)/
+        // HCINTMSK/HCTSIZ/HCDMA are per-channel state (usb_dwc_ll.h:678-691,748-754,782-789);
+        // reserved slots keep RAM storage
+        if let Some((ch, f)) = Self::host_chan_reg(off) {
+            match f {
+                0x00 => self.write_hcchar(ch, v),
+                0x04 => self.hc[ch].splt = v & hcsplt::RW,
+                0x08 => self.hc[ch].int &= !(v & hcint::W1C),
+                0x0c => self.hc[ch].intmsk = v & hcint::W1C,
+                0x10 => self.hc[ch].tsiz = v & self.hctsiz_mask(),
+                0x14 => self.hc[ch].dma = v,
+                _ => self.ram.write(off, v),
+            }
+            return WriteEffect::NONE;
+        }
         match off {
             GOTGCTL => { self.gotgctl = v & gotgctl::RW; self.notify_pullup(); }
             GOTGINT => self.gotgint &= !v,
             GAHBCFG => self.gahbcfg = v & 0x01e0_01bf,
-            GUSBCFG => { self.gusbcfg = v; self.notify_pullup(); }
+            GUSBCFG => {
+                let was_host = self.gusbcfg & gusbcfg::FHMOD != 0;
+                self.gusbcfg = v;
+                self.notify_pullup();
+                // forcing host mode hands the PHY to the port; leaving it disconnects the port
+                if was_host || v & gusbcfg::FHMOD != 0 { self.host_port_sync(); }
+            }
             GRSTCTL => self.write_grstctl(v),
             GINTSTS => { self.gintsts &= !(v & gint::W1C); if v & gint::SOF != 0 { self.sof_ack = self.now; } }
             GINTMSK => self.gintmsk = v,
             GRXFSIZ => self.grxfsiz = v & 0xffff,
             GNPTXFSIZ => self.gnptxfsiz = v,
             GDFIFOCFG => self.gdfifocfg = v,
+            HPTXFSIZ => self.hptxfsiz = v,
             0x104..=0x13c => { let i = ((off - DIEPTXF1) / 4) as usize; if i + 1 < self.cfg.in_eps { self.dieptxf[i] = v; } }
+            // HPTXSTS is read-only computed in host slave mode; elsewhere RAM as before
+            HPTXSTS if self.host_slave() => {}
             GSNPSID | 0x044..=0x050 | GRXSTSR | GRXSTSP | GNPTXSTS | DSTS | DAINT | DEACHINT => {}
             DCFG => self.dcfg = v,
             DCTL => self.write_dctl(v),
@@ -862,6 +2075,12 @@ impl Device for Dwc2 {
             DOEPMSK => self.doepmsk = v,
             DAINTMSK => self.daintmsk = v,
             DIEPEMPMSK => self.diepempmsk = v & 0xffff,
+            HCFG => self.hcfg = v & hcfg::RW,
+            HFIR => self.hfir = v & (HFIR_FRINT | HFIR_RLDCTRL),
+            HFLBADDR => self.hflbaddr = v,
+            HAINT => {}
+            HAINTMSK => self.haintmsk = v & 0xff,
+            HPRT => self.write_hprt(v),
             PCGCCTL => self.pcgcctl = v,
             _ => self.ram.write(off, v),
         }
@@ -870,22 +2089,40 @@ impl Device for Dwc2 {
 
     fn irq_sources(&self) -> u64 { self.irq() as u64 }
 
-    /// Time runs only while a cable is attached; the core itself never needs a clock.
-    fn clock(&self) -> Option<ClockDomain> { self.link.as_ref().map(|_| ClockDomain::Cpu) }
+    /// Time runs while a cable is attached, and in host mode the port machine needs the CPU
+    /// clock even with no device-mode cable: FHMOD alone claims it, nothing else changes.
+    fn clock(&self) -> Option<ClockDomain> { (self.link.is_some() || self.gusbcfg & gusbcfg::FHMOD != 0).then_some(ClockDomain::Cpu) }
 
     fn tick(&mut self, ticks: u64) {
         self.now += ticks;
         if let Some(l) = &mut self.link { if l.tick_to(self.now) { self.pending = true; } }
+        if self.gusbcfg & gusbcfg::FHMOD != 0 { self.host_tick(); }
     }
 
     fn has_deadline(&self) -> bool { true }
 
-    /// The link's next event, and the next SOF while its interrupt is unmasked.
+    /// The link's next event, the next SOF while its interrupt is unmasked, and (in host mode)
+    /// the port machine's next deadline; the earliest absolute time, as ticks from now.
     fn next_deadline(&self) -> Option<u64> {
-        let link = self.link.as_ref()?.wake_at();
-        let sof = (self.sof_since.is_some() && self.gintmsk & gint::SOF != 0 && self.gahbcfg & GAHBCFG_GINT != 0).then(|| { let f = self.frame_ticks().max(1); (self.now / f + 1) * f });
-        let t = match (link, sof) { (Some(a), Some(b)) => a.min(b), (a, b) => a.or(b)? };
-        Some(t.saturating_sub(self.now))
+        let mut best = self.link.as_ref().and_then(|l| l.wake_at());
+        let host_sof = self.gusbcfg & gusbcfg::FHMOD != 0 && self.hprt_prtena && !self.host_reset_active;
+        let sof = ((self.sof_since.is_some() || host_sof) && self.gintmsk & gint::SOF != 0 && self.gahbcfg & GAHBCFG_GINT != 0)
+            .then(|| if host_sof && self.sof_since.is_none() { self.host_next_frame_at() } else { let f = self.frame_ticks().max(1); (self.now / f + 1) * f });
+        if let Some(b) = sof { best = Some(best.map_or(b, |a| a.min(b))); }
+        if self.gusbcfg & gusbcfg::FHMOD != 0 {
+            if let Some(b) = self.host_deadline() { best = Some(best.map_or(b, |a| a.min(b))); }
+            // the scheduler's next packet time (a due packet reads as no deadline here: the
+            // armed `pending` step runs at the next `run`, it does not spin the clock);
+            // a periodic channel waiting for its frame parity wakes at the frame boundary
+            for ch in 0..reg::NUM_HOST_CHAN {
+                if self.host_ready(ch) { if let Some(at) = self.host_sched_at[ch].filter(|at| *at > self.now) { best = Some(best.map_or(at, |a| a.min(at))); } }
+                if self.host_chan_enabled(ch) && self.host_is_periodic(ch) && self.hcfg & hcfg::PER_SCHED_ENA != 0 && !self.host_periodic_ready(ch) {
+                    let at = self.host_next_frame_at();
+                    best = Some(best.map_or(at, |a| a.min(at)));
+                }
+            }
+        }
+        Some(best?.saturating_sub(self.now))
     }
 
     fn debug(&mut self, on: bool) { self.log = on; if let Some(l) = &mut self.link { l.log = on; } }

@@ -18,7 +18,13 @@ use emu_core::ClockDomain;
 /// the S3's eight channels; CHn_GAMMA_CONF at 0x100 + 4n and the gamma RAM mapped at
 /// 0x400 + 0x40n (IDF v5.5.4 esp32p4 register/hw_ver3/soc/ledc_reg.h, ledc_struct.h
 /// `ledc_gamma_ram_t`, ld/esp32p4.peripherals.ld LEDC_GAMMA_RAM 0x500D3400).
-pub enum LedcLayout { S3, C3, C6, P4 }
+/// `C5`: the C6's timers/channels (channel stride 0x14, CH0_DUTY 25 bits, external clock)
+/// with a 9-bit GPIO OUT_SEL decode — the C5's FUNCn_OUT_SEL is bits [8:0] (IDF v5.5.4
+/// esp32c5 gpio_reg.h:6142), so the software signal 256 must not alias channel 0 the way an
+/// 8-bit mask reads it. Gamma differs: CHn_GAMMA_CONF is at 0x100 + 4n (ledc_reg.h:1437,1465)
+/// and there are no CHn_GAMMA_WR/_ADDR registers, so the C6 gamma-write intercepts stay off
+/// and C5 gamma-table programming is not modelled (see C5-DELTA.md).
+pub enum LedcLayout { S3, C3, C6, C5, P4 }
 
 /// `CLASSIC` marks a classic ESP32 speed group: S3's eight channels, C6-width timer fields and a
 /// PARA_UP write that drops a pending duty update. S3/C3/C6/P4 use the default.
@@ -65,8 +71,8 @@ impl Ledc {
     pub fn output(&self, gpio: &Gpio, pin: u8) -> Option<(f64, u32)> {
         let matrix = *gpio.func_out_sel.get(pin as usize)?;
         if gpio.enable & (1u64 << pin) == 0 { return None; }
-        let base = match self.layout { LedcLayout::S3 => 73, LedcLayout::C3 => 45, LedcLayout::C6 => 0, LedcLayout::P4 => 126 };
-        let bits = if matches!(self.layout, LedcLayout::S3 | LedcLayout::P4) { 9 } else { 8 };
+        let base = match self.layout { LedcLayout::S3 => 73, LedcLayout::C3 => 45, LedcLayout::C6 | LedcLayout::C5 => 0, LedcLayout::P4 => 126 };
+        let bits = if matches!(self.layout, LedcLayout::S3 | LedcLayout::C5 | LedcLayout::P4) { 9 } else { 8 };
         let channel = (matrix & ((1 << bits) - 1)).checked_sub(base)? as usize;
         let timer = self.channel_timer_settings(channel)?;
         let hz = self.source_hz();
@@ -108,10 +114,10 @@ impl Ledc<$classic> {
             tick_unit: (if matches!(layout, LedcLayout::P4) { 40_000_000 } else { APB_HZ }) / 256, active: 0, timer_params: [0; 4], raw: 0, ena: 0, external_clock_hz: 0, clock_enabled: true }
     }
     fn channels(&self) -> usize { if matches!(self.layout, LedcLayout::S3 | LedcLayout::P4) { 8 } else { 6 } }
-    fn shift(&self) -> u32 { u32::from($classic || matches!(self.layout, LedcLayout::C6 | LedcLayout::P4)) }
+    fn shift(&self) -> u32 { u32::from($classic || matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::P4)) }
     fn source_hz(&self) -> u64 {
         if !self.clock_enabled { return 0; }
-        if matches!(self.layout, LedcLayout::C6 | LedcLayout::P4) { return self.external_clock_hz; }
+        if matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::P4) { return self.external_clock_hz; }
         match self.regs.read(0xd0) & 3 { 1 => APB_HZ, 2 => 17_500_000, 3 => 40_000_000, _ => 0 }
     }
     fn timer_settings(&self, n: usize) -> Option<(u64, u64)> {
@@ -186,6 +192,7 @@ impl Ledc<$classic> {
     fn ranges(&self, ch: usize) -> u8 {
         match self.layout {
             LedcLayout::C6 => (self.regs.read(0x180 + ch as u32 * 4) & 0x1f).max(1) as u8,
+            LedcLayout::C5 => (self.regs.read(0x100 + ch as u32 * 4) & 0x1f).max(1) as u8,
             LedcLayout::P4 => (self.regs.read(0x100 + ch as u32 * 4) & 0x1f).max(1) as u8,
             _ => 1,
         }
@@ -381,6 +388,26 @@ mod tests {
             assert_eq!(ledc.read(0xa4), counter);
             assert!(ledc.output(&gpio, 4).is_none());
         }
+    }
+    /// The C5's 9-bit OUT_SEL: the software signal 256 (its reset fill, gpio_reg.h:6142)
+    /// decodes as no LEDC channel, while signal 0 is channel 0 and OUT_INV_SEL is bit 9.
+    #[test]
+    fn c5_software_signal_does_not_alias_ledc_channel_0() {
+        let mut ledc = Ledc::new(LedcLayout::C5);
+        ledc.external_clock_hz = 40_000_000;
+        ledc.write(0xa0, 8 | (384 << 5) | (1 << 26));
+        ledc.write(8, 64 << 4);
+        ledc.write(12, 1 << 31);
+        ledc.write(0, 4 | (1 << 4));
+        ledc.tick(768);
+        let mut gpio = Gpio::with_layout(29, crate::gpio::GpioLayout::C5);
+        gpio.enable = 1 << 4;
+        assert_eq!(gpio.func_out_sel[4], 256);
+        assert!(ledc.output(&gpio, 4).is_none(), "256 is the C5 software signal, not channel 0");
+        gpio.func_out_sel[4] = 0;
+        assert_eq!(ledc.output(&gpio, 4).unwrap(), (40_000_000.0 / 384.0, 16384));
+        gpio.func_out_sel[4] = 1 << 9;
+        assert_eq!(ledc.output(&gpio, 4).unwrap().1, 49151, "OUT_INV_SEL bit 9 inverts channel 0");
     }
     /// The P4's eighth channel at 0x8C, its matrix signal 126 + 7 (IDF v5.5.4 esp32p4
     /// gpio_sig_map.h:235), and a plain duty, whose gamma range 0 has DUTY_NUM 0 at 0x400 + 7 * 0x40.

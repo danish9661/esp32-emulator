@@ -8,7 +8,8 @@
 use esp_periph::{i2c::I2c, rmt_compact::RmtCompact, GpSpi};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, WriteEffect, NO_SOURCE};
-use esp_periph::{Aes, Efuse, Gpio, Ledc, LedcLayout, RegRam, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{Aes, Efuse, FlashEncrypt, Gpio, Ledc, LedcLayout, RegRam, Rsa, RtcCntl, Sha, SpiMem, SystemRegs, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_4BIT, XTS_LAYOUT_STANDALONE_C3};
 
 pub const CPU_HZ: u64 = 160_000_000;
 pub const PERIPH_BASE: u32 = 0x6000_0000;
@@ -195,6 +196,12 @@ pub struct Peripherals {
     pub i2s0: Box<esp_periph::I2s>,
     /// I2S0 RX running, cached from RX_CONF writes for the per-write work refresh.
     pub i2s_rx: bool,
+    /// I2S0 TX running, cached from TX_CONF writes for the per-write work refresh.
+    pub i2s_tx: bool,
+    /// Manual flash encryption (XTS-AES at DR_REG_XTS_AES_BASE 0x600CC000,
+    /// IDF v5.5.4 `soc/esp32c3/register/soc/reg_base.h:47`); key/enable
+    /// synced from eFuse in `pre_access`.
+    pub flash_enc: FlashEncrypt,
 }
 
 // Every peripheral, where it sits, and its interrupt source numbers (`src`).
@@ -229,6 +236,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x3a "AES" (aes) => [src::AES];
     0x3b "SHA" (sha) => [];
     0x3c "RSA" (rsa) => [src::RSA];
+    0xcc "XTS_AES" (flash_enc) => [];
     // three channels; out and in interrupts of a channel share one source
     0x3f "GDMA" (gdma) => [src::DMA_CH0, src::DMA_CH1, src::DMA_CH2, NO_SOURCE, NO_SOURCE, src::DMA_CH0, src::DMA_CH1, src::DMA_CH2, NO_SOURCE, NO_SOURCE];
     0x2b "TWAI" (twai) => [src::TWAI];
@@ -255,6 +263,7 @@ impl DeviceSet for Peripherals {
                 && self.rtc.ram.read(0x88) & (1 << 11) == 0
                 && self.rtc.ram.read(0x8c) & (1 << 22) == 0;
         }
+        if block == 0xcc { self.flash_enc.sync_from_efuse(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT); }
         if block == 0x40 { self.adc.now_cycles = self.clock.cycles(); }
         if (0x33..=0x35).contains(&block) { self.wifi.now_cycles = self.clock.cycles(); }
         if block == 0x06 { self.fe_iq.now_cycles = self.clock.cycles(); }
@@ -305,7 +314,7 @@ impl Peripherals {
                 m.generic.entry(0x26).or_default().write(0x14, 0xfffc_e030);
                 m
             }, spi_exec: false, work_pending: false, wifi_irq: false, clock: Self::new_clock(),
-            i2s0: Box::new(esp_periph::I2s::new(CPU_HZ)), i2s_rx: false,
+            i2s0: Box::new(esp_periph::I2s::new(CPU_HZ)), i2s_rx: false, i2s_tx: false, flash_enc: FlashEncrypt::new(XTS_LAYOUT_STANDALONE_C3),
             last_status: [0; 4], pin_irqs_enabled: false,
         }
     }
@@ -322,6 +331,31 @@ impl Peripherals {
             0xc5 => "MMU", 0xcc => "XTS_AES", 0xce => "ASSIST_DEBUG", 0xcf => "DEDICATED_GPIO",
             _ => "?",
         }
+    }
+
+    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [20:18] in
+    /// RD_REPEAT_DATA1 (efuse +0x34) has odd parity (IDF v5.5.4
+    /// `soc/esp32c3/register/soc/efuse_reg.h:328-335`). Boot-path
+    /// enforcement itself is guest-ROM territory.
+    pub fn flash_encryption_enabled(&self) -> bool {
+        efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    /// SECURE_BOOT_EN: RD_REPEAT_DATA2 (+0x38) bit 20 (`efuse_reg.h:411-417`).
+    /// On the C3 this is the Secure Boot V2 enable; there is no V1 field, so
+    /// `secure_boot_v1_enabled` is permanently false (SBV1 digest derivation
+    /// remains the library-level `esp_periph::sbv1_abstract` helper).
+    pub fn secure_boot_v2_enabled(&self) -> bool {
+        efuse_secure_boot_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    pub fn secure_boot_v1_enabled(&self) -> bool { false }
+
+    /// Hardware XTS key from the purpose-XTS_AES_128_KEY block (the only FE
+    /// key purpose the C3 defines, `esp_efuse_chip.h:66`); see
+    /// `esp_periph::efuse_xts_key`.
+    pub fn xts_flash_key(&self) -> Option<Vec<u8>> {
+        efuse_xts_key(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
     }
 
     pub fn uart_route(&self, port: usize) -> esp_soc::uart::UartRoute {
@@ -358,6 +392,10 @@ impl Peripherals {
             self.spi_exec |= fx.contains(WriteEffect::SPI_EXEC);
             if fx.contains(WriteEffect::RX_CONF) { self.i2s_rx = self.i2s0.rx_running(); }
         }
+        // I2S TX_CONF (0x6002D000 + 0x24, IDF v5.5.4 soc/esp32c3/register/soc/
+        // reg_base.h:44, i2s_reg.h:229): the shared model's write effect covers
+        // RX_CONF only, so a TX start updates the cached flag here.
+        if addr == 0x6002_d024 { self.i2s_tx = self.i2s0.tx_running(); }
         let pin_block = matches!(addr & !0xfff, 0x6001_3000 | 0x6001_6000 | 0x6002_4000);
         if pin_block {
             self.pin_irqs_enabled = self.i2c.int_ena | self.spi2.int_ena | self.rmt.rmt.int_ena != 0;
@@ -380,7 +418,7 @@ impl Peripherals {
     /// Recompute after MMIO or host AP configuration, not on idle scheduler rounds.
     pub fn refresh_work(&mut self) {
         self.wifi_irq = self.wifi.irq();
-        self.work_pending = self.ble_lc.enabled() || self.spi_exec || self.aes.dma_pending || !self.wifi.tx_pending.is_empty() || self.wifi.link.on_air() || self.i2s_rx;
+        self.work_pending = self.ble_lc.enabled() || self.spi_exec || self.aes.dma_pending || !self.wifi.tx_pending.is_empty() || self.wifi.link.on_air() || self.i2s_rx || self.i2s_tx;
     }
 
     /// Advance the fixed clock-tree devices by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB, ~150 kHz
@@ -560,5 +598,64 @@ mod tests {
             p.write32(addr, 0);
             assert!(!p.pin_irqs_enabled);
         }
+    }
+
+    /// Mounted-path proof (mirrors the classic/S3 proofs): guest burns KEY0,
+    /// SPI_BOOT_CRYPT_CNT and SECURE_BOOT_EN through the eFuse PGM window at
+    /// DR_REG_EFUSE_BASE 0x60008800 (IDF v5.5.4
+    /// `soc/esp32c3/register/soc/reg_base.h:34`; block 0x08 +0x800 in the
+    /// table above), then drives XTS-AES at 0x600CC000 (`reg_base.h:47`,
+    /// `xts_aes_reg.h`). Ciphertext is the espsecure AES-XTS vector for
+    /// keyfile 0x00..0x1f at 0x1000 (pinned in `esp-periph`).
+    #[test]
+    fn xts_flash_encryption_mounts_and_secure_boot_en_reads_back() {
+        const EFUSE: u32 = 0x6000_8800;
+        const XTS: u32 = 0x600c_c000;
+        let mut p = Peripherals::new([0; 6]);
+        assert!(!p.flash_encryption_enabled() && !p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
+        assert_eq!(p.xts_flash_key(), None);
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
+        p.write32(EFUSE + 8, (1 << 18) | (4 << 24)); // CNT=001, KEY_PURPOSE_0=XTS_AES_128_KEY
+        p.write32(EFUSE + 12, 1 << 20); // SECURE_BOOT_EN
+        p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0
+        assert!(p.flash_encryption_enabled() && p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
+        assert_ne!(p.read32(EFUSE + 0x38) & (1 << 20), 0, "SECURE_BOOT_EN guest readback");
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
+        p.write32(XTS + 0x40, 1); // LINESIZE: 32 bytes (C3 block max)
+        p.write32(XTS + 0x44, 0);
+        p.write32(XTS + 0x48, 0x1000);
+        let plain: Vec<u8> = (0..32).collect();
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(XTS + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(XTS + 0x4c, 1);
+        assert_eq!(p.read32(XTS + 0x58), 2, "STATE RELEASE");
+        p.write32(XTS + 0x50, 1);
+        assert_eq!(p.read32(XTS + 0x58), 3, "STATE USE");
+        let mut cipher = [0u8; 32];
+        for (i, slot) in cipher.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&p.read32(XTS + 4 * i as u32).to_le_bytes());
+        }
+        assert_eq!(cipher.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "2755cc2435194803de92960f67cda56154da1a9b073f34201ae66a6aba34a2f3", "espsecure AES-XTS vector via the mount");
+        let key = p.xts_flash_key().unwrap();
+        esp_periph::xts_aes_crypt(&key, 0x1000, &mut cipher, false);
+        assert_eq!(cipher.to_vec(), plain, "decrypt(encrypt(x)) == x");
+        // Even CNT parity refuses TRIGGER.
+        p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears PGM window
+        p.write32(EFUSE + 8, 1 << 19);
+        p.write32(EFUSE + 0x1d4, 2);
+        assert!(!p.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
+        p.write32(XTS + 0x54, 1); // DESTROY
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(XTS + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(XTS + 0x4c, 1);
+        assert_eq!(p.read32(XTS + 0x58), 0, "STATE stays IDLE on even parity");
+        assert_eq!(p.read32(XTS), u32::from_le_bytes([0, 1, 2, 3]), "plaintext window unchanged");
     }
 }

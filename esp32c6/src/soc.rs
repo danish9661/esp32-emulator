@@ -26,6 +26,16 @@ impl Soc for C6 {
     fn function_hooks(bus: &SocBus) -> &[u32] { &bus.ble.hooks }
     fn function_hook(core: &mut Cpu, bus: &mut SocBus) -> bool { crate::ble::intercept(core, bus) }
     fn reset_core(c: &mut Cpu, _i: usize) { Cpu::reset(c); }
+    fn reset_core_with_bus(c: &mut Cpu, bus: &mut SocBus, i: usize) {
+        Self::reset_core(c, i);
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP { c.waiting = true; c.irq = None; }
+    }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Deep sleep only (sleep.rs, as S3/C3): park the core on the existing idle path.
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP {
+            for core in cores { core.waiting = true; core.irq = None; }
+        }
+    }
     fn boot_core(c: &mut Cpu, entry: u32) {
         Cpu::reset(c);
         c.pc = entry;
@@ -121,8 +131,8 @@ impl esp_soc::SocBus for SocBus {
         let deadline = timer.into_iter().chain(board).min();
         // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
         let deadline = if self.uart_busy { deadline.into_iter().chain(self.uart_deadline()).min() } else { deadline };
-        // work_pending is false on idle rounds; it covers both SPI and RX.
-        if self.periph.work_pending && self.periph.optional.i2s0.rx_running() { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
+        // work_pending is false on idle rounds; it covers both SPI and RX/TX.
+        if self.periph.work_pending && (self.periph.optional.i2s0.rx_running() || self.periph.optional.i2s0.tx_running()) { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
@@ -172,6 +182,7 @@ impl esp_soc::SocBus for SocBus {
     }
     /// Digital peripherals re-created; SRAM, the LP domain and the efuses kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.sleep_mode = 0;
         esp_soc::ble::restore_patched_flash(&mut self.ble.original_flash, &mut self.flash);
         self.ble.reset(self.cycles);
         let cause = self.periph.lpsys.reset_cause;
@@ -179,6 +190,7 @@ impl esp_soc::SocBus for SocBus {
         let p = &mut self.periph;
         p.efuse = old.efuse;
         p.optional.i2s0.keep_rx_input(&mut old.optional.i2s0);
+        p.optional.i2s0.take_capture(&mut old.optional.i2s0);   // host TX capture is not chip state
         p.adc.analog = old.adc.analog;
         p.optional.sdio.stats = old.optional.sdio.stats;   // counts for the whole run
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
@@ -190,6 +202,10 @@ impl esp_soc::SocBus for SocBus {
         p.lpsys = old.lpsys;
         p.lpsys.sw_reset = false;
         p.lpsys.reset_cause = cause;
+        // A deep-sleep wake (cause 5) leaves its latch in the always-on PMU:
+        // carry STATUS0 across so `esp_sleep_get_wakeup_cause` reads it after
+        // the reboot (sleep_modes.c reads it gated on CORE_DEEP_SLEEP).
+        if cause == 5 { p.pmu.write(0x140, old.pmu.read(0x140)); }
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         p.spi0.0.jedec = old.spi0.0.jedec;
@@ -297,7 +313,9 @@ impl esp_soc::SocBus for SocBus {
         self.flush_ticks();
         Some(esp_soc::soc::attach_pcm_sources(self.periph.optional.i2s0.pcm_bank(), self.cycles, periph::CPU_HZ))
     }
-    fn audio(&self) -> (&[i16], u32) { (&[], 44100) }
+    fn audio(&self) -> (&[i16], u32) { let a = &self.periph.optional.i2s0; (&a.pcm, a.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.periph.optional.i2s0.frames_out }
+    fn keep_audio(&mut self) { self.periph.optional.i2s0.keep_pcm = true; }
     fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intmtx.map[s] == line).collect() }
     fn report(&self) -> String {
         let mut r = Vec::new();

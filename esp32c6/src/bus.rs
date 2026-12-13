@@ -129,6 +129,9 @@ pub struct SocBus {
     /// slp_reset_en sampled when the sleep was taken: wake restarts at the reset vector
     /// instead of resuming after the sleep request.
     pub(crate) lp_sleep_reset: bool,
+    /// HP sleep state (sleep.rs): 0 awake, 1 light, 2 deep; set at PMU
+    /// SLP_WAKEUP_CNTL0.SLEEP_REQ, cleared by the wake that ends it.
+    pub(crate) sleep_mode: u8,
     /// LP instructions the pump has retired (the end-of-run report's LP figure; `Machine`
     /// counts only the HP core, so goldens are untouched)
     pub lp_steps: u64,
@@ -165,7 +168,7 @@ impl SocBus {
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None,
             radio154_tx: Vec::new(), radio154_ack_seen: 0, debug: Default::default(), board_edges: false,
-            lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0, lp_line_start: true,
+            lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, sleep_mode: 0, lp_steps: 0, lp_line_start: true,
         }
     }
 
@@ -397,6 +400,9 @@ impl SocBus {
         // cores share the raw latches; each side clears only its own through INT_CLR.
         if self.periph.pmu.hp_trigger { self.periph.pmu.hp_trigger = false; self.periph.pmu.lp_int_raw |= 1 << 31; }
         if self.periph.pmu.lp_trigger { self.periph.pmu.lp_trigger = false; self.periph.pmu.hp_int_raw |= 1 << 29; }
+        // HP sleep-entry hook (sleep.rs): PMU SLP_WAKEUP_CNTL0.SLEEP_REQ write
+        // (0x600B_0000 + 0x120 bit 31, pmu_reg.h:2257-2267), decode on write only
+        if a == 0x600B_0120 && v & (1 << 31) != 0 { self.enter_sleep(); }
         if matches!(a & !0xfff, 0x6009_0000 | 0x6009_1000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux));
         }
@@ -421,6 +427,10 @@ impl SocBus {
         // display's D/C line is a GPIO the driver sets right before each transaction.
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.changes.is_empty() { self.deliver_board_events(); }
+        if self.periph.spi2.slave_dma_busy() { self.spi2_slave_dma_step(); } // GP-SPI slave DMA (flagged): USR arm or link start
+        // A GDMA write (block 0x80, 0x6008_0000) can be the last step before queued DIGI words
+        // can move, as on the C3: drain into the trigger-8 channel in the same write.
+        if a >> 12 == 0x60080 && self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
         // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch enables a UART's interrupt just before
         // it stores which UART its handler serves; an immediate interrupt runs the handler for the previous one.
         match ena_port {
@@ -655,6 +665,40 @@ impl SocBus {
         self.periph.spi2.complete_dma_tx(&data);
     }
 
+    /// GP-SPI2 slave DMA pump (bus-level seam, mirroring the S3 `gpspi_slave_dma_one` and
+    /// classic `spi_slave_dma_step`): at USR arm gather the GDMA OUT preset (trigger 0,
+    /// through `gather_dma_out` like `spi2_dma_tx`) into the shared model, and after a DMA
+    /// slave frame scatter the staged MOSI through the trigger-0 IN channel (`spi2_dma_rx`,
+    /// with its length/SUC_EOF/owner write-back). Gated on the model's `slave_dma_busy`
+    /// plus a running link per direction; a faulted gather stages an empty preset (the
+    /// frame pads with ones) plus OUT_DSCR_ERR from `gather_dma_out`.
+    #[cold]
+    #[inline(never)]
+    fn spi2_slave_dma_step(&mut self) {
+        if self.periph.spi2.slave_dma_prepare_needed() {
+            if let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) {
+                let want = self.periph.spi2.slave_dma_tx_len();
+                if want == 0 {
+                    self.periph.spi2.mark_slave_dma_prepared();
+                } else {
+                    let mut preset = Vec::with_capacity(want);
+                    if self.gather_dma_out(ch, want, &mut preset) {
+                        self.periph.spi2.stage_slave_dma_preset(preset);
+                    } else {
+                        self.periph.spi2.mark_slave_dma_prepared();
+                    }
+                }
+            }
+        }
+        if let Some(rx) = self.periph.spi2.take_slave_dma_rx() {
+            if self.periph.gdma.gdma.in_channel_for(0).is_some() {
+                self.spi2_dma_rx(&rx);
+            } else {
+                self.periph.spi2.stage_slave_dma_rx(rx); // IN link not started: retry later
+            }
+        }
+    }
+
     /// AES through GDMA (peripheral 6), which is the only way ESP-IDF's driver uses the block on
     /// this chip: the OUT chain is the input, the cipher is the shared model's, the result goes
     /// into the IN chain, each descriptor written back with its length, SUC_EOF on the last and
@@ -726,6 +770,32 @@ impl SocBus {
         let mut channel = self.periph.gdma.gdma.inp[ch];
         let mut irq_changed = false;
         let _ = channel.receive(self, data, Some(data.len() as u32), false, Self::is_periph, &mut irq_changed);
+        self.irq_dirty |= irq_changed;
+        self.periph.gdma.gdma.inp[ch] = channel;
+    }
+
+    /// DIGI continuous words into the GDMA IN channel of trigger 8
+    /// (SOC_GDMA_TRIG_PERIPH_ADC0, IDF v5.5.4 components/soc/esp32c6/include/soc/gdma_channel.h:18;
+    /// `esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0`), mirroring the C3 bus hook: one service
+    /// opportunity drains the ADC's fixed 16-word FIFO into a stack buffer (no allocation,
+    /// no work when it is empty) and scatters it streaming -- a descriptor closes when full
+    /// (IN_DONE), and IN_SUC_EOF follows when it carries SUC_EOF. Without a running
+    /// trigger-8 channel the words stay queued for a later arm.
+    #[cold]
+    #[inline(never)]
+    fn adc_dma_step(&mut self) {
+        let Some(ch) = self.periph.gdma.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { return };
+        let mut bytes = [0u8; 64];
+        let mut n = 0usize;
+        while n < 16 {
+            let Some(word) = self.periph.adc.digi_next() else { break };
+            bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            n += 1;
+        }
+        if n == 0 { return; }
+        let mut channel = self.periph.gdma.gdma.inp[ch];
+        let mut irq_changed = false;
+        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.gdma.inp[ch] = channel;
     }
@@ -831,6 +901,74 @@ impl SocBus {
     /// Bus cycles at which the current peripheral clock started.
     pub(crate) fn peripheral_clock_offset(&self) -> u64 { self.cycles - self.periph.clock_cycles() }
 
+    /// I2S0 TX through GDMA OUT trigger 3 (SOC_GDMA_TRIG_PERIPH_I2S0,
+    /// IDF v5.5.4 components/soc/esp32c6/include/soc/gdma_channel.h:13),
+    /// mirroring esp32c5's `i2s_tx_step` / esp32s3's `dma_i2s_one`: at the
+    /// configured sample rate, walk the OUT descriptor chain from the
+    /// channel's current position (so a ring of descriptors streams across
+    /// ticks, unlike the finite `gather_dma_out`), extract the first
+    /// channel's sample per frame, and capture it into the I2s pcm sink
+    /// (`capture`/`frames_out`, read back through `SocBus::audio`).
+    /// Descriptor completion raises OUT_DONE (bit 0), OUT_EOF (bit 1) on a
+    /// suc_eof descriptor and OUT_TOTAL_EOF (bit 3) at a null link, with
+    /// OUT_AUTO_WRBACK (conf0 bit 2) returning the descriptor to the CPU;
+    /// a descriptor or buffer outside HP SRAM raises OUT_DSCR_ERR (bit 2)
+    /// and stops the channel. Buffers are read from HP SRAM (the only DMA
+    /// memory `gather_dma_out`'s SramOut covers on the C6; I2S TX buffers
+    /// in IDF are internal-SRAM DMA buffers).
+    #[cold]
+    #[inline(never)]
+    fn i2s_tx_step(&mut self, cycles: u64) {
+        let (frames, bpf, sample_bytes) = { let i2s = &mut self.periph.optional.i2s0; (i2s.frames_due(cycles), i2s.bytes_per_frame as usize, i2s.sample_bytes()) };
+        if frames == 0 || bpf == 0 { return; }
+        let Some(ch) = self.periph.gdma.gdma.out_channel_for(3) else { return };
+        let mut need = frames as usize * bpf;
+        let mut samples: Vec<i16> = Vec::new();
+        let mut steps = 0usize;
+        'transfer: while need > 0 {
+            steps += 1;
+            if steps > esp_periph::gdma::GDMA_DESCRIPTOR_STEP_BUDGET { self.i2s_tx_fail(ch); break; }
+            let (desc_addr, buf_pos, conf0) = { let c = &self.periph.gdma.gdma.out[ch]; if !c.running || c.desc == 0 { break; } (c.desc, c.buf_pos, c.conf0) };
+            if !(SRAM_LOW..SRAM_HIGH - 12).contains(&desc_addr) || desc_addr & 3 != 0 { self.i2s_tx_fail(ch); break; }
+            let d = esp_periph::gdma::read_desc(&|a| self.sram32(a), desc_addr);
+            if d.length > d.size { self.i2s_tx_fail(ch); break; }
+            let remaining = d.length.saturating_sub(buf_pos) as usize;
+            if remaining == 0 {
+                if conf0 & (1 << 2) != 0 { let dw0 = self.sram32(desc_addr) & !(1 << 31); self.sram_store(desc_addr, &dw0.to_le_bytes()); }
+                let c = &mut self.periph.gdma.gdma.out[ch];
+                self.irq_dirty = true;
+                c.int_raw |= 1; // OUT_DONE
+                if d.eof { c.int_raw |= 1 << 1; c.eof_desc = desc_addr; } // OUT_EOF
+                if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; break 'transfer; } // OUT_TOTAL_EOF
+                c.desc = d.next; c.buf_pos = 0;
+                continue;
+            }
+            let take = remaining.min(need);
+            let start = d.buf.wrapping_add(buf_pos);
+            let Some(bytes) = self.sram_bytes(start, take).map(<[u8]>::to_vec) else { self.i2s_tx_fail(ch); break };
+            let mut i = 0usize;
+            while i + bpf <= take {
+                let sample = if sample_bytes == 1 {
+                    (bytes[i] as i8 as i16) << 8
+                } else {
+                    let o = i + (sample_bytes - 2);
+                    i16::from_le_bytes([bytes[o], bytes[o + 1]])
+                };
+                samples.push(sample);
+                i += bpf;
+            }
+            self.periph.gdma.gdma.out[ch].buf_pos += take as u32;
+            need -= take;
+        }
+        if !samples.is_empty() { self.periph.optional.i2s0.capture(&samples); }
+    }
+
+    fn i2s_tx_fail(&mut self, ch: usize) {
+        self.periph.gdma.gdma.out[ch].running = false;
+        self.periph.gdma.gdma.out[ch].int_raw |= 1 << 2; // OUT_DSCR_ERR
+        self.irq_dirty = true;
+    }
+
     // ESP-IDF v5.5.5 components/soc/esp32c6/include/soc/gdma_channel.h:13, I2S0 trigger 3.
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
@@ -859,6 +997,7 @@ impl SocBus {
     #[inline(never)]
     fn pending_work(&mut self, cycles: u32) {
         if self.periph.spi_exec { self.run_spi(); }
+        if self.periph.optional.i2s0.poll_active() { self.i2s_tx_step(u64::from(cycles)); }
         if self.periph.optional.i2s0.rx_running() { self.i2s_rx_step(u64::from(cycles)); }
     }
 
@@ -898,6 +1037,16 @@ impl SocBus {
         if self.periph.work_pending { self.pending_work(cycles); }
         // Board time advances before peripheral callbacks; inputs are delivered after them.
         if self.board_edges { self.board.advance_to(self.cycles); }
+        // RMT RX sampling seam (mirrors esp32s3 bus): an enabled RX channel
+        // samples its routed matrix input (RMT_SIG_IN0=71, gpio_sig_map.h:131)
+        // over the ticks Dispatch::tick is about to advance. Gated on rx_active.
+        if self.periph.rmt.rmt.rx_active() {
+            let levels = {
+                let routes = esp_soc::pins::ChipPins::C6.routes(&self.periph.gpio, &self.periph.io_mux);
+                std::array::from_fn(|i| routes.input_pin(71 + i).map(|pin| self.periph.gpio.level(pin) ^ (self.periph.gpio.func_in_sel[71 + i] & (esp_soc::pins::ChipPins::C6.input_select >> 1) != 0)))
+            };
+            self.periph.rmt.set_rx_levels(levels);
+        }
         // Dispatch already compares clocked sources before/after ticking, including
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
@@ -924,7 +1073,11 @@ impl SocBus {
             }
         }
         if self.periph.radio.rx_write.is_some() { self.radio_rx_store(); }
+        // DIGI conversions queued by this tick move into SRAM in the same round (empty FIFO:
+        // one length test), ahead of the SPI2/AES pumps as on the C3.
+        if self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
+        if self.periph.spi2.slave_dma_busy() { self.spi2_slave_dma_step(); } // staged slave MOSI drains in this round
         if self.periph.aes.dma_pending { self.aes_dma_step(); }
         if !self.periph.wifi_mac.tx_pending.is_empty() { self.wifi_tx_step(); }
         if self.periph.wifi_mac.link.on_air() { self.wifi_air_step(); let now_us = self.now_us(); self.periph.wifi_mac.link.net_step(now_us); }
@@ -998,6 +1151,7 @@ impl Bus for SocBus {
         self.cycles += cycles as u64;
         if self.uart_busy && self.ena_latency.tick(cycles as u64) { self.irq_dirty = true; }
         self.devices(cycles);
+        if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
         // The LP core runs on the device time this tick just delivered (alarms latched in
         // `devices` are visible to it, and anything it raises reaches the HP core through
         // the irq_dirty return below).
@@ -1045,6 +1199,53 @@ mod parlio_dma_tests {
         assert_eq!(bus.periph.optional.parlio.clock(), None);
         bus.periph.tick(64);
         assert!(bus.periph.misc.active_optional.is_empty());
+    }
+
+    /// GDMA trigger 8 (SOC_GDMA_TRIG_PERIPH_ADC0, IDF v5.5.4 soc/esp32c6 gdma_channel.h:18),
+    /// mirroring the C3 bus test: timed DIGI conversions drain into the IN ring and the
+    /// SUC_EOF descriptor raises IN_DONE|IN_SUC_EOF; an empty FIFO arm does nothing.
+    #[test]
+    fn gdma_adc_trigger_drains_digi_words_in_order_and_eofs() {
+        const ADC: u32 = 0x6000_e000; // APB_SARADC block 0x0e
+        let (desc, buf) = (SRAM_LOW + 0x100, SRAM_LOW + 0x200);
+        fn arm(bus: &mut SocBus, desc: u32, buf: u32) {
+            bus.write32(desc, (1 << 31) | 8).unwrap();
+            bus.write32(desc + 4, buf).unwrap();
+            bus.write32(desc + 8, desc + 12).unwrap();
+            bus.write32(desc + 12, (1 << 31) | (1 << 30) | 8).unwrap();
+            bus.write32(desc + 16, buf + 8).unwrap();
+            bus.write32(desc + 20, 0).unwrap();
+            let c = &mut bus.periph.gdma.gdma.inp[0];
+            c.peri_sel = esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0;
+            c.conf1 = 1 << 12; // CHECK_OWNER
+            c.desc = desc;
+            c.running = true;
+        }
+        let mut idle = SocBus::new(1024, [0; 6]);
+        arm(&mut idle, desc, buf);
+        idle.tick(64);
+        assert_eq!(idle.read32(buf).unwrap(), 0, "no words, no stores");
+        assert_eq!(idle.periph.gdma.gdma.inp[0].int_raw, 0);
+        assert!(idle.periph.gdma.gdma.inp[0].running, "the armed channel survives an empty service");
+
+        let mut bus = SocBus::new(1024, [0; 6]);
+        bus.periph.adc.analog.set_raw(0, 0x800);
+        bus.periph.adc.analog.set_raw(1, 0x400);
+        bus.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap(); // atten3 ch0, atten2 ch1 (unit0)
+        bus.write32(ADC, 1 << 15).unwrap();
+        bus.write32(ADC + 0x50, (1 << 31) | 4).unwrap();
+        bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
+        arm(&mut bus, desc, buf);
+        bus.tick(16); // 8 APB ticks -> 4 conversions in order
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
+        }
+        let c = &bus.periph.gdma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE on both descriptors, IN_SUC_EOF on the last");
+        assert_eq!(c.eof_desc, desc + 12);
+        assert!(!c.running, "the chain ends at the null link");
+        assert_eq!(bus.periph.adc.digi_fifo_len(), 0, "the FIFO drained");
     }
 
     #[test]
@@ -1119,6 +1320,37 @@ mod parlio_dma_tests {
         assert_eq!(bus.periph.gdma.gdma.inp[0].int_raw & 3, 3, "IN_DONE, IN_SUC_EOF");
         assert_eq!(bus.read32(SPI2 + 0x98).unwrap(), 0x1234_5678, "W0 untouched");
         assert_eq!(bus.read32(SPI2 + 0x3c).unwrap() & (1 << 12), 1 << 12, "TRANS_DONE");
+    }
+
+    /// GP-SPI2 slave DMA frame through GDMA descriptors on trigger 0 (channel state set
+    /// directly, as the MMIO link-start offsets are pinned by the master test above): USR
+    /// arm stages the OUT preset, the host frame returns it verbatim, and the tick
+    /// scatters MOSI into the IN buffer with length/SUC_EOF/owner write-back.
+    #[test]
+    fn spi2_slave_dma_frame_streams_through_gdma_descriptors() {
+        const SPI2: u32 = 0x6008_1000;
+        let mut bus = SocBus::new(1024, [0; 6]);
+        let (txd, txb, rxd, rxb) = (SRAM_LOW + 0x1000, SRAM_LOW + 0x1100, SRAM_LOW + 0x1200, SRAM_LOW + 0x1300);
+        for i in 0..256 { bus.write8(txb + i as u32, (i as u8) ^ 0x5a).unwrap(); }
+        for (at, dw0, buf) in [(txd, 256 | (256 << 12) | (1 << 30) | (1 << 31), txb), (rxd, 256 | (1 << 31), rxb)] {
+            bus.write32(at, dw0).unwrap(); bus.write32(at + 4, buf).unwrap(); bus.write32(at + 8, 0).unwrap();
+        }
+        { let c = &mut bus.periph.gdma.gdma.out[0]; c.peri_sel = 0; c.desc = txd; c.running = true; c.conf0 = 1 << 2; }
+        { let c = &mut bus.periph.gdma.gdma.inp[0]; c.peri_sel = 0; c.desc = rxd; c.running = true; }
+        bus.write32(SPI2 + 0x30, (1 << 28) | (1 << 27)).unwrap(); // DMA_CONF TX|RX ENA
+        bus.write32(SPI2 + 0x1c, 256 * 8 - 1).unwrap();
+        bus.write32(SPI2 + 0xe0, 1 << 26).unwrap(); // SLAVE_MODE
+        bus.write32(SPI2, 1 << 24).unwrap(); // USR arm: write-path pump stages the preset
+        assert!(!bus.periph.spi2.slave_dma_prepare_needed(), "preset staged at USR arm");
+        let frame: Vec<u8> = (0..256).map(|i| (i as u8).wrapping_mul(7).wrapping_add(1)).collect();
+        let miso = bus.periph.spi2.slave_host_transfer(&frame).unwrap();
+        assert_eq!(miso, (0..256).map(|i| (i as u8) ^ 0x5a).collect::<Vec<_>>(), "preset MISO verbatim");
+        assert_ne!(bus.periph.spi2.int_raw & ((1 << 12) | (1 << 9) | (1 << 8)), 0, "TRANS_DONE|WR_DMA|RD_DMA");
+        bus.tick(64);
+        assert_eq!((0..256).map(|i| bus.read8(rxb + i as u32).unwrap()).collect::<Vec<_>>(), frame, "MOSI in the IN buffer");
+        let rxw0 = bus.sram32(rxd);
+        assert_eq!((rxw0 >> 31, (rxw0 >> 12) & 0xfff), (0, 256), "IN descriptor handed back with length");
+        assert_ne!(rxw0 & (1 << 30), 0, "IN SUC_EOF writeback");
     }
 
     #[test]
@@ -1554,5 +1786,54 @@ mod radio154_tests {
         bus.tick(30_720);
         assert_eq!(bus.radio154_take(), vec![(11, vec![0x02, 0x10, 0x2d])]);
         assert!(bus.radio154_take().is_empty(), "queued once, not per tick");
+    }
+
+    /// The same paths driven through the mounted MMIO registers at the
+    /// IEEE802154 base 0x600A3000 (block 0xa3, radio.rs:1) instead of direct
+    /// `radio.write` calls: CMD_RX_START arms RX, a frame reported complete
+    /// lands in SRAM at DMA_RX_ADDR with RX_SFD_DONE|RX_DONE in EVENT_STATUS
+    /// (0x64) and the ZB_MAC source raised, W1C clears it; then CMD_TX_START
+    /// queues the frame for the host and TX_DONE returns the radio to Idle.
+    #[test]
+    fn mmio_rx_and_tx_state_transitions_raise_events() {
+        const BASE: u32 = 0x600a_3000;
+        const BROADCAST: [u8; 19] = [0x41, 0xd8, 0x01, 0xcd, 0xab, 0xff, 0xff, 0x01, 0x01, 0x01, 0x00, 0x01, 0x74, 0x12, 0x00, 0x07, 0, 0, 0];
+        let mut bus = SocBus::new(1024, [0; 6]);
+        bus.write32(BASE + 0x04, crate::radio::CONF_AUTO_ACK_TX | crate::radio::CONF_AUTO_ACK_RX | 1 << 28).unwrap();
+        bus.write32(BASE + 0x08, 0x0002).unwrap(); bus.write32(BASE + 0x0c, 0xabcd).unwrap();
+        bus.write32(BASE + 0x10, u32::from_le_bytes([0x02, 0x00, 0x00, 0xfe])).unwrap();
+        bus.write32(BASE + 0x14, u32::from_le_bytes([0xff, 0x00, 0x00, 0x02])).unwrap();
+        bus.write32(BASE + 0x60, 0x1fff).unwrap(); bus.write32(BASE + 0x68, 0x7fff_ffff).unwrap(); bus.write32(BASE + 0x78, 0x7fff_ffff).unwrap();
+        bus.write32(BASE + 0xe0, SRAM_LOW + 0x200).unwrap(); // DMA_RX_ADDR
+        bus.write32(BASE, crate::radio::CMD_RX_START).unwrap();
+        assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Rx, "CMD_RX_START armed RX");
+        assert!(bus.radio_receive(&BROADCAST, -60, 200, None), "complete frame taken");
+        assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Idle, "RX_DONE returns to idle (no AR)");
+        let events = bus.read32(BASE + 0x64).unwrap();
+        assert_eq!(events & (crate::radio::EVENT_RX_SFD_DONE | crate::radio::EVENT_RX_DONE),
+            crate::radio::EVENT_RX_SFD_DONE | crate::radio::EVENT_RX_DONE, "EVENT_STATUS 0x64");
+        assert_ne!(Device::irq_sources(&bus.periph.radio), 0, "ZB_MAC source raised");
+        assert_eq!(bus.read32(BASE + 0xa4).unwrap(), 21, "RX_LENGTH incl. FCS");
+        assert_eq!(bus.sram[0x200], 21);
+        assert_eq!(&bus.sram[0x201..0x201 + BROADCAST.len()], &BROADCAST[..], "frame in SRAM at DMA_RX_ADDR");
+        assert_eq!((bus.sram[0x200 + 20], bus.sram[0x200 + 21]), ((-60i8) as u8, 200), "RSSI, LQI trail the frame");
+        bus.write32(BASE + 0x64, crate::radio::EVENT_RX_SFD_DONE | crate::radio::EVENT_RX_DONE).unwrap(); // W1C
+        assert_eq!(Device::irq_sources(&bus.periph.radio), 0, "W1C drops the source");
+        // TX through MMIO: DMA_TX_ADDR + CMD_TX_START fetch and queue the frame.
+        let mac = [0x41u8, 0xd8, 0x01, 0xaa, 0xbb];
+        bus.sram[0x100] = (mac.len() + 2) as u8;
+        bus.sram[0x101..0x101 + mac.len()].copy_from_slice(&mac);
+        bus.write32(BASE + 0xd0, SRAM_LOW + 0x100).unwrap();
+        bus.write32(BASE, crate::radio::CMD_TX_START).unwrap();
+        assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Tx);
+        assert_eq!(bus.radio154_take(), vec![(11, mac.to_vec())], "fetch queued the frame");
+        // The bus tick fast-forwards to the next radio deadline per call (SFD,
+        // then TX_DONE), so pump until the air time has elapsed.
+        for _ in 0..20 {
+            bus.tick(100_000);
+            if bus.periph.radio.state == crate::radio::RadioState::Idle { break; }
+        }
+        assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Idle, "TX_DONE (no AR) returns to idle");
+        assert_ne!(bus.read32(BASE + 0x64).unwrap() & crate::radio::EVENT_TX_DONE, 0);
     }
 }

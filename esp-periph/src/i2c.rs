@@ -51,6 +51,10 @@ pub struct I2c<const N: usize = 8> {
     pub transactions: u64,
     command_index: u8,
     byte_index: u8,
+    /// Slave personality, armed by a guest write to SLAVE_ADDR (0x10); see `slave_host_write`.
+    slave_configured: bool,
+    slave_addressed: bool,
+    slave_rw: bool,
 }
 
 struct Program<const N: usize> {
@@ -68,7 +72,7 @@ impl I2c<$n> {
     fn with_slots() -> Self {
         I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], external_clock_config: None }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
-              command_index: 0, byte_index: 0 }
+              command_index: 0, byte_index: 0, slave_configured: false, slave_addressed: false, slave_rw: false }
     }
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     pub fn set_external_clock_config(&mut self, config: Option<u32>) { self.program.external_clock_config = config; }
@@ -113,7 +117,9 @@ impl I2c<$n> {
             // classic ESP32) reports a data NACK when TRANS_COMPLETE is set and RESP_REC is clear. The
             // model had it inverted, so every esp-hal transaction whose completion the driver looked at
             // failed. The classic controller keeps its old value: nothing reads it there.
-            0x08 => (if $n == 16 { self.nack } else { !self.nack } as u32) | ((self.is_active() as u32) << 4) | (u32::from($n == 16 && self.int_raw & INT_TIMEOUT != 0) << 2) | ((self.rx.len() as u32 & 0x3f) << 8) | ((self.tx.len() as u32 & 0x3f) << 18),   // SR: resp_rec, bus_busy, rxfifo_cnt, txfifo_cnt
+            // SR slave bits (both generations): SLAVE_ADDRESSED bit 5, SLAVE_RW bit 1.
+            // IDF v5.5.4 soc/esp32/register/soc/i2c_reg.h:111-142; esp32s3 ditto:159-187.
+            0x08 => (if $n == 16 { self.nack } else { !self.nack } as u32) | ((self.is_active() as u32) << 4) | (u32::from($n == 16 && self.int_raw & INT_TIMEOUT != 0) << 2) | ((self.rx.len() as u32 & 0x3f) << 8) | ((self.tx.len() as u32 & 0x3f) << 18) | ((self.slave_addressed as u32) << 5) | ((self.slave_rw as u32) << 1),   // SR: resp_rec, bus_busy, rxfifo_cnt, txfifo_cnt, slave_addressed/rw
             0x14 => ((self.rx.len() as u32 & 0x1f) << 5) | ((self.tx.len() as u32 & 0x1f) << 15),                        // FIFO_ST: waddr = count, raddr = 0
             0x1c => self.rx.pop_front().unwrap_or(0) as u32,
             0x20 => self.int_raw,
@@ -140,9 +146,14 @@ impl I2c<$n> {
                 let reset = v & reset_mask != 0;
                 self.regs.write(off, v & !((1 << 5) | reset_mask));
                 if reset { self.remaining = None; self.cur.clear(); self.expect_addr = false; self.nack = false; }
-                if v & (1 << 5) != 0 { self.run(); }
+                // In slave personality (SLAVE_ADDR programmed, MS_MODE bit 4 clear in this
+                // write) TRANS_START starts nothing: the host's addressing clocks the FIFOs
+                // (classic has no SLV_TX_AUTO_START_EN; hal i2c_ll_slave_enable_auto_start is
+                // a no-op there). Inferred from the register maps, not silicon-measured.
+                if v & (1 << 5) != 0 && !(self.slave_configured && v & (1 << 4) == 0) { self.run(); }
             }               // CTR.TRANS_START
-            0x18 => { if v & (1 << 13) != 0 { self.tx.clear(); } if v & (1 << 12) != 0 { self.rx.clear(); } self.regs.write(off, v & !(3 << 12)); }
+            0x10 => { self.slave_configured = true; self.regs.write(off, v); }   // SLAVE_ADDR (addr15 + 10bit en)
+            0x18 => { if v & (1 << 13) != 0 { self.tx.clear(); } if v & (1 << 12) != 0 { self.rx.clear(); self.slave_addressed = false; } self.regs.write(off, v & !(3 << 12)); }
             0x1c => { if self.tx.len() < 32 { self.tx.push_back(v as u8); } }
             0x24 => self.int_raw &= !v,
             0x28 => self.int_ena = v,
@@ -150,6 +161,55 @@ impl I2c<$n> {
             0x78..=0x94 if $n == 16 => self.program.cmd[((off - 0x58) / 4) as usize] = v & !(1 << 31),
             _ => self.regs.write(off, v),
         }
+    }
+
+    /// Slave address match: guest programmed SLAVE_ADDR (0x10) and MS_MODE (CTR bit 4) is
+    /// clear. 7-bit unless ADDR_10BIT_EN (0x10 bit 31): IDF v5.5.4 soc/esp32/register/soc/
+    /// i2c_reg.h:158-171 (esp32s3:249-259); hal/esp32/include/hal/i2c_ll.h:323-331 stores the
+    /// 7-bit address verbatim. An address above 0x7f can never match in 7-bit mode.
+    fn slave_matches(&self, addr: u16) -> bool {
+        if !self.slave_configured || self.regs.read(0x04) & (1 << 4) != 0 { return false; }
+        let reg = self.regs.read(0x10);
+        if reg & (1 << 31) != 0 { (reg & 0x3ff) as u16 == addr } else { addr <= 0x7f && (reg as u16 & 0x7f) == addr }
+    }
+
+    /// Latch a completed slave transaction: SR addressed/rw + INT_RAW complete bits. Bit 7
+    /// (TRANS_COMPLETE) and bit 4 (classic SLAVE_TRAN_COMP, i2c_reg.h:323-329; S3
+    /// BYTE_TRANS_DONE, esp32s3 i2c_reg.h:412-418) share positions on both generations, as do
+    /// the FIFO watermark bits 0/1 (classic RXFIFO_FULL/TXFIFO_EMPTY:267-279,344-355; S3
+    /// RXFIFO_WM/TXFIFO_WM:384-397) against FIFO_CONF thresholds (0x18: classic :249-254, S3
+    /// :312-329). Atomic delivery is inferred, like the classic master's synchronous model.
+    fn slave_note(&mut self, rw: bool) {
+        self.slave_addressed = true;
+        self.slave_rw = rw;
+        self.int_raw |= INT_TRANS_COMPLETE | (1 << 4);
+        let conf = self.regs.read(0x18);
+        if self.rx.len() > (conf & 0x1f) as usize { self.int_raw |= 1; }
+        if self.tx.len() < ((conf >> 5) & 0x1f) as usize { self.int_raw |= 1 << 1; }
+    }
+
+    /// Host seam (the runner's external master): clock `data` into the guest slave's RX FIFO.
+    /// Returns the ACK decision; a mismatch/master-mode NACKs and queues nothing. Bytes past
+    /// the 32-byte FIFO the guest paths already use are dropped with RXFIFO_OVF (bit 2).
+    pub fn slave_host_write(&mut self, addr: u16, data: &[u8]) -> bool {
+        if !self.slave_matches(addr) { self.slave_addressed = false; return false; }
+        let room = 32usize.saturating_sub(self.rx.len());
+        let n = data.len().min(room);
+        self.rx.extend(&data[..n]);
+        if n < data.len() { self.int_raw |= 1 << 2; }
+        self.slave_note(false);
+        true
+    }
+
+    /// Host seam: clock up to `buf.len()` bytes out of the guest slave's TX FIFO (bytes the
+    /// guest preset via DATA writes). `None` is a NACK (mismatch/master-mode); `Some(n)` is
+    /// the ACKed byte count actually sent (0 when the FIFO is empty).
+    pub fn slave_host_read(&mut self, addr: u16, buf: &mut [u8]) -> Option<usize> {
+        if !self.slave_matches(addr) { self.slave_addressed = false; return None; }
+        let n = buf.len().min(self.tx.len());
+        for slot in buf[..n].iter_mut() { *slot = self.tx.pop_front().unwrap_or(0); }
+        self.slave_note(true);
+        Some(n)
     }
 
     fn op(&self) -> u32 {
@@ -328,5 +388,49 @@ mod classic_tests {
         modern.advance(u64::MAX);
         assert_eq!(modern.read(0x94), 3 << 11);
         assert_ne!(modern.int_raw & INT_TRANS_COMPLETE, 0);
+    }
+    #[test]
+    fn classic_slave_host_round_trip_and_nack() {
+        let mut s = I2c::new_classic();
+        s.write(0x10, 0x42);                    // SLAVE_ADDR
+        s.write(0x04, (1 << 1) | (1 << 0));     // CTR: MS_MODE clear (slave), force-outs
+        s.write(0x18, (4 << 5) | 2);            // FIFO_CONF: tx-empty thrhd 4, rx-full thrhd 2
+        s.write(0x28, (1 << 7) | (1 << 4) | 3); // INT_ENA complete + wm bits
+        for b in *b"ABC" { s.write(0x1c, b as u32); }   // guest presets TX FIFO
+        // Address mismatch NACKs both directions and queues nothing.
+        assert!(!s.slave_host_write(0x43, &[0x99]));
+        assert_eq!(s.slave_host_read(0x43, &mut [0u8; 4]), None);
+        assert_eq!(s.read(0x08) & ((1 << 5) | (0x3f << 8)), 0);
+        // Host writes: guest RX FIFO + SR addressed/rw=0 + complete/wm ints.
+        assert!(s.slave_host_write(0x42, &[0x10, 0x20, 0x30]));
+        let sr = s.read(0x08);
+        assert_ne!(sr & (1 << 5), 0, "SLAVE_ADDRESSED"); assert_eq!(sr & (1 << 1), 0, "SLAVE_RW=write");
+        assert_eq!((sr >> 8) & 0x3f, 3, "RXFIFO_CNT");
+        assert_eq!(s.int_raw & ((1 << 7) | (1 << 4) | 1), (1 << 7) | (1 << 4) | 1);
+        assert!(s.irq());
+        assert_eq!([s.read(0x1c), s.read(0x1c), s.read(0x1c)], [0x10, 0x20, 0x30]);
+        // Host reads: the guest's preset bytes come back, rw=1.
+        let mut buf = [0u8; 4];
+        assert_eq!(s.slave_host_read(0x42, &mut buf), Some(3));
+        assert_eq!(&buf[..3], b"ABC");
+        let sr = s.read(0x08);
+        assert_ne!(sr & (1 << 1), 0, "SLAVE_RW=read"); assert_eq!((sr >> 18) & 0x3f, 0, "TXFIFO_CNT drained");
+        assert_ne!(s.int_raw & (1 << 1), 0, "TXFIFO_EMPTY below thrhd 4");
+        // Clearing MS_MODE aside: master personality NACKs the slave seam.
+        s.write(0x04, (1 << 4) | 3);
+        assert!(!s.slave_host_write(0x42, &[1]));
+        assert_eq!(s.slave_host_read(0x42, &mut buf), None);
+    }
+    #[test]
+    fn modern_slave_host_write_lands_in_rx_fifo() {
+        let mut s = I2c::new();
+        s.write(0x10, 0x30);
+        s.write(0x1c, 0x5a);                    // preset TX (S3 shares the seam)
+        assert!(!s.slave_host_write(0x31, &[0]));
+        assert!(s.slave_host_write(0x30, &[0x7e]));
+        assert_eq!(s.read(0x1c), 0x7e);
+        let mut buf = [0u8; 2];
+        assert_eq!(s.slave_host_read(0x30, &mut buf), Some(1));
+        assert_eq!(buf[0], 0x5a);
     }
 }

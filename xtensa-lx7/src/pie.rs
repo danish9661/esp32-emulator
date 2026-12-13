@@ -18,6 +18,8 @@ pub struct PieInsn { pub name: &'static str, pub len: u8, pub mask: u32, pub val
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum LdKind { None, Ip, Xp, Ldbc }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum ArithOp { Adds, Subs, Max, Min, Mul { signed: bool } }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Cmp { Eq, Lt, Gt }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum GpioOp { Set, Clr, WrMask, GetIn }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Ams { LdIncp, LdUaup, LdR32Decp, StIncp }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Vld128(Mode), Vld64 { high: bool, mode: Mode }, LdUsar(Mode), Ldbc { w: u8, mode: Mode }, Ldhbc16, Ldqa { w: u8, signed: bool, mode: Mode },
@@ -27,6 +29,7 @@ pub enum Kind {
     Andq, Orq, Xorq, Notq, Vsl32, Vsr32, Slcxxp, Srcxxp, Slci, Srci, SrcQ { qup: bool, ld: Mode }, Srcmb { w: u8 }, SrsAccx,
     Arith { op: ArithOp, w: u8, ld: bool, st: bool }, Vcmp { cmp: Cmp, w: u8 }, Vrelu { w: u8 }, Vprelu { w: u8 }, Vzip { w: u8 }, Vunzip { w: u8 },
     Vmulas { signed: bool, w: u8, accx: bool, ld: LdKind, qup: bool }, Vsmulas { w: u8, ld: bool }, Cmul { store: bool },
+    Bitrev, Xq32 { store: bool }, SrcSt128, CmulS16 { ld: bool, st: bool }, Gpio(GpioOp), R2bf, R2bfSt, FftVstR32Decp, FftAms(Ams),
     LdQr, StQr, MvQr, Unimpl,
 }
 
@@ -45,6 +48,9 @@ pub fn decode(w: u32) -> Option<usize> {
 pub struct Ops { v: [i32; 10], r: [Option<Role>; 10], n: usize }
 impl Ops {
     pub fn get(&self, role: Role) -> i32 { for k in 0..self.n { if self.r[k] == Some(role) { return self.v[k]; } } 0 }
+    /// The `n`-th field carrying `role` (0-based), for the encodings that split one
+    /// operand name into two fields (LDXQ.32/STXQ.32 sel4 + sel8).
+    pub fn getn(&self, role: Role, n: usize) -> i32 { let mut seen = 0; for k in 0..self.n { if self.r[k] == Some(role) { if seen == n { return self.v[k]; } seen += 1; } } 0 }
     pub fn has(&self, role: Role) -> bool { (0..self.n).any(|k| self.r[k] == Some(role)) }
 }
 pub fn extract(w: u32, p: &PieInsn) -> Ops {
@@ -106,6 +112,16 @@ fn fft_cmul(x: u128, y: u128, sel: u32, sar: u32) -> u32 {
     let (yr, yi) = (lane(y, 16, 2 * pair), lane(y, 16, 2 * pair + 1));
     let (re, im) = if sel & 1 == 0 { (xr * yr + xi * yi, xi * yr - xr * yi) }
                    else { (xr * yr - xi * yi, xi * yr + xr * yi) };
+    u32::from((re >> sar) as u16) | (u32::from((im >> sar) as u16) << 16)
+}
+
+/// Reversal of the low `w` bits of `x` (TRM Switchw, pie_trm.json EE.BITREV).
+#[inline] fn rev_bits(x: u32, w: u32) -> u32 { (0..w).fold(0, |r, i| r | (((x >> i) & 1) << (w - 1 - i))) }
+
+/// One EE.CMUL.S16 complex product (pie_trm.json EE.CMUL.S16): lane pair (xr,xi)*(yr,yi),
+/// conj flips the cross terms' signs; low lane real, high lane imaginary, SAR-shifted.
+#[inline] fn cmul_s16_pair(xr: i64, xi: i64, yr: i64, yi: i64, conj: bool, sar: u32) -> u32 {
+    let (re, im) = if conj { (xr * yr + xi * yi, xr * yi - xi * yr) } else { (xr * yr - xi * yi, xr * yi + xi * yr) };
     u32::from((re >> sar) as u16) | (u32::from((im >> sar) as u16) << 16)
 }
 
@@ -290,6 +306,178 @@ fn exec_table<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> Result<(), Trap> 
         Kind::LdQr => { let v = ld(cpu, bus, ar!(As).wrapping_add(o.get(Imm) as u32), 16)?; setq!(Qu, v); }
         Kind::StQr => { st(cpu, bus, ar!(As).wrapping_add(o.get(Imm) as u32), 16, q!(Qs))?; }
         Kind::MvQr => { let s = if o.has(Qs) { q!(Qs) } else { q!(Qx) }; let dst = if o.has(Qu) { Qu } else { Qa }; setq!(dst, s); }
+        Kind::Bitrev => {
+            // pie_table.rs:9 (qa, as); pie_trm.json EE.BITREV operation: lane k is max((as+k)[w-1:0],
+            // Switchw((as+k)[w-1:0])) zero-padded to 16 bits, w = FFT_BIT_WIDTH. Width 3 writes only
+            // lanes 0..5 and zeroes qa[127:96]; width 4 (and the width-10 head the in-tree text
+            // reaches) writes all eight. Widths outside 3..=16 are not defined by the sourced text
+            // (it truncates with "..."), so qa is zeroed rather than trapped.
+            let wdt = cpu.fft_bit_width;
+            let mut r = 0u128;
+            if (3..=16).contains(&wdt) {
+                let mask = (1u32 << wdt) - 1; let a = ar!(As) & 0xffff;
+                let n = if wdt == 3 { 6 } else { 8 };
+                for k in 0..n { let v = (a + k) & mask; set_lane(&mut r, 16, k, u64::from(v.max(rev_bits(v, wdt)))); }
+            }
+            setq!(Qa, r);
+        }
+        Kind::Xq32 { store } => {
+            // pie_table.rs:44/76 (qu/qv, qs, as, sel4, sel8); pie_trm.json EE.LDXQ.32/STXQ.32:
+            // addr = {a[as] + qs16[sel8]*4}[31:2]00, one 32-bit segment (sel4) moves.
+            let (sel4, sel8) = (o.get(Sel) as u32 & 3, o.getn(Sel, 1) as u32 & 7);
+            let addr = ar!(As).wrapping_add((lane_u(q!(Qs), 16, sel8) as u32).wrapping_mul(4));
+            if store { let v = lane_u(q!(Qv), 32, sel4); st(cpu, bus, addr, 4, v as u128)?; }
+            else { let v = ld(cpu, bus, addr, 4)? as u32; let mut r = q!(Qu); set_lane(&mut r, 32, sel4, u64::from(v)); setq!(Qu, r); }
+        }
+        Kind::SrcSt128 => {
+            // pie_table.rs:63 (qs0, qs1, as); pie_trm.json EE.SRCQ.128.ST.INCP:
+            // {qs1,qs0} >> (SAR_BYTE<<3) low 128 bits stored, as += 16.
+            let r = src(q!(Qs0), q!(Qs1), cpu.sar_byte);
+            st(cpu, bus, ar!(As), 16, r)?;
+            post!(Mode::Incp);
+        }
+        Kind::CmulS16 { ld: ldq, st: stq } => {
+            // pie_table.rs:11-13; pie_trm.json EE.CMUL.S16(.LD/.ST.INCP): sel4 bit0 picks the
+            // 64-bit half (segs 0-1 vs 2-3), bit1 the conjugate form; both pairs of the half
+            // are written to qz. The load reads before any commit (fault restart), the store
+            // of the old qv precedes the qz commit, mirroring Kind::Cmul above.
+            let loaded = if ldq { Some(ld(cpu, bus, ar!(As), 16)?) } else { None };
+            let sel = o.get(Sel) as u32 & 3;
+            let (x, y) = (q!(Qx), q!(Qy));
+            let base = if sel & 1 == 0 { 0 } else { 4 };
+            let mut r = q!(Qz);
+            for p in 0..2 { let v = cmul_s16_pair(lane(x, 16, base + 2 * p), lane(x, 16, base + 2 * p + 1), lane(y, 16, base + 2 * p), lane(y, 16, base + 2 * p + 1), sel & 2 != 0, sar); set_lane(&mut r, 32, base / 2 + p, u64::from(v)); }
+            if stq { st(cpu, bus, ar!(As), 16, q!(Qv))?; }
+            setq!(Qz, r);
+            if let Some(v) = loaded { setq!(Qu, v); }
+            if ldq || stq { post!(Mode::Incp); }
+        }
+        Kind::Gpio(op) => {
+            // pie_table.rs:10/23/53/220; pie_trm.json EE.SET_BIT_GPIO_OUT/CLR_BIT_GPIO_OUT/
+            // WR_MASK_GPIO_OUT/GET_GPIO_IN: only GPIO_OUT[7:0] (resp. GPIO_IN[7:0]) moves.
+            // Seam: Cpu carries gpio_out (SR12, state.rs) but no GPIO_IN, and SR12 is not
+            // synced into the S3 peripheral latch the board observes, so the ops also drive
+            // the peripheral over the bus at the S3 GPIO map (base 0x6000_4000; OUT +0x4,
+            // W1TS +0x8, W1TC +0xc, IN +0x3c: esp-periph/src/gpio.rs read/write offsets).
+            const GPIO: u32 = 0x6000_4000;
+            match op {
+                GpioOp::Set => { let m = o.get(Imm) as u32 & 0xff; st(cpu, bus, GPIO + 0x8, 4, m as u128)?; cpu.gpio_out |= m; }
+                GpioOp::Clr => { let m = o.get(Imm) as u32 & 0xff; st(cpu, bus, GPIO + 0xc, 4, m as u128)?; cpu.gpio_out &= !m; }
+                GpioOp::WrMask => {
+                    let (val, mask) = (ar!(As) & 0xff, ar!(Ax) & 0xff);
+                    let old = ld(cpu, bus, GPIO + 0x4, 4)? as u32;
+                    let new = (old & !mask) | (val & mask);
+                    st(cpu, bus, GPIO + 0x4, 4, new as u128)?;
+                    cpu.gpio_out = (cpu.gpio_out & !0xff) | (new & 0xff);
+                }
+                GpioOp::GetIn => { let v = ld(cpu, bus, GPIO + 0x3c, 4)? as u32 & 0xff; setar!(Au, v); }
+            }
+        }
+        Kind::R2bf => {
+            // pie_table.rs:20; pie_trm.json EE.FFT.R2BF.S16: op_a/op_b are splices of qx/qy
+            // (sel2=0: low/high 64-bit halves; sel2=1: alternating 32-bit groups), then
+            // qa0 = [a+b, a-b] over lanes 0..3 and qa1 likewise over lanes 4..7 (wrap).
+            let (x, y) = (q!(Qx), q!(Qy));
+            let m = 0xffff_ffff_ffff_ffffu128;
+            let (a, b) = if o.get(Sel) & 1 == 0 { ((x & m) | (y & m) << 64, (x >> 64) | (y & !m)) }
+                else { ((lane_u(x, 32, 0) as u128) | (lane_u(x, 32, 2) as u128) << 32 | (lane_u(y, 32, 0) as u128) << 64 | (lane_u(y, 32, 2) as u128) << 96,
+                        (lane_u(x, 32, 1) as u128) | (lane_u(x, 32, 3) as u128) << 32 | (lane_u(y, 32, 1) as u128) << 64 | (lane_u(y, 32, 3) as u128) << 96) };
+            let (mut qa0, mut qa1) = (0u128, 0u128);
+            for k in 0..4u32 {
+                set_lane(&mut qa0, 16, k, (lane(a, 16, k) + lane(b, 16, k)) as u64);
+                set_lane(&mut qa0, 16, 4 + k, (lane(a, 16, k) - lane(b, 16, k)) as u64);
+                set_lane(&mut qa1, 16, k, (lane(a, 16, 4 + k) + lane(b, 16, 4 + k)) as u64);
+                set_lane(&mut qa1, 16, 4 + k, (lane(a, 16, 4 + k) - lane(b, 16, 4 + k)) as u64);
+            }
+            setq!(Qa0, qa0); setq!(Qa1, qa1);
+        }
+        Kind::R2bfSt => {
+            // pie_table.rs:21; pie_trm.json EE.FFT.R2BF.S16.ST.INCP: qa0 = qx-qy per lane;
+            // the store concat lists lanes 7..0 MSB-first (as EE.SRC.Q {qs1,qs0}), so lane k
+            // holds sum lane k >> sar4; as += 16. Store before the qa0 commit (fault restart).
+            let (x, y) = (q!(Qx), q!(Qy));
+            let sh = o.get(Sar) as u32 & 3;
+            let (mut qa, mut mem) = (0u128, 0u128);
+            for k in 0..8u32 {
+                set_lane(&mut qa, 16, k, (lane(x, 16, k) - lane(y, 16, k)) as u64);
+                set_lane(&mut mem, 16, k, ((lane(x, 16, k) + lane(y, 16, k)) >> sh) as u64);
+            }
+            st(cpu, bus, ar!(As), 16, mem)?;
+            setq!(Qa0, qa);
+            post!(Mode::Incp);
+        }
+        Kind::FftVstR32Decp => {
+            // pie_table.rs:22; pie_trm.json EE.FFT.VST.R32.DECP: the concat lists
+            // {lane1,lane0,lane3,lane2,lane5,lane4,lane7,lane6} MSB-first, i.e. the four
+            // 32-bit words reversed (halves intact, inverse of LD.R32.DECP's word-reversed
+            // load), each lane arithmetic >>sar2; as -= 16.
+            let v = q!(Qv);
+            let sh = o.get(Sar) as u32 & 1;
+            let mut mem = 0u128;
+            for w in 0..4u32 { for h in 0..2u32 { set_lane(&mut mem, 16, 2 * w + h, (lane(v, 16, 2 * (3 - w) + h) >> sh) as u64); } }
+            st(cpu, bus, ar!(As), 16, mem)?;
+            setar!(As, ar!(As).wrapping_sub(16));
+        }
+        Kind::FftAms(variant) => {
+            // pie_table.rs:14-17; pie_trm.json EE.FFT.AMS.S16.* share one computation on a
+            // lane pair (LD.INCP lanes 2-3, UAUP 0-1, R32.DECP 4-5, ST.INCP 6-7):
+            // t0=xa+ya, t1=xb-yb; sel2 picks the cross-product pairing for (t2,t3) >> SAR;
+            // qz=(t0+t2, t1+t3), qz1=(t0-t2, t3-t1) at those lanes. Loads read before any
+            // commit; the ST store precedes its qz1/at commits (fault restart).
+            let sel = o.get(Sel) as u32 & 1;
+            let (x, y, m) = (q!(Qx), q!(Qy), q!(Qm));
+            let la = match variant { Ams::LdIncp => 2, Ams::LdUaup => 0, Ams::LdR32Decp => 4, Ams::StIncp => 6 };
+            let (xa, xb, ya, yb, ma, mb) = (lane(x, 16, la), lane(x, 16, la + 1), lane(y, 16, la), lane(y, 16, la + 1), lane(m, 16, la), lane(m, 16, la + 1));
+            let (t0, t1) = (xa + ya, xb - yb);
+            let (t2, t3) = if sel == 0 { (((xa - ya) * ma - (xb + yb) * mb) >> sar, ((xa - ya) * mb + (xb + yb) * ma) >> sar) }
+                else { (((xb + yb) * mb + (xa - ya) * ma) >> sar, ((xb + yb) * ma - (xa - ya) * mb) >> sar) };
+            match variant {
+                Ams::LdIncp => {
+                    let loaded = ld(cpu, bus, ar!(As), 16)?;
+                    let (mut rz, mut rz1) = (q!(Qz), q!(Qz1));
+                    set_lane(&mut rz, 16, la, (t0 + t2) as u64); set_lane(&mut rz, 16, la + 1, (t1 + t3) as u64);
+                    set_lane(&mut rz1, 16, la, (t0 - t2) as u64); set_lane(&mut rz1, 16, la + 1, (t3 - t1) as u64);
+                    setq!(Qz, rz); setq!(Qz1, rz1); setq!(Qu, loaded); post!(Mode::Incp);
+                }
+                Ams::LdUaup => {
+                    let loaded = ld(cpu, bus, ar!(As), 16)?;
+                    let (mut rz, mut rz1) = (q!(Qz), q!(Qz1));
+                    set_lane(&mut rz, 16, la, (t0 + t2) as u64); set_lane(&mut rz, 16, la + 1, (t1 + t3) as u64);
+                    set_lane(&mut rz1, 16, la, (t0 - t2) as u64); set_lane(&mut rz1, 16, la + 1, (t3 - t1) as u64);
+                    let ua = cpu.ua_state; let ua_old = ua[0] as u128 | (ua[1] as u128) << 32 | (ua[2] as u128) << 64 | (ua[3] as u128) << 96;
+                    // {dataIn, UA_STATE} MSB-first: src(qs0=UA_STATE, qs1=dataIn) as in EE.SRC.Q.
+                    setq!(Qz, rz); setq!(Qz1, rz1); setq!(Qu, src(ua_old, loaded, cpu.sar_byte));
+                    for (k, word) in cpu.ua_state.iter_mut().enumerate() { *word = (loaded >> (32 * k)) as u32; }
+                    post!(Mode::Incp);
+                }
+                Ams::LdR32Decp => {
+                    let loaded = ld(cpu, bus, ar!(As), 16)?;
+                    let (mut rz, mut rz1) = (q!(Qz), q!(Qz1));
+                    set_lane(&mut rz, 16, la, (t0 + t2) as u64); set_lane(&mut rz, 16, la + 1, (t1 + t3) as u64);
+                    set_lane(&mut rz1, 16, la, (t0 - t2) as u64); set_lane(&mut rz1, 16, la + 1, (t3 - t1) as u64);
+                    let mut qu = 0u128;
+                    for k in 0..4u32 { set_lane(&mut qu, 32, k, lane_u(loaded, 32, 3 - k)); }
+                    setq!(Qz, rz); setq!(Qz1, rz1); setq!(Qu, qu);
+                    setar!(As, ar!(As).wrapping_sub(16));
+                }
+                Ams::StIncp => {
+                    let (qv, at_old) = (q!(Qv), ar!(At));
+                    let mem = if sel == 0 {
+                        let mut mm = 0u128;
+                        set_lane(&mut mm, 16, 0, (sext(at_old as i64 & 0xffff, 16) >> 1) as u64);
+                        set_lane(&mut mm, 16, 1, (sext((at_old >> 16) as i64 & 0xffff, 16) >> 1) as u64);
+                        for k in 0..6u32 { set_lane(&mut mm, 16, 2 + k, (lane(qv, 16, k) >> 1) as u64); }
+                        mm
+                    } else { (at_old as u128) | ((qv & ((1u128 << 96) - 1)) << 32) };
+                    st(cpu, bus, ar!(As), 16, mem)?;
+                    let mut rz1 = q!(Qz1);
+                    set_lane(&mut rz1, 16, la, (t0 - t2) as u64); set_lane(&mut rz1, 16, la + 1, (t3 - t1) as u64);
+                    setq!(Qz1, rz1);
+                    setar!(At, (((t1 + t3) as u16 as u32) << 16) | ((t0 + t2) as u16 as u32));
+                    post!(Mode::Incp);
+                }
+            }
+        }
         Kind::Unimpl => return Err(Trap::Unimplemented(cpu.pc, w)),
     }
     let extra = match cpu.approximate_pie_mode {
@@ -576,6 +764,368 @@ mod tests {
         assert_ne!(results[0].7, [0, 0], "the loop accumulated");
         assert_eq!(results[1], results[0], "block interpreter differs from single steps");
         assert_eq!(results[2], results[0], "JIT differs from single steps");
+    }
+
+    /// Exact-result interpreter test in the FPU test's style (exec.rs `fpu_add_and_mul_s_exact`):
+    /// load two 128-bit vectors with `ee.vld.128.ip`, saturate-add them lane-wise with
+    /// `ee.vadds.s16`, store the result with `ee.vst.128.ip`, and compare every bit —
+    /// register file and memory, including the two saturating lanes (32767+1, -32768-1).
+    #[test]
+    fn vld_vadds_vst_s16_exact() {
+        use Role::*;
+        let base = 0x4037_0000u32;
+        let x: [i16; 8] = [100, -200, 32767, -32768, 0, 12345, -1, 7];
+        let y: [i16; 8] = [23, 200, 1, -1, -5, 20000, -1, -7];
+        let want: [i16; 8] = [123, 0, 32767, -32768, -5, 32345, -2, 0];
+        let bytes = |lanes: &[i16; 8]| -> Vec<u8> { lanes.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        let mut p = Vec::new();
+        p.extend(pie_op("ee.vld.128.ip", &[(Qu, 0), (As, 8), (Imm, 16)]));
+        p.extend(pie_op("ee.vld.128.ip", &[(Qu, 1), (As, 9), (Imm, 16)]));
+        p.extend(pie_op("ee.vadds.s16", &[(Qa, 2), (Qx, 0), (Qy, 1)]));
+        p.extend(pie_op("ee.vst.128.ip", &[(Qv, 2), (As, 10), (Imm, 16)]));
+
+        let mut ram = FlatRam::new(base, 64 * 1024);
+        ram.mem[..p.len()].copy_from_slice(&p);
+        ram.mem[0x1000..0x1010].copy_from_slice(&bytes(&x));
+        ram.mem[0x1100..0x1110].copy_from_slice(&bytes(&y));
+        ram.mem[0x1200..0x1210].fill(0xee);
+
+        let mut cpu = Cpu::new(0);
+        cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3;
+        for (r, v) in [(8, base + 0x1000), (9, base + 0x1100), (10, base + 0x1200)] { cpu.set_ar(r, v); }
+        for _ in 0..4 { crate::step(&mut cpu, &mut ram).expect("no traps"); }
+
+        assert_eq!(cpu.qr[0], u128::from_le_bytes(bytes(&x).try_into().unwrap()), "loaded q0 bits");
+        assert_eq!(cpu.qr[1], u128::from_le_bytes(bytes(&y).try_into().unwrap()), "loaded q1 bits");
+        assert_eq!(cpu.qr[2], u128::from_le_bytes(bytes(&want).try_into().unwrap()), "vadds.s16 saturating sums");
+        assert_eq!(&ram.mem[0x1200..0x1210], bytes(&want).as_slice(), "stored q2 bits");
+        assert_eq!((cpu.get_ar(8), cpu.get_ar(9), cpu.get_ar(10)), (base + 0x1010, base + 0x1110, base + 0x1210), ".ip post-increments");
+    }
+
+    /// `ee.bitrev` (pie_trm.json EE.BITREV): lane k is max((a+k) mod 2^w, bit-reversed w-bit
+    /// (a+k)) zero-padded to 16 bits; width 3 fills six lanes and zeroes the top 32 bits.
+    /// The reference reverses via the binary string, not the executor's bit loop.
+    #[test]
+    fn bitrev_exact() {
+        use Role::*;
+        fn rev_str(v: u32, w: u32) -> u32 { let s: String = format!("{:0width$b}", v & ((1 << w) - 1), width = w as usize).chars().rev().collect(); u32::from_str_radix(&s, 2).unwrap() }
+        for (wdt, a) in [(3u32, 0u32), (3, 5), (3, 0xfffdu32), (4, 3), (4, 0xfffe), (10, 0x123), (10, 0xffff), (16, 0x8001)] {
+            let base = 0x4037_0000u32;
+            let p = pie_op("ee.bitrev", &[(Qa, 2), (As, 8)]);
+            let mut ram = FlatRam::new(base, 64 * 1024);
+            ram.mem[..p.len()].copy_from_slice(&p);
+            let mut cpu = Cpu::new(0);
+            cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.fft_bit_width = wdt;
+            cpu.set_ar(8, a);
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            let mask = (1u32 << wdt) - 1;
+            let n = if wdt == 3 { 6 } else { 8 };
+            let mut want = 0u128;
+            for k in 0..n { let v = ((a & 0xffff) + k) & mask; let m = v.max(rev_str(v, wdt)); want |= (m as u128) << (16 * k); }
+            assert_eq!(cpu.qr[2], want, "bitrev w={wdt} a={a:#x}");
+        }
+    }
+
+    /// Set the `occurrence`-th field of `role` in an assembled word (pie_op sets only the
+    /// first): LDXQ.32/STXQ.32 carry sel4 and sel8 under the one role Sel.
+    fn set_field_n(mut w: u32, name: &str, role: Role, occurrence: usize, v: i32) -> Vec<u8> {
+        let p = OPS.iter().find(|p| p.name == name).unwrap();
+        let f = p.fields.iter().filter(|f| f.role == role).nth(occurrence).unwrap();
+        for &(hi, lo, wp) in f.pieces { let n = hi - lo + 1; w |= (((v / f.scale as i32) as u32 >> lo) & ((1 << n) - 1)) << wp; }
+        (0..p.len).map(|k| (w >> (8 * k)) as u8).collect()
+    }
+    fn word_of(bytes: &[u8]) -> u32 { bytes.iter().enumerate().fold(0u32, |w, (k, b)| w | ((*b as u32) << (8 * k))) }
+
+    /// `ee.ldxq.32`/`ee.stxq.32` (pie_trm.json): addr = a[as] + qs16[sel8]*4 (32-bit
+    /// aligned), the sel4 32-bit segment of qu/qv moves.
+    #[test]
+    fn ldxq_stxq_32_exact() {
+        use Role::*;
+        let base = 0x4037_0000u32;
+        let qs_lanes: [u16; 8] = [4, 0x40, 7, 0x100, 0, 0x21, 9, 0x80];
+        let qs: u128 = qs_lanes.iter().enumerate().fold(0u128, |q, (k, v)| q | ((*v as u128) << (16 * k)));
+        let qv_words: [u32; 4] = [0xdead_beef, 0x0102_0304, 0x8000_0001, 0xffff_ffff];
+        let qv: u128 = qv_words.iter().enumerate().fold(0u128, |q, (k, v)| q | ((*v as u128) << (32 * k)));
+        for (sel4, sel8) in [(0u32, 0u32), (2, 3), (3, 5), (1, 7), (3, 4)] {
+            // address addend uses qs16[sel8] as an unsigned 16-bit lane times 4.
+            let addr = (base + 0x2000) + qs_lanes[sel8 as usize] as u32 * 4;
+            let sentinel = 0x5555_aaaa_u128;
+            // LDXQ: load mem32 -> qu segment sel4, other segments intact, as unchanged.
+            let w = word_of(&pie_op("ee.ldxq.32", &[(Qu, 4), (Qs, 1), (As, 8), (Sel, sel4 as i32)]));
+            let prog = set_field_n(w, "ee.ldxq.32", Sel, 1, sel8 as i32);
+            let mut ram = FlatRam::new(base, 64 * 1024);
+            ram.mem[..prog.len()].copy_from_slice(&prog);
+            ram.mem[(addr - base) as usize..(addr - base) as usize + 4].copy_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+            let mut cpu = Cpu::new(0);
+            cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3;
+            cpu.set_ar(8, base + 0x2000); cpu.qr[1] = qs; cpu.qr[4] = sentinel;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            let want = (sentinel & !((0xffff_ffffu128) << (32 * sel4))) | ((0xa1b2_c3d4u128) << (32 * sel4));
+            assert_eq!(cpu.qr[4], want, "ldxq sel4={sel4} sel8={sel8}");
+            assert_eq!(cpu.get_ar(8), base + 0x2000, "ldxq leaves as");
+            // STXQ: store qv segment sel4 -> mem32, as unchanged.
+            let w = word_of(&pie_op("ee.stxq.32", &[(Qv, 5), (Qs, 1), (As, 8), (Sel, sel4 as i32)]));
+            let prog = set_field_n(w, "ee.stxq.32", Sel, 1, sel8 as i32);
+            let mut ram = FlatRam::new(base, 64 * 1024);
+            ram.mem[..prog.len()].copy_from_slice(&prog);
+            let mut cpu = Cpu::new(0);
+            cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3;
+            cpu.set_ar(8, base + 0x2000); cpu.qr[1] = qs; cpu.qr[5] = qv;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            assert_eq!(&ram.mem[(addr - base) as usize..(addr - base) as usize + 4], &qv_words[sel4 as usize].to_le_bytes(), "stxq sel4={sel4} sel8={sel8}");
+            assert_eq!(cpu.get_ar(8), base + 0x2000, "stxq leaves as");
+        }
+    }
+
+    /// `ee.srcq.128.st.incp`: stores the low 128 bits of {qs1,qs0} >> SAR_BYTE*8 and
+    /// advances as by 16 (unaligned as stores 16-aligned, per the st helper).
+    #[test]
+    fn srcq_128_st_incp_exact() {
+        use Role::*;
+        let base = 0x4037_0000u32;
+        let qs0: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let qs1: u128 = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef;
+        for (sar_byte, off) in [(0u32, 0x1000u32), (1, 0x1010), (5, 0x1023), (15, 0x1040)] {
+            let prog = pie_op("ee.srcq.128.st.incp", &[(Qs0, 0), (Qs1, 1), (As, 8)]);
+            let mut ram = FlatRam::new(base, 64 * 1024);
+            ram.mem[..prog.len()].copy_from_slice(&prog);
+            let mut cpu = Cpu::new(0);
+            cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.sar_byte = sar_byte;
+            cpu.set_ar(8, base + off); cpu.qr[0] = qs0; cpu.qr[1] = qs1;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            let sh = sar_byte * 8;
+            let want = if sh == 0 { qs0 } else { (qs0 >> sh) | (qs1 << (128 - sh)) };
+            let at = (off & !15) as usize;
+            assert_eq!(&ram.mem[at..at + 16], &want.to_le_bytes(), "sar_byte={sar_byte} off={off:#x}");
+            assert_eq!(cpu.get_ar(8), base + off + 16, "as += 16 from the unaligned value");
+        }
+    }
+
+    /// EE.CMUL.S16 family against TRM formulas recomputed here: sel bit0 = 64-bit half,
+    /// bit1 = conjugate; real in the low lane, imaginary in the high lane, >> SAR.
+    #[test]
+    fn cmul_s16_family_exact() {
+        use Role::*;
+        fn pair(xr: i64, xi: i64, yr: i64, yi: i64, conj: bool, sar: u32) -> u32 {
+            let (re, im) = if conj { (xr * yr + xi * yi, xr * yi - xi * yr) } else { (xr * yr - xi * yi, xr * yi + xi * yr) };
+            ((re >> sar) as u16 as u32) | (((im >> sar) as u16 as u32) << 16)
+        }
+        let base = 0x4037_0000u32;
+        let x: [i16; 8] = [100, -200, 32767, -32768, 0, 12345, -1, 7];
+        let y: [i16; 8] = [23, 200, 1, -1, -5, 20000, -1, -7];
+        let pack = |lanes: &[i16; 8]| lanes.iter().enumerate().fold(0u128, |q, (k, v)| q | (((*v as u16) as u128) << (16 * k)));
+        let qx = pack(&x); let qy = pack(&y);
+        let qz0: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let qv: u128 = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef;
+        for sel in 0..4u32 {
+            for sar in [0u32, 1, 15, 31] {
+                let bl = if sel & 1 == 0 { 0usize } else { 4 };
+                let mut want = qz0;
+                for p in 0..2usize { let seg = (bl as u32) / 2 + p as u32; let v = pair(x[bl + 2 * p] as i64, x[bl + 2 * p + 1] as i64, y[bl + 2 * p] as i64, y[bl + 2 * p + 1] as i64, sel & 2 != 0, sar); want = (want & !((0xffff_ffffu128) << (32 * seg))) | ((v as u128) << (32 * seg)); }
+                let setup = |cpu: &mut Cpu, ram: &mut FlatRam| {
+                    cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.sar = sar;
+                    cpu.set_ar(8, base + 0x1000); cpu.qr[0] = qx; cpu.qr[1] = qy; cpu.qr[2] = qz0; cpu.qr[5] = qv;
+                    ram.mem[0x1000..0x1010].copy_from_slice(&0xcafe_f00d_dead_beef_u128.to_le_bytes());
+                };
+                // plain
+                let prog = pie_op("ee.cmul.s16", &[(Qz, 2), (Qx, 0), (Qy, 1), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                let mut cpu = Cpu::new(0); setup(&mut cpu, &mut ram);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                assert_eq!(cpu.qr[2], want, "cmul sel={sel} sar={sar}");
+                // ld.incp
+                let prog = pie_op("ee.cmul.s16.ld.incp", &[(Qu, 4), (As, 8), (Qz, 2), (Qx, 0), (Qy, 1), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                let mut cpu = Cpu::new(0); setup(&mut cpu, &mut ram);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                assert_eq!((cpu.qr[2], cpu.qr[4], cpu.get_ar(8)), (want, 0xcafe_f00d_dead_beefu128, base + 0x1010), "cmul.ld sel={sel} sar={sar}");
+                // st.incp: memory gets the old qv, qz gets the product
+                let prog = pie_op("ee.cmul.s16.st.incp", &[(Qv, 5), (As, 8), (Qz, 2), (Qx, 0), (Qy, 1), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                let mut cpu = Cpu::new(0); setup(&mut cpu, &mut ram);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                assert_eq!(cpu.qr[2], want, "cmul.st sel={sel} sar={sar}");
+                assert_eq!(&ram.mem[0x1000..0x1010], &qv.to_le_bytes(), "cmul.st stores old qv sel={sel}");
+                assert_eq!(cpu.get_ar(8), base + 0x1010, "cmul.st as += 16");
+            }
+        }
+    }
+
+    /// GPIO helpers: SET/CLR write the mask to W1TS/W1TC (0x6000_4008/+0xc) and update the
+    /// SR12 gpio_out low byte; WR_MASK read-modify-writes GPIO_OUT (+0x4) preserving bits
+    /// outside the mask and above bit 7; GET_GPIO_IN zero-extends GPIO_IN[7:0] (+0x3c).
+    /// FlatRam stands in for the peripheral at the same addresses, so the words it
+    /// receives are asserted directly.
+    #[test]
+    fn gpio_helpers_exact() {
+        use Role::*;
+        let rb = 0x6000_3000u32; // program RAM; the GPIO window sits at +0x1000
+        let word = |ram: &FlatRam, off: u32| u32::from_le_bytes(ram.mem[(off - rb) as usize..(off - rb) as usize + 4].try_into().unwrap());
+        let mut p = Vec::new();
+        p.extend(pie_op("ee.set_bit_gpio_out", &[(Imm, 0x0f)]));
+        p.extend(pie_op("ee.clr_bit_gpio_out", &[(Imm, 0x03)]));
+        p.extend(pie_op("ee.wr_mask_gpio_out", &[(As, 8), (Ax, 9)]));
+        p.extend(pie_op("ee.get_gpio_in", &[(Au, 10)]));
+        let mut ram = FlatRam::new(rb, 0x2000);
+        ram.mem[..p.len()].copy_from_slice(&p);
+        let put = |ram: &mut FlatRam, off: u32, v: u32| ram.mem[(off - rb) as usize..(off - rb) as usize + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut ram, 0x6000_4004, 0xaabb_ccdd); // GPIO_OUT
+        put(&mut ram, 0x6000_403c, 0xdead_beef); // GPIO_IN
+        let mut cpu = Cpu::new(0);
+        cpu.pc = rb; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.gpio_out = 0x1000_00f0;
+        cpu.set_ar(8, 0x123); cpu.set_ar(9, 0x1f0); // val low byte 0x23, mask low byte 0xf0
+        for _ in 0..4 { crate::step(&mut cpu, &mut ram).expect("no trap"); }
+        assert_eq!(word(&ram, 0x6000_4008), 0x0f, "W1TS received the set mask");
+        assert_eq!(word(&ram, 0x6000_400c), 0x03, "W1TC received the clr mask");
+        // (0xdd & ~0xf0) | (0x23 & 0xf0) = 0x2d, upper bytes of the OUT word preserved.
+        assert_eq!(word(&ram, 0x6000_4004), 0xaabb_cc2d, "WR_MASK result in GPIO_OUT");
+        assert_eq!(cpu.get_ar(10), 0xef, "GET_GPIO_IN zero-extends GPIO_IN[7:0]");
+        assert_eq!(cpu.gpio_out, 0x1000_002d, "SR12 low byte tracks WR_MASK, bit 28 preserved");
+    }
+
+    /// EE.FFT.R2BF.S16 (+ST.INCP) and EE.FFT.VST.R32.DECP against lane-array references
+    /// rebuilt from the TRM splices here.
+    #[test]
+    fn fft_r2bf_and_vst_r32_exact() {
+        use Role::*;
+        let base = 0x4037_0000u32;
+        let x: [i16; 8] = [100, -200, 32767, -32768, 0, 12345, -1, 7];
+        let y: [i16; 8] = [23, 200, 1, -1, -5, 20000, -1, -7];
+        let pack = |lanes: &[i16; 8]| lanes.iter().enumerate().fold(0u128, |q, (k, v)| q | (((*v as u16) as u128) << (16 * k)));
+        let unpack = |q: u128| -> [i16; 8] { std::array::from_fn(|k| (q >> (16 * k)) as u16 as i16) };
+        let (qx, qy) = (pack(&x), pack(&y));
+        // R2BF: splice index lists are the TRM op_a/op_b lane sources.
+        for sel in 0..2i32 {
+            let (ai, bi): ([usize; 8], [usize; 8]) = if sel == 0 { ([0, 1, 2, 3, 8, 9, 10, 11], [4, 5, 6, 7, 12, 13, 14, 15]) } else { ([0, 1, 4, 5, 8, 9, 12, 13], [2, 3, 6, 7, 10, 11, 14, 15]) };
+            let src = |idx: usize| if idx < 8 { x[idx] } else { y[idx - 8] };
+            let (a, b): ([i32; 8], [i32; 8]) = (std::array::from_fn(|k| src(ai[k]) as i32), std::array::from_fn(|k| src(bi[k]) as i32));
+            let mut want0 = [0i16; 8]; let mut want1 = [0i16; 8];
+            for k in 0..4 { want0[k] = (a[k] + b[k]) as i16; want0[4 + k] = (a[k] - b[k]) as i16; want1[k] = (a[4 + k] + b[4 + k]) as i16; want1[4 + k] = (a[4 + k] - b[4 + k]) as i16; }
+            let prog = pie_op("ee.fft.r2bf.s16", &[(Qa0, 2), (Qa1, 3), (Qx, 0), (Qy, 1), (Sel, sel)]);
+            let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+            let mut cpu = Cpu::new(0); cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.qr[0] = qx; cpu.qr[1] = qy;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            assert_eq!(unpack(cpu.qr[2]), want0, "r2bf qa0 sel={sel}");
+            assert_eq!(unpack(cpu.qr[3]), want1, "r2bf qa1 sel={sel}");
+        }
+        // R2BF.ST.INCP: qa0 = x-y; memory lane k is (x+y)>>sar4 at lane k.
+        for sar4 in [0i32, 2] {
+            let prog = pie_op("ee.fft.r2bf.s16.st.incp", &[(Qa0, 2), (Qx, 0), (Qy, 1), (As, 8), (Sar, sar4)]);
+            let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+            let mut cpu = Cpu::new(0); cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.set_ar(8, base + 0x1000); cpu.qr[0] = qx; cpu.qr[1] = qy;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            let want_qa: [i16; 8] = std::array::from_fn(|k| (x[k] as i32 - y[k] as i32) as i16);
+            assert_eq!(unpack(cpu.qr[2]), want_qa, "r2bf.st qa0 sar4={sar4}");
+            let mem = u128::from_le_bytes(ram.mem[0x1000..0x1010].try_into().unwrap());
+            let want_mem: [i16; 8] = std::array::from_fn(|k| ((x[k] as i32 + y[k] as i32) >> sar4) as i16);
+            assert_eq!(unpack(mem), want_mem, "r2bf.st stored sar4={sar4}");
+            assert_eq!(cpu.get_ar(8), base + 0x1010);
+        }
+        // VST.R32.DECP: lanes >>sar2, 32-bit words reversed, as -= 16.
+        for sar2 in [0i32, 1] {
+            let prog = pie_op("ee.fft.vst.r32.decp", &[(Qv, 1), (As, 8), (Sar, sar2)]);
+            let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+            let mut cpu = Cpu::new(0); cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.set_ar(8, base + 0x1010); cpu.qr[1] = qy;
+            crate::step(&mut cpu, &mut ram).expect("no trap");
+            let mem = u128::from_le_bytes(ram.mem[0x1010..0x1020].try_into().unwrap());
+            let want: [i16; 8] = std::array::from_fn(|k| (y[2 * (3 - k / 2) + k % 2] as i32 >> sar2) as i16);
+            assert_eq!(unpack(mem), want, "vst.r32 sar2={sar2}");
+            assert_eq!(cpu.get_ar(8), base + 0x1000, "vst.r32 as -= 16");
+        }
+    }
+
+    /// EE.FFT.AMS.S16 x4 against the shared TRM computation recomputed here on the
+    /// variant's lane pair; memory forms, UA shift/update, word reversal and the
+    /// ST splice into `at` are all checked bit-exact.
+    #[test]
+    fn fft_ams_family_exact() {
+        use Role::*;
+        let base = 0x4037_0000u32;
+        let x: [i16; 8] = [100, -200, 32767, -32768, 0, 12345, -1, 7];
+        let y: [i16; 8] = [23, 200, 1, -1, -5, 20000, -1, -7];
+        let m: [i16; 8] = [1000, -1000, 30000, -30000, 7, -7, 16384, -16384];
+        let pack = |lanes: &[i16; 8]| lanes.iter().enumerate().fold(0u128, |q, (k, v)| q | (((*v as u16) as u128) << (16 * k)));
+        let unpack = |q: u128| -> [i16; 8] { std::array::from_fn(|k| (q >> (16 * k)) as u16 as i16) };
+        let (qx, qy, qm) = (pack(&x), pack(&y), pack(&m));
+        let mem128: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        fn temps(x: &[i16; 8], y: &[i16; 8], m: &[i16; 8], la: usize, sel: u32, sar: u32) -> (i64, i64, i64, i64) {
+            let (xa, xb, ya, yb, ma, mb) = (x[la] as i64, x[la + 1] as i64, y[la] as i64, y[la + 1] as i64, m[la] as i64, m[la + 1] as i64);
+            let (t0, t1) = (xa + ya, xb - yb);
+            let (t2, t3) = if sel == 0 { (((xa - ya) * ma - (xb + yb) * mb) >> sar, ((xa - ya) * mb + (xb + yb) * ma) >> sar) }
+                else { (((xb + yb) * mb + (xa - ya) * ma) >> sar, ((xb + yb) * ma - (xa - ya) * mb) >> sar) };
+            (t0, t1, t2, t3)
+        }
+        let qz0: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let qz10: u128 = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef;
+        let setup = |cpu: &mut Cpu, sar: u32| {
+            cpu.pc = base; cpu.ps = 0; cpu.cpenable = 1 << 3; cpu.sar = sar;
+            cpu.qr[0] = qx; cpu.qr[1] = qy; cpu.qr[2] = qz0; cpu.qr[3] = qz10; cpu.qr[6] = qm; cpu.qr[5] = 0xa5a5_1234_5678_9abc_def0_0f0f_1357_2468;
+        };
+        for sel in 0..2u32 {
+            for sar in [0u32, 13] {
+                // LD.INCP (lanes 2-3)
+                let (t0, t1, t2, t3) = temps(&x, &y, &m, 2, sel, sar);
+                let prog = pie_op("ee.fft.ams.s16.ld.incp", &[(Qu, 4), (As, 8), (Qz, 2), (Qz1, 3), (Qx, 0), (Qy, 1), (Qm, 6), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                ram.mem[0x1000..0x1010].copy_from_slice(&mem128.to_le_bytes());
+                let mut cpu = Cpu::new(0); setup(&mut cpu, sar); cpu.set_ar(8, base + 0x1000);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                let (lz, lz1) = (unpack(cpu.qr[2]), unpack(cpu.qr[3]));
+                assert_eq!((lz[2], lz[3], lz1[2], lz1[3]), ((t0 + t2) as i16, (t1 + t3) as i16, (t0 - t2) as i16, (t3 - t1) as i16), "ams.ld lanes sel={sel} sar={sar}");
+                assert_eq!((lz[0], lz[4], lz1[7]), ((qz0) as u16 as i16, (qz0 >> 64) as u16 as i16, (qz10 >> 112) as u16 as i16), "ams.ld other lanes intact");
+                assert_eq!((cpu.qr[4], cpu.get_ar(8)), (mem128, base + 0x1010), "ams.ld qu/as");
+                // LD.INCP.UAUP (lanes 0-1), sar_byte shift of {loaded, UA_STATE}
+                let (t0, t1, t2, t3) = temps(&x, &y, &m, 0, sel, sar);
+                let ua_old: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+                for sar_byte in [0u32, 3] {
+                    let prog = pie_op("ee.fft.ams.s16.ld.incp.uaup", &[(Qu, 4), (As, 8), (Qz, 2), (Qz1, 3), (Qx, 0), (Qy, 1), (Qm, 6), (Sel, sel as i32)]);
+                    let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                    ram.mem[0x1000..0x1010].copy_from_slice(&mem128.to_le_bytes());
+                    let mut cpu = Cpu::new(0); setup(&mut cpu, sar); cpu.set_ar(8, base + 0x1000); cpu.sar_byte = sar_byte;
+                    for (k, word) in cpu.ua_state.iter_mut().enumerate() { *word = (ua_old >> (32 * k)) as u32; }
+                    crate::step(&mut cpu, &mut ram).expect("no trap");
+                    let (lz, lz1) = (unpack(cpu.qr[2]), unpack(cpu.qr[3]));
+                    assert_eq!((lz[0], lz[1], lz1[0], lz1[1]), ((t0 + t2) as i16, (t1 + t3) as i16, (t0 - t2) as i16, (t3 - t1) as i16), "ams.uaup lanes sel={sel} sar={sar}");
+                    let sh = sar_byte * 8;
+                    let want_qu = if sh == 0 { ua_old } else { (ua_old >> sh) | (mem128 << (128 - sh)) };
+                    assert_eq!(cpu.qr[4], want_qu, "ams.uaup qu sar_byte={sar_byte}");
+                    assert_eq!(cpu.ua_state, [mem128 as u32, (mem128 >> 32) as u32, (mem128 >> 64) as u32, (mem128 >> 96) as u32], "ams.uaup UA_STATE := loaded");
+                    assert_eq!(cpu.get_ar(8), base + 0x1010);
+                }
+                // LD.R32.DECP (lanes 4-5), word-reversed load, as -= 16
+                let (t0, t1, t2, t3) = temps(&x, &y, &m, 4, sel, sar);
+                let prog = pie_op("ee.fft.ams.s16.ld.r32.decp", &[(Qu, 4), (As, 8), (Qz, 2), (Qz1, 3), (Qx, 0), (Qy, 1), (Qm, 6), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                ram.mem[0x1000..0x1010].copy_from_slice(&mem128.to_le_bytes());
+                let mut cpu = Cpu::new(0); setup(&mut cpu, sar); cpu.set_ar(8, base + 0x1000);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                let (lz, lz1) = (unpack(cpu.qr[2]), unpack(cpu.qr[3]));
+                assert_eq!((lz[4], lz[5], lz1[4], lz1[5]), ((t0 + t2) as i16, (t1 + t3) as i16, (t0 - t2) as i16, (t3 - t1) as i16), "ams.r32 lanes sel={sel} sar={sar}");
+                let want_qu: u128 = (0..4u32).fold(0u128, |q, k| q | (((mem128 >> (32 * (3 - k))) as u32 as u128) << (32 * k)));
+                assert_eq!((cpu.qr[4], cpu.get_ar(8)), (want_qu, base + 0x1000 - 16), "ams.r32 qu reversed, as -= 16");
+                // ST.INCP (lanes 6-7): qz1 lanes, at = {t1+t3, t0+t2}, store splice
+                let (t0, t1, t2, t3) = temps(&x, &y, &m, 6, sel, sar);
+                let qv: u128 = 0xa5a5_1234_5678_9abc_def0_0f0f_1357_2468;
+                let at_old: u32 = 0x8001_7fff;
+                let prog = pie_op("ee.fft.ams.s16.st.incp", &[(Qv, 5), (Qz1, 3), (At, 9), (As, 8), (Qx, 0), (Qy, 1), (Qm, 6), (Sel, sel as i32)]);
+                let mut ram = FlatRam::new(base, 64 * 1024); ram.mem[..prog.len()].copy_from_slice(&prog);
+                let mut cpu = Cpu::new(0); setup(&mut cpu, sar); cpu.set_ar(8, base + 0x1000); cpu.set_ar(9, at_old);
+                crate::step(&mut cpu, &mut ram).expect("no trap");
+                let lz1 = unpack(cpu.qr[3]);
+                assert_eq!((lz1[6], lz1[7]), ((t0 - t2) as i16, (t3 - t1) as i16), "ams.st qz1 sel={sel} sar={sar}");
+                assert_eq!(cpu.qr[2], qz0, "ams.st leaves qz");
+                assert_eq!(cpu.get_ar(9), (((t1 + t3) as u16 as u32) << 16) | ((t0 + t2) as u16 as u32), "ams.st at");
+                assert_eq!(cpu.get_ar(8), base + 0x1010, "ams.st as += 16");
+                let mem = u128::from_le_bytes(ram.mem[0x1000..0x1010].try_into().unwrap());
+                if sel == 0 {
+                    let want: [i16; 8] = std::array::from_fn(|k| if k == 0 { (at_old as u16 as i16) >> 1 } else if k == 1 { ((at_old >> 16) as u16 as i16) >> 1 } else { (qv >> (16 * (k - 2))) as u16 as i16 >> 1 });
+                    assert_eq!(unpack(mem), want, "ams.st sel0 store >>1 splice");
+                } else {
+                    assert_eq!(mem, (at_old as u128) | ((qv & ((1u128 << 96) - 1)) << 32), "ams.st sel1 store splice");
+                }
+            }
+        }
     }
 
     #[test]

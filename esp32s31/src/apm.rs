@@ -134,6 +134,67 @@ impl Apm {
 mod tests {
     use super::*;
     #[test]
+    fn unrouted_allows_everything_and_address_decode_edges() {
+        let mut a = Apm::default();
+        assert!(a.unrouted());
+        assert_eq!(a.function_controls(), [15, 127, 63, 15]);
+        for access in [0, 1, 2, 99] {
+            assert!(a.allows(0xdead_0000, access));
+            assert_eq!(a.check(0xdead_0000, 4, access), Ok(()));
+        }
+        assert_eq!(a.last_denial, None);
+        // Address decode: each bank is 0x400 bytes, misaligned faults first.
+        for &b in &BASES { assert!(Apm::is_mmio(b)); assert!(Apm::is_mmio(b + 0x3fc)); }
+        // Banks 1..3 are contiguous (BASES spaced 0x400), so b+0x400
+        // lands in the next bank there; the outer edges decode to nothing.
+        assert!(Apm::is_mmio(BASES[1] + 0x400));
+        assert!(!Apm::is_mmio(BASES[0] + 0x400));
+        assert!(!Apm::is_mmio(BASES[3] + 0x400));
+        assert!(!Apm::is_mmio(BASES[0] - 4));
+        assert_eq!(a.read(BASES[0] + 1), Err(Fault::Misaligned));
+        assert_eq!(a.write(BASES[0] + 2, 0), Err(Fault::Misaligned));
+        assert_eq!(a.read(0), Err(Fault::Unmapped));
+        assert_eq!(a.writes, 0);
+        // Successful writes count; refused writes do not.
+        a.write(BASES[0] + 0x3f8, 0).unwrap();
+        assert_eq!(a.read(BASES[0] + 0x3f8), Ok(0));
+        a.write(BASES[0] + 0x3f8, u32::MAX).unwrap();
+        assert_eq!(a.read(BASES[0] + 0x3f8), Ok(1));
+        assert_eq!(a.writes, 2);
+        assert_eq!(a.write(BASES[0] + 0xc, 0x6000), Err(Fault::Prohibited));
+        assert_eq!(a.writes, 2);
+        // DATE write masks to 28 bits.
+        a.write(BASES[1] + 0x3fc, u32::MAX).unwrap();
+        assert_eq!(a.read(BASES[1] + 0x3fc), Ok(0x0fff_ffff));
+        // Region 1 attr: bit16 in the stored mask locks further writes.
+        let b = BASES[0];
+        a.write(b + 24, u32::MAX).unwrap();
+        assert_eq!(a.read(b + 24), Ok(0x17777));
+        a.write(b + 24, 0).unwrap();
+        assert_eq!(a.read(b + 24), Ok(0x17777), "bit16-locked region ignores later attr writes");
+    }
+    #[test]
+    fn allows_peeks_without_latching_and_check_edges() {
+        let mut a = Apm::default(); let b = BASES[2]; let addr = START[2];
+        a.set_test_route(2, 2, addr, addr + 127).unwrap();
+        a.write(b + ERROR[2], 1).unwrap();
+        a.write(b + 12, 0x7000 & !(1 << 14)).unwrap(); // execute denied
+        assert!(!a.allows(addr, 2));
+        assert!(a.allows(addr, 0));
+        assert!(!a.allows(addr, 3));
+        assert_eq!(a.last_denial, None, "allows() must not latch a denial");
+        assert_eq!(a.read(b + 0xe8), Ok(0), "peek must not set the status bit");
+        assert_eq!(a.check(addr, 4, 2), Err(Fault::Prohibited));
+        assert_eq!(a.last_denial, Some(Denial { domain: 2, path: 2, address: addr, access: 2 }));
+        assert_eq!(a.read(b + 0xe8), Ok(1));
+        // Routed check edges: bad access kind, zero length, overflow end.
+        assert_eq!(a.check(addr, 4, 3), Err(Fault::Prohibited));
+        assert_eq!(a.check(addr, 0, 0), Err(Fault::Unmapped));
+        assert_eq!(a.check(u32::MAX, 2, 0), Err(Fault::Unmapped));
+        assert_eq!(a.check(addr + 128, 4, 2), Ok(()));
+        assert!(a.allows(addr + 128, 2));
+    }
+    #[test]
     fn bank_resets_field_masks_locks_and_unsupported_topology_are_distinct() {
         let mut a = Apm::default();
         for i in 0..4 {

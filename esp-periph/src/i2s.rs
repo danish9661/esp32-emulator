@@ -48,13 +48,16 @@ pub struct I2s {
     /// v2: the rate of each clock source the words' SRC_SEL picks, 0 where it is not known
     /// (`new_v2`: the S31's; `new_v2_p4`: the P4's)
     v2_sources: [u64; 4],
+    /// PDM TX requested (adapter seam, e.g. classic PDM_CONF.TX_PDM_EN): the DMA side still
+    /// carries PCM samples, always in both slots; the on-wire 1-bit PDM stream is not modelled.
+    tx_pdm: bool,
 }
 impl I2s {
     pub fn new(cpu_hz: u64) -> Self {
         let mut ram = RegRam::new();
         // RX_EOF_NUM resets to 0x40: esp32s3 i2s_reg.h:1059, esp32c3 i2s_reg.h:1005, esp32c6 i2s_reg.h:1226.
         ram.write(0x64, 0x40);
-        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), frames_out: 0, keep_pcm: false, bytes_in: 0, tx_started_log: false }
+        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], tx_pdm: false, rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), frames_out: 0, keep_pcm: false, bytes_in: 0, tx_started_log: false }
     }
     /// The P4/S31 register layout (IDF master soc/esp32s31/register/soc/i2s_reg.h, IDF v5.5.4
     /// soc/esp32p4/register/hw_ver3/soc/i2s_reg.h): 0x30-0x40 are RX recombination registers there,
@@ -101,6 +104,65 @@ impl I2s {
     }
     /// Packed DMA sample width, independent of padding in the wire's time slots.
     pub fn sample_bytes(&self) -> usize { (((self.tx_conf1 >> if self.v2 { 14 } else { 13 }) & 0x1f) + 1).div_ceil(8) as usize }
+    /// PDM TX requested through the adapter seam (`set_tx_pdm`); see `tx_pdm`.
+    pub fn tx_pdm(&self) -> bool { self.tx_pdm }
+    pub fn set_tx_pdm(&mut self, on: bool) { if self.tx_pdm != on { self.tx_pdm = on; self.update_rate(); } }
+    /// TX TDM total slots: TX_TDM_CTRL.TOT_CHAN_NUM [19:16] + 1 (IDF v5.5.4
+    /// soc/esp32s3/register/soc/i2s_reg.h:806ff, TX_TDM_CTRL +0x54; the 4-bit field clamps
+    /// the count to 1..=16). Channel enables are CHANn_EN in bits [15:0].
+    pub fn tx_tdm_slots(&self) -> u32 { ((self.tx_tdm_ctrl >> 16) & 0xf) + 1 }
+    /// RX TDM total slots from RX_TDM_CTRL [19:16] + 1 (RX_TDM_CTRL +0x50, i2s_reg.h:686ff).
+    pub fn rx_tdm_slots(&self) -> u32 { ((self.ram.read(0x50) >> 16) & 0xf) + 1 }
+    /// Pack one TX frame at the DMA boundary into the caller's buffer (no allocation, short
+    /// buffers truncate): samples by slot index, honoring TX_TDM_CTRL channel mask and
+    /// TX_TDM_SKIP_MSK_EN (bit 20: inactive slots still consume DMA space, zero-filled).
+    /// Mono emits only the first active slot, as `update_rate` sizes it.
+    pub fn pack_tx_frame(&self, out: &mut [u8], samples: &[i16]) -> usize {
+        Self::tdm_pack(out, samples, self.tx_tdm_ctrl, self.sample_bytes().clamp(1, 4), self.tx_mono())
+    }
+    /// Inverse of `pack_tx_frame` for an RX frame: fills `out` by slot index (inactive slots
+    /// read 0) and returns bytes consumed. RX has no skip-mask bit in this model: inactive
+    /// slots consume no DMA space, matching `rx_data`'s masking.
+    pub fn unpack_rx_frame(&self, bytes: &[u8], out: &mut [i16]) -> usize {
+        let bits = ((self.ram.read(0x28) >> if self.v2 { 14 } else { 13 }) & 31) + 1;
+        Self::tdm_unpack(bytes, out, self.ram.read(0x50), (bits.div_ceil(8) as usize).clamp(1, 4))
+    }
+    fn tdm_pack(out: &mut [u8], samples: &[i16], ctrl: u32, container: usize, mono: bool) -> usize {
+        let slots = ((ctrl >> 16) & 0xf) + 1;
+        let mask = ctrl & ((1u32 << slots) - 1);
+        let skip = ctrl & (1 << 20) != 0;
+        let (mut written, mut emitted) = (0usize, false);
+        for slot in 0..slots {
+            if mask & (1 << slot) == 0 && !skip { continue; }
+            if mono && emitted { break; }
+            let sample = if mask & (1 << slot) != 0 { samples.get(slot as usize).copied().unwrap_or(0) } else { 0 };
+            let word = if container >= 2 { i32::from(sample) << (8 * (container - 2)) } else { i32::from(sample >> 8) };
+            let take = container.min(out.len() - written);
+            out[written..written + take].copy_from_slice(&word.to_le_bytes()[..take]);
+            written += take; emitted = true;
+            if take < container { break; }
+        }
+        written
+    }
+    fn tdm_unpack(bytes: &[u8], out: &mut [i16], ctrl: u32, container: usize) -> usize {
+        let slots = (((ctrl >> 16) & 0xf) + 1).min(out.len() as u32);
+        let mask = ctrl & ((1u32 << slots) - 1);
+        let (mut pos, mut slot) = (0usize, 0u32);
+        while slot < slots {
+            if mask & (1 << slot) == 0 { out[slot as usize] = 0; slot += 1; continue; }
+            if pos + container > bytes.len() { break; }
+            let mut word = 0u32;
+            for (i, b) in bytes[pos..pos + container].iter().enumerate() { word |= (*b as u32) << (8 * i); }
+            out[slot as usize] = match container {
+                1 => i16::from(word as u8 as i8) << 8,
+                2 => word as u16 as i16,
+                3 => ((word << 8) as i32 >> 16) as i16,
+                _ => (word as i32 >> 16) as i16,
+            };
+            pos += container; slot += 1;
+        }
+        pos
+    }
     pub fn read(&self, off: u32) -> u32 {
         match off {
             0xc => self.int_raw, 0x10 => self.int_raw & self.int_ena, 0x14 => self.int_ena,
@@ -175,7 +237,10 @@ impl I2s {
         let active = (self.tx_tdm_ctrl & ((1 << slots) - 1)).count_ones();
         // SKIP_MSK consumes DMA data for inactive slots too. Otherwise only
         // enabled slots have data; mono reuses one sample across the frame.
-        let dma_slots = if self.tx_mono() { u32::from(active != 0) }
+        // PDM TX always carries left+right slots (i2s docs: "PDM TX always has left and
+        // right slots"); the PCM bank keeps the pre-conversion samples (passthrough).
+        let dma_slots = if self.tx_pdm { 2 }
+            else if self.tx_mono() { u32::from(active != 0) }
             else if self.tx_tdm_ctrl & (1 << 20) != 0 { slots } else { active };
         self.bytes_per_frame = self.sample_bytes() as u32 * dma_slots;
     }
@@ -249,5 +314,41 @@ mod v2_tests {
         c.write(0x28, (24 << 7) | (15 << 13) | (15 << 18));
         c.write(0x30, (1 << 26) | (2 << 27) | 25);
         assert_eq!(c.rx_rate(), Some(8000));
+    }
+
+    /// TDM TX frame packing honoring TX_TDM_CTRL (TOT_CHAN_NUM [19:16], CHANn_EN [15:0],
+    /// SKIP_MSK_EN bit 20; IDF v5.5.4 i2s_reg.h:806ff): 4-slot mask sizes bytes_per_frame,
+    /// skip makes inactive slots consume DMA space zero-filled, and pack/unpack round-trips.
+    #[test]
+    fn tdm_tx_pack_unpack_round_trip_and_skip_mask() {
+        let mut i = I2s::new(160_000_000);
+        i.write(0x2c, 15 << 13); // TX_CONF1 BITS_MOD: 16-bit samples
+        i.write(0x54, (3 << 16) | 0b1111);
+        assert_eq!((i.tx_tdm_slots(), i.bytes_per_frame), (4, 8));
+        let samples = [1000i16, -2000, 3000, -4000];
+        let mut buf = [0u8; 16];
+        assert_eq!(i.pack_tx_frame(&mut buf, &samples), 8);
+        let want: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(&buf[..8], &want[..]);
+        i.write(0x28, 15 << 13);
+        i.write(0x50, (3 << 16) | 0b1111);
+        let mut out = [0i16; 16];
+        assert_eq!(i.unpack_rx_frame(&buf[..8], &mut out), 8);
+        assert_eq!(&out[..4], &samples);
+        // Short buffers truncate; nothing panics on guest-sized registers.
+        assert_eq!(i.pack_tx_frame(&mut buf[..3], &samples), 3);
+        assert_eq!(i.unpack_rx_frame(&buf[..3], &mut out), 2);
+        // SKIP_MSK_EN: inactive slots hold DMA space (zero-filled); bytes_per_frame counts all.
+        i.write(0x54, (3 << 16) | (1 << 20) | 0b0101);
+        assert_eq!(i.bytes_per_frame, 8);
+        assert_eq!(i.pack_tx_frame(&mut buf, &samples), 8);
+        let want: Vec<u8> = [1000i16, 0, 3000, 0].into_iter().flat_map(i16::to_le_bytes).collect();
+        assert_eq!(&buf[..8], &want[..]);
+        i.write(0x54, (3 << 16) | 0b0101);
+        assert_eq!(i.bytes_per_frame, 4, "without skip, only active slots carry DMA data");
+        // PDM TX passthrough seam: both slots always, PCM samples unchanged.
+        i.set_tx_pdm(true);
+        assert!(i.tx_pdm());
+        assert_eq!(i.bytes_per_frame, 4, "2 slots x 2 bytes");
     }
 }

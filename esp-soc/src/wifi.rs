@@ -139,6 +139,41 @@ impl ApSecurity {
     }
 }
 
+/// The 802.11 band a channel number belongs to. Derived from the channel alone (the parse
+/// API stores only `channel: u8`), so a 2.4 GHz and a 5 GHz network are told apart by range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum WifiBand {
+    #[default]
+    Ghz24,
+    Ghz5,
+}
+
+/// The band of an 802.11 channel number, standard channel numbering: 2.4 GHz channels 1..=14,
+/// 5 GHz channels 32..=177; anything else (0, 15..=31, 178..) is not a WiFi channel.
+pub fn channel_band(channel: u8) -> Option<WifiBand> {
+    match channel {
+        1..=14 => Some(WifiBand::Ghz24),
+        32..=177 => Some(WifiBand::Ghz5),
+        _ => None,
+    }
+}
+
+/// Whether `channel` is a WiFi channel number in either band (see `channel_band`).
+pub fn valid_wifi_channel(channel: u8) -> bool { channel_band(channel).is_some() }
+
+/// The centre frequency in MHz of an 802.11 channel, standard channel numbering as spec
+/// constants: 2.4 GHz channels 1..=13 sit at 2407 + 5*ch MHz and channel 14 at 2484 MHz;
+/// 5 GHz channels (32..=177) sit at 5000 + 5*ch MHz (channel 36 is 5180 MHz). `None` where
+/// `channel_band` is `None`. Plain `u8` arithmetic, widened before it can overflow.
+pub fn channel_freq_mhz(channel: u8) -> Option<u16> {
+    match channel {
+        1..=13 => Some(2407u16.saturating_add(5 * u16::from(channel))),
+        14 => Some(2484),
+        32..=177 => Some(5000u16.saturating_add(5 * u16::from(channel))),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ApConfig {
     pub ssid: String, pub bssid: [u8; 6], pub channel: u8, pub psk: Option<String>,
@@ -153,6 +188,11 @@ pub struct ApConfig {
 }
 
 impl ApConfig {
+    /// The band `channel` falls in (see `channel_band`); an unparseable channel reads 2.4 GHz.
+    pub fn band(&self) -> WifiBand { channel_band(self.channel).unwrap_or_default() }
+    /// The centre frequency of `channel` in MHz (see `channel_freq_mhz`); 0 where none applies.
+    pub fn freq_mhz(&self) -> u16 { channel_freq_mhz(self.channel).unwrap_or(0) }
+
     /// Parse the shared CLI/browser AP configuration. Unknown keys are errors so a
     /// misspelled passphrase option cannot silently configure an open network.
     pub fn parse(spec: &str) -> Result<Self, String> { Self::parse_spec(spec).map(|(cfg, _)| cfg) }
@@ -172,8 +212,8 @@ impl ApConfig {
             match key {
                 "ssid" => cfg.ssid = value.to_string(),
                 "chan" | "channel" | "ch" => {
-                    cfg.channel = value.parse::<u8>().ok().filter(|n| (1..=14).contains(n))
-                        .ok_or_else(|| format!("invalid WiFi channel '{value}': expected 1 through 14"))?;
+                    cfg.channel = value.parse::<u8>().ok().filter(|n| valid_wifi_channel(*n))
+                        .ok_or_else(|| format!("invalid WiFi channel '{value}': expected 1 through 14 or a 5 GHz channel 32 through 177"))?;
                 }
                 "psk" | "password" | "pass" => cfg.psk = Some(value.to_string()),
                 "mode" => mode = Some(ApSecurity::from_mode(value)?),
@@ -365,8 +405,13 @@ pub struct BeaconAp { pub ssid: String, pub bssid: [u8; 6], pub channel: u8, pub
 pub const BEACONS_MAX: usize = 32;
 
 impl BeaconAp {
+    /// The band `channel` falls in (see `channel_band`); an unparseable channel reads 2.4 GHz.
+    pub fn band(&self) -> WifiBand { channel_band(self.channel).unwrap_or_default() }
+    /// The centre frequency of `channel` in MHz (see `channel_freq_mhz`); 0 where none applies.
+    pub fn freq_mhz(&self) -> u16 { channel_freq_mhz(self.channel).unwrap_or(0) }
+
     /// `--wifi-nearby`'s `key=value,...`: `ssid` (1 to 32 bytes, required), `chan` 1 through 14
-    /// (default 1), `rssi` in dBm (default -60), `secure` 0 or 1 (default 1, WPA2-PSK in the scan),
+    /// or a 5 GHz channel 32 through 177 (default 1), `rssi` in dBm (default -60), `secure` 0 or 1 (default 1, WPA2-PSK in the scan),
     /// `bssid` (default: a locally administered address derived from the SSID, the same every run).
     pub fn parse(spec: &str) -> Result<BeaconAp, String> {
         let mut b = BeaconAp { ssid: String::new(), bssid: [0; 6], channel: 1, rssi: -60, secure: true };
@@ -375,8 +420,8 @@ impl BeaconAp {
             let (key, value) = entry.split_once('=').ok_or_else(|| format!("invalid nearby-network option '{entry}': expected key=value"))?;
             match key {
                 "ssid" => b.ssid = value.to_string(),
-                "chan" | "channel" | "ch" => b.channel = value.parse::<u8>().ok().filter(|n| (1..=14).contains(n))
-                    .ok_or_else(|| format!("invalid nearby-network channel '{value}': expected 1 through 14"))?,
+                "chan" | "channel" | "ch" => b.channel = value.parse::<u8>().ok().filter(|n| valid_wifi_channel(*n))
+                    .ok_or_else(|| format!("invalid nearby-network channel '{value}': expected 1 through 14 or a 5 GHz channel 32 through 177"))?,
                 "rssi" => b.rssi = value.parse::<i8>().map_err(|_| format!("invalid nearby-network rssi '{value}': expected -128 through 127 dBm"))?,
                 "secure" => b.secure = match value { "1" | "true" | "yes" => true, "0" | "false" | "no" => false,
                     _ => return Err(format!("invalid nearby-network secure '{value}': expected 0 or 1")) },

@@ -83,4 +83,21 @@ mod tests {
         assert_eq!(c.take_resets(), [false, false]); assert_eq!(c.read(BOOT1), Ok(0x2f001002));
         assert_eq!(c.write(CTRL1, 15), Err(Fault::Prohibited)); assert_eq!(c.read(CTRL1), Ok(7));
     }
+    #[test]
+    fn from_cpu_latches_core0_stall_and_mmio_window() {
+        let mut c = CoreControl::default();
+        assert_eq!(c.from_cpu_irqs(), [false; 4]);
+        for n in 0..4 {
+            let a = FROM_CPU0 + 4 * n;
+            c.write(a, 1).unwrap(); assert_eq!(c.read(a), Ok(1)); assert!(c.from_cpu_irqs()[n as usize]);
+            c.write(a, 0xfe).unwrap(); assert_eq!(c.read(a), Ok(0)); assert!(!c.from_cpu_irqs()[n as usize]);
+        }
+        c.write(FROM_CPU0, 1).unwrap(); c.write(STALL, 0x8600_0000).unwrap();
+        assert!(!c.running(0)); assert_eq!(c.read(STALLED), Ok(1)); assert!(c.from_cpu_irqs()[0]);
+        assert_eq!(c.write(STALL, 0x1200_0000), Err(Fault::Prohibited)); assert!(!c.running(0));
+        c.write(STALL, 0xff00_0000).unwrap(); assert!(c.running(0));
+        assert!(CoreControl::is_mmio(FROM_CPU0 + 12)); assert!(CoreControl::is_mmio(CTRL0 + 1));
+        assert!(!CoreControl::is_mmio(CTRL0 - 4)); assert!(!CoreControl::is_mmio(FROM_CPU0 + 16));
+        assert_eq!(c.read(CTRL0 - 4), Err(Fault::Unmapped));
+    }
 }

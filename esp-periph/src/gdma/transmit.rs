@@ -73,8 +73,10 @@ pub fn gather_out(memory: &mut impl OutMemory, limit: usize, out: &mut Vec<u8>) 
             memory.writeback(desc, control & !(1 << 31)).map_err(|fault| DmaDescriptorFault::Writeback { descriptor: desc, fault })?;
         }
         memory.out_channel().int_raw |= 1;
+        memory.out_channel().etm_fires[0] = memory.out_channel().etm_fires[0].saturating_add(1);
         if d.eof {
             memory.out_channel().int_raw |= 1 << 1;
+            memory.out_channel().etm_fires[1] = memory.out_channel().etm_fires[1].saturating_add(1);
             memory.out_channel().eof_desc = desc;
             return Ok(d.next);
         }

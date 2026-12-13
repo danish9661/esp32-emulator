@@ -34,9 +34,16 @@ use std::sync::{Arc, Mutex};
 pub const MAX_CAPACITY: usize = 1 << 18;
 /// What the page gets unless it asks for another size.
 pub const DEFAULT_CAPACITY: usize = 4096;
-/// GPIO numbers a trace can name: those of the chip with the most (the P4's 57).
-pub const PINS: usize = esp_periph::gpio::GPIO_MAX_PINS;
-const _: () = assert!(PINS <= 64, "pin masks are u64");
+/// GPIO numbers a trace can name and hold a level for: one per bit of the `u64` pin masks, so
+/// the widest chip described today fits — the S31's 62 pads (0..=61; its pads VALID mask,
+/// `esp32s31` pads, excludes the unbonded 29/41). Which of these a start may name is the
+/// chip's own (`valid_pins`), not this storage bound.
+pub const PINS: usize = 64;
+/// Pins a start may name on a chip that describes none of its pins (`gpio_state` is `None`
+/// for every pin): the P4's 57, the cap before the S31, kept so such a chip refuses 57 and
+/// up exactly as it always has.
+pub const UNDESCRIBED_PINS: usize = esp_periph::gpio::GPIO_MAX_PINS;
+const _: () = assert!(UNDESCRIBED_PINS <= PINS && PINS <= 64, "pin masks are u64");
 /// How old a report must be before it is placed: far more than a board's input edge can trail the
 /// bus. The page's live view trails the run by this much; the VCD includes what still waits.
 pub const SETTLE_NS: u64 = 10_000_000;
@@ -83,6 +90,19 @@ pub struct GpioTrace {
 }
 
 fn bit(pin: u8) -> u64 { if (pin as usize) < PINS { 1u64 << pin } else { 0 } }
+
+/// The pins a `gpio_trace` start may name on a chip, as a mask (bit n = GPIO n): every pin
+/// `described` (the chip's `gpio_state`) describes, when it describes any — its bonded pads
+/// with their holes, so the S31 traces 57..=61 and refuses its unbonded 29/41 and 62 and up,
+/// while the classic, S3, C3, C6 and C5 refuse exactly the numbers their `gpio_state` lacks,
+/// as before — else the first `UNDESCRIBED_PINS` pins.
+pub(crate) fn valid_pins(described: impl Fn(u8) -> bool) -> u64 {
+    let mask = (0..PINS).fold(0, |m, p| m | if described(p as u8) { 1u64 << p } else { 0 });
+    if mask != 0 { mask } else { (1u64 << UNDESCRIBED_PINS) - 1 }
+}
+
+/// Whether a start may name `pin`, given a chip's `valid_pins` mask.
+pub(crate) fn permits(valid: u64, pin: u8) -> bool { valid & bit(pin) != 0 }
 
 impl GpioTrace {
     /// `capacity` is clamped to 1..=`MAX_CAPACITY`; `pins` lists GPIO numbers, empty for all
@@ -426,6 +446,45 @@ mod tests {
         for c in 0..(PENDING_MAX as u64 + 1) { t.record(c, 1, c % 2 == 0); }
         assert_eq!(t.waiting(), PENDING_MAX / 2);
         assert_eq!((t.total(), t.len()), (PENDING_MAX as u64 / 2 + 1, 4));
+    }
+
+    /// The cap a start is checked against is the chip's described pins, not a fixed number:
+    /// the S31 (62 pads, 29/41 unbonded — its pads VALID) traces 57..=61 and refuses 62 and
+    /// up, the classic (`esp32` `gpio_state`: under 40 except 20/24/28..=31) refuses exactly
+    /// as before, and a chip describing none (the P4) keeps the old 57 cap.
+    #[test]
+    fn a_start_names_the_chips_described_pins_not_a_fixed_cap() {
+        let s31 = valid_pins(|p| p < 62 && p != 29 && p != 41);
+        assert_eq!(s31, ((1u64 << 62) - 1) & !(1 << 29) & !(1 << 41));
+        for p in [0, 28, 57, 58, 59, 60, 61] { assert!(permits(s31, p), "S31 pin {p}"); }
+        for p in [29, 41, 62, 63, 200, 255] { assert!(!permits(s31, p), "S31 pin {p}"); }
+
+        let classic = valid_pins(|p| p < 40 && p != 20 && p != 24 && !(28..=31).contains(&p));
+        for p in [0, 19, 21, 23, 27, 32, 39] { assert!(permits(classic, p), "classic pin {p}"); }
+        for p in [20, 24, 28, 29, 30, 31, 40, 56, 57, 61, 62] { assert!(!permits(classic, p), "classic pin {p}"); }
+
+        let undescribed = valid_pins(|_| false);
+        assert_eq!(undescribed, (1u64 << UNDESCRIBED_PINS) - 1);
+        assert!(permits(undescribed, 56) && !permits(undescribed, 57) && !permits(undescribed, 61));
+    }
+
+    /// Storage holds the S31's top pins now (the per-pin levels grew with `PINS`): a trace
+    /// naming 57/61 records their edges and writes their VCD wires; pins nobody named, and a
+    /// repeat at a top pin, stay out.
+    #[test]
+    fn pins_past_the_old_cap_trace_and_save() {
+        let mut t = GpioTrace::new(8, &[57, 61], 1_000_000_000);
+        assert!(t.traces(57) && t.traces(61) && !t.traces(58) && !t.traces(62));
+        t.record(10, 57, true); t.record(20, 61, false); t.record(30, 57, false);
+        t.record(40, 58, true); t.record(50, 62, true); t.record(60, 61, false);
+        t.finish();
+        assert_eq!(held(&t), [(10, 57, true), (20, 61, false), (30, 57, false)]);
+        let vcd = t.to_vcd();
+        assert!(vcd.contains("$var wire 1 g57 gpio57 $end") && vcd.contains("$var wire 1 g61 gpio61 $end"), "{vcd}");
+        assert!(vcd.contains("1g57") && vcd.contains("0g61") && vcd.contains("0g57"), "{vcd}");
+        let mut t = GpioTrace::new(8, &[], 1_000_000_000);   // every pin: the top pins too
+        t.record(10, 61, true); t.finish();
+        assert_eq!(held(&t), [(10, 61, true)]);
     }
 
     #[test]

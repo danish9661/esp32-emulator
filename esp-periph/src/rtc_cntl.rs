@@ -11,6 +11,17 @@ pub fn reset_cause_name(c: u32) -> &'static str {
             12 => "RTC_SW_CPU_RESET", 13 => "RTCWDT_CPU_RESET", 15 => "RTCWDT_BROWN_OUT_RESET", 16 => "RTCWDT_RTC_RESET", 17 => "TG1WDT_CPU_RESET", 18 => "SUPER_WDT_RESET", _ => "?" }
 }
 
+/// Sleep-register offsets inside this block, for chips that mount `RtcCntl` directly.
+/// S3: SLP_TIMER0/1 at 0x04/0x08 (hi 16 bits, bit 16 of TIMER1 is MAIN_TIMER_ALARM_EN),
+/// STATE0.SLEEP_EN at 0x18 bit 31, WAKEUP_STATE.WAKEUP_ENA at 0x3c bits [31:15],
+/// DIG_PWC.DG_WRAP_PD_EN at 0x90 bit 31, SLP_WAKEUP_CAUSE at 0x130 bits [16:0]
+/// (IDF v5.5.4 soc/esp32s3/register/soc/rtc_cntl_reg.h:158-178,:222-228,:571-577,:1774-1780,:3217-3223;
+/// hal/esp32s3/include/hal/rtc_cntl_ll.h:22-29). Timer is bitmap bit 3 (soc/rtc.h:678).
+/// C3 differs only in DIG_PWC 0x88 and cause 0xf8 (esp32c3 rtc_cntl_reg.h:1327, :2171); its mount is not done.
+pub struct SleepRegs { pub wakeup_state: u32, pub ena_shift: u32, pub cause: u32, pub dig_pwc: u32 }
+pub const SLEEP_REGS_S3: SleepRegs = SleepRegs { wakeup_state: 0x3c, ena_shift: 15, cause: 0x130, dig_pwc: 0x90 };
+pub const SLEEP_REGS_C3: SleepRegs = SleepRegs { wakeup_state: 0x3c, ena_shift: 15, cause: 0xf8, dig_pwc: 0x88 };
+
 /// RTC_CNTL: reset control, slow-clock time and the RTC watchdog.
 /// WDTCONFIG0..WDTWPROTECT live at 0x98..0xb0 on S3 and 0x90..0xa8 on C3.
 /// `esp_restart()` on ESP-IDF 5.x arms this watchdog and spins until it resets the chip.
@@ -18,9 +29,53 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                      wdt_base: u32, wdt_count: u64, wdt_stage: usize, wdt_unlocked: bool,
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
+                     /// S3 only (sens_adc): host-set touch pads 1..=14 touched state, and the PAD_ACTIVE mask it last measured.
+                     pub touch_touched: [bool; 14], touch_active: u16,
                      pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64 }
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
+    /// Slow-clock ticks left on the sleep timer, only while SLEEP_EN is set and the timer
+    /// wake source (bitmap bit 3) is enabled. Target 0 means none was written (model choice,
+    /// as on classic); guest values are masked/saturating, never panic.
+    pub fn slp_ticks_left(&self, r: &SleepRegs) -> Option<u64> {
+        if self.ram.read(r.wakeup_state) & (1 << (r.ena_shift + 3)) == 0 || self.ram.read(0x18) & (1 << 31) == 0 { return None; }
+        let target = u64::from(self.ram.read(0x08) & 0xffff) << 32 | u64::from(self.ram.read(0x04));
+        (target != 0).then(|| target.saturating_sub(self.slow_ticks))
+    }
+    /// Deep sleep iff DG_WRAP_PD_EN: IDF sets it for deep and clears it for light sleep
+    /// (esp_hw_support/port/esp32s3/rtc_sleep.c:224-225,:232), likewise on C3.
+    pub fn sleep_is_deep(&self, r: &SleepRegs) -> bool { self.ram.read(r.dig_pwc) & (1 << 31) != 0 }
+    /// Latch WAKEUP_CAUSE and clear SLEEP_EN so the timer fires once.
+    pub fn record_wakeup(&mut self, r: &SleepRegs, cause: u32) {
+        if r.cause == r.wakeup_state { self.ram.write(r.cause, (self.ram.read(r.cause) & !0x1ffff) | (cause & 0x1ffff)); }
+        else { self.ram.write(r.cause, cause & 0x1ffff); }
+        self.ram.write(0x18, self.ram.read(0x18) & !(1 << 31));
+    }
+    /// S3 touch pads are GPIO1..=14 (pad0 is the denoise channel). Classic parity seam.
+    pub fn touch_pad(pin: u8) -> bool { (1..=14).contains(&pin) }
+    pub fn set_touch_input(&mut self, pin: u8, touched: bool) -> bool {
+        if !self.sens_adc || !Self::touch_pad(pin) { return false; }
+        self.touch_touched[(pin - 1) as usize] = touched;
+        true
+    }
+    /// One-shot touch measurement (SENS at +0x800, gated on sens_adc): counts follow the
+    /// classic model (1000 untouched, 300 touched, 0 disabled), clamped to the 22-bit
+    /// PADn_DATA fields. Enabled = TOUCH_SCAN_PAD_MAP (0x110 bits [24:10]) & TOUCH_OUTEN
+    /// (SENS+0x5c bits [14:0]); results land in SENS+0xa4.. STATUSn and CHN_ST MEAS_DONE/
+    /// PAD_ACTIVE (IDF v5.5.4 soc/esp32s3 sens_reg.h:565-613,:735-781; rtc_cntl_reg.h:2925-2943).
+    fn touch_measure(&mut self) {
+        let enabled = ((self.ram.read(0x110) >> 10) & 0x7fff) & (self.ram.read(0x85c) & 0x7fff);
+        let mut active = 0u16;
+        for idx in 0..14usize {
+            let on = enabled & (1 << idx) != 0;
+            let count = if !on { 0 } else if self.touch_touched[idx] { 300 } else { 1000 };
+            if on && self.touch_touched[idx] { active |= 1 << idx; }
+            let off = 0x8a4 + 4 * idx as u32;
+            self.ram.write(off, (self.ram.read(off) & !0x3f_ffff) | count.min(0x3f_ffff));
+        }
+        self.touch_active = active;
+        self.ram.write(0x89c, (1 << 31) | u32::from(active));
+    }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
     /// Advance the watchdog by RTC slow-clock ticks.
     pub fn wdt_tick(&mut self, ticks: u64) {
@@ -48,6 +103,7 @@ impl RtcCntl {
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
+                              touch_touched: [false; 14], touch_active: 0,
                               sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0 };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
@@ -68,6 +124,13 @@ impl RtcCntl {
             0x0 => { if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); } else if v & (1 << 5) != 0 { self.request_reset(RST_SW_CPU); } self.ram.write(off, v & !((1 << 31) | (1 << 5))); }   // OPTIONS0.SW_SYS_RST / SW_PROCPU_RST
             0xc => { if v & (1 << 31) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
             0x80c | 0x830 if self.sens_adc => self.sens_meas(off, v),
+            // TOUCH_CTRL2.START_EN (0x10c bit 15) rising runs one measurement, as
+            // touch_ll_trigger_oneshot_measurement pulses it (touch_sensor_ll.h:454-457;
+            // rtc_cntl_reg.h:2827,2870-2875). SENS+0x5c STATUS_CLR (bit 15) and CHN_ST
+            // CHANNEL_CLR (0x89c bits [29:15]) clear PAD_ACTIVE; neither can forge MEAS_DONE.
+            0x10c if self.sens_adc => { let rising = self.ram.read(off) & (1 << 15) == 0 && v & (1 << 15) != 0; self.ram.write(off, v); if rising { self.touch_measure(); } }
+            0x85c if self.sens_adc => { if v & (1 << 15) != 0 { self.touch_active = 0; self.ram.write(0x89c, self.ram.read(0x89c) & !0x7fff); } self.ram.write(off, v & !(1 << 15)); }
+            0x89c if self.sens_adc => { self.touch_active &= !(((v >> 15) & 0x7fff) as u16); self.ram.write(off, (self.ram.read(off) & !0x7fff) | u32::from(self.touch_active)); }
             _ if off == wdt + 0x18 => { self.wdt_unlocked = v == 0x50D8_3AA1; self.ram.write(off, v); }
             _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } self.ram.write(off, v); } }
             _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } }   // WDTFEED

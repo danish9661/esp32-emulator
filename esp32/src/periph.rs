@@ -50,6 +50,10 @@ const I2C_SIGNALS: [(usize, usize); 2] = [(29, 30), (95, 96)];
 const SRC_UART0: usize = 34;
 const SRC_UART1: usize = 35;
 const SRC_UART2: usize = 36;
+/// ETS_SDIO_HOST_INTR_SOURCE (IDF v5.5.4 components/soc/esp32/include/soc/interrupts.h:55).
+const SRC_SDIO_HOST: usize = 37;
+/// ETS_ETH_MAC_INTR_SOURCE, next enum entry (interrupts.h:56).
+const SRC_EMAC: usize = 38;
 const SRC_RTC_CORE: usize = 46;
 /// DPORT_PRO_CAN_INT_MAP_REG at +0x1b8 (IDF v5.5.4 register/soc/dport_reg.h; ETS_TWAI_INTR_SOURCE 45).
 const SRC_CAN: usize = 45;
@@ -722,6 +726,22 @@ impl Device for ClassicRtc {
         match off {
             0x40 => self.0.ram.read(0x44),
             0x44 => self.0.ram.read(0x44) & self.0.ram.read(0x3c),
+            // ULP hook: LOW_POWER_ST at +0xc0. RDY_FOR_WAKEUP bit 19
+            // (rtc_cntl_reg.h:1817-1822) reads 1 — this model has no
+            // not-ready window before a WAKE can execute (the wake_up.S
+            // example polls exactly this bit). Bit 27 MAIN_STATE_IN_IDLE
+            // is not named in the classic header (only via the DIAG0 lump
+            // at the same address) but is defined for classic ESP32 in
+            // the TRM LOW_POWER_ST table and read by name in IDF's
+            // ulp_instruction_set WAKE example (READ_RTC_REG ..., 27, 1):
+            // 1 = main state machine idle (chip running normally),
+            // 0 = in sleep modes. Composed here from STATE0.SLEEP_EN
+            // (ram 0x18 bit 31), the sleep-request bit sleep.rs acts on
+            // and wake() clears, so it tracks the modelled sleep state.
+            0xc0 => {
+                let v = self.0.read(off) | (1 << 19);
+                if self.0.ram.read(0x18) & (1 << 31) == 0 { v | (1 << 27) } else { v & !(1 << 27) }
+            }
             _ => self.0.read(Self::off(off)),
         }
     }
@@ -1191,30 +1211,715 @@ impl Device for ClassicEfuse {
     }
 }
 
-/// The SDIO slave link controller (SLC, 0x3ff58000), only as far as the mask ROM's download boot needs it.
+/// The SDIO slave link controller (SLC, 0x3ff58000).
 /// `ets_download_boot` runs `slc_init_attach` before it listens on the UART, and that routine writes
 /// SLC_SLC0_TXLINK_STOP (bit 28) to SLC_0TX_LINK_REG (+0x40) and then spins until SLC_SLC0_TXLINK_PARK (bit 31,
 /// read-only) reads 1, i.e. until the link has stopped and parked. IDF v5.5.4 soc/esp32/include/soc/slc_reg.h:
 /// the four link registers are +0x3c SLC_0RX_LINK, +0x40 SLC_0TX_LINK, +0x44 SLC_1RX_LINK, +0x48 SLC_1TX_LINK, each
 /// with RESTART (30), START (29) and STOP (28) as strobes, an address in [19:0] and PARK at bit 31.
-/// No link is ever started here (there is no SDIO host), so every link is always parked. All other SLC
-/// registers are plain read/write storage: nothing in the download path reads their effects.
-pub struct ClassicSlc(pub RegRam);
+/// Naming (IDF v5.5.4 hal/esp32/include/hal/sdio_slave_ll.h: "tx_* regs for host->slave transfers
+/// while rx_* regs for slave->host transfers"): the RX link SENDS guest->host (`send_start` writes
+/// slc0_rx_link, completion is RX_DONE/RX_EOF) and the TX link RECEIVES host->guest (`recv_start`
+/// writes slc0_tx_link, completion is TX_DONE/TX_SUC_EOF). Link state is modelled (START/RESTART
+/// unpark, STOP/CONF0 resets re-park, INTVEC_TOHOST (+0x4c) latches FRHOST, TOKEN0/1 counts follow
+/// WR/INC/INC_MORE, LEN_CONF/LENGTH at +0xe4/+0xe8 track the SLC0 sent length). Descriptor DMA
+/// walks guest DRAM in `SocBus::slc_step` (bus hook): a started link's owned descriptors are
+/// walked bounded (<=256 descs/step/link, <=16 KiB/packet, `dma_range` bounds, owner bit 31),
+/// send payloads land in `host_out` (`take_host_packets`) with RX_DONE/RX_EOF, and host-injected
+/// packets (`slave_host_push`) fill receive descriptors with TX_DONE/TX_SUC_EOF and length/EOF
+/// writeback. Descriptor word0 (sdio_slave_ll.h `sdio_slave_ll_desc_t`, classic): size[11:0],
+/// length[23:12], offset[28:24] (sw), sosf[29], eof[30], owner[31]; buf/next are full DRAM
+/// addresses. The link address is the low 20 bits (`(uint32_t)desc` into the 20-bit addr field),
+/// reconstructed here as 0x3ff0_0000|addr, the same DMA window the classic SPI out/in links use
+/// (spi_ll.h `spi_dma_ll_tx_start`: addr & 0xFFFFF). Send owner writeback follows CONF0
+/// SLC0_RX_AUTO_WRBACK bit 6 / SLC1 bit 22 (slc_reg.h), as `sdio_slave_ll_init` sets it.
+/// Peer SDIO host model (below, `sdio_cmd5/52/53`): the card side of the bus the classic SLC
+/// answers on, at the same packet-queue seam — CMD5 negotiation, CMD3/CMD7 addressing, CMD52
+/// direct access to the CCCR (function 0) and the SLCHOST registers (function 1, addresses
+/// < 0x400), and CMD53 data phases whose bytes are exactly the `host_out`/`host_in` queue
+/// packets (no invented FIFO). HINF (0x3ff4b000) and SLCHOST (0x3ff55000) are mounted as
+/// aliases of this device (delta +0x1000/+0x2000 into `read`/`write`), so guest MMIO and host
+/// CMD52 access share one storage, as on silicon. SLCHOST status bits cover TOHOST, token
+/// edges, RX_SOF/EOF/START, TX_START, RX_UDF, TX_OVF and RX_NEW_PACKET; everything else in
+/// the block is shared storage. Deferred, named: SLCHOST prefetch FIFO words
+/// (PF_DATA/PF_VALID, read 0), RD_RETRY, APBWIN semantics, CIS tuples sourced from the guest's
+/// CIS_CONF registers, function-2 FIFO data, and infinite CMD53 block transfers.
+/// All other SLC registers are plain storage. IDF v5.5.4 soc/esp32/register/soc/sdio_slc_reg.h:
+/// CONF0 +0x0 (SLC0 TX/RX_RST bits 0/1 :192-203, SLC1 bits 16/17 :96-107), INT_RAW/ST/ENA/CLR
+/// +0x4..+0x20 (:205,369,533,697), links +0x3c..+0x48 (:1577-1679), INTVEC_TOHOST +0x4c
+/// (:1711-1723), TOKEN0/1 +0x50..+0x5c (:1725-1851); interrupts.h: ETS_SLC0/1 sources 10/11.
+/// ETS_SLC0_INTR_SOURCE = 10, ETS_SLC1_INTR_SOURCE = 11 (interrupts.h enum order).
+/// The I/O card's bus state (SDIO Simplified Specification §6.14): `Inactive` answers only
+/// CMD5 (and the pre-init IO-reset CMD52 of IDF's slave protocol example); `Command` is where
+/// CMD52/CMD53 live.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum ClassicCardState { #[default] Inactive, Init, Standby, Command }
+
+/// A CMD53 data phase in progress (`sdio_cmd53`): direction, function window, up to `left`
+/// requested bytes, and `packet` = bytes left in this phase's function-1 FIFO packet window
+/// (0x1F800 - address, esp_sdio_slave_protocol.rst "FIFO").
+#[derive(Clone, Copy, Debug)]
+struct ClassicXfer { write: bool, func: u8, addr: u32, incr: bool, left: u32, packet: u32 }
+
+pub struct ClassicSlc {
+    ram: RegRam,
+    running: [bool; 4],
+    int_raw: [u32; 2],
+    token: [u32; 4],
+    /// Current descriptor per link (full DRAM address); recv links fall back to `last`'s next.
+    cur: [u32; 4],
+    last: [u32; 4],
+    kick: [bool; 4],
+    /// SLC0 sent-length accumulator (LEN_CONF +0xe4 / LENGTH +0xe8, 20 bits).
+    len: u32,
+    host_out: Vec<Vec<u8>>, // guest->host packets completed by send (RX) links
+    host_in: Vec<Vec<u8>>,  // host->guest packets awaiting receive (TX) link descriptors
+    // Peer-host / HINF / SLCHOST state (see `sdio_cmd5` etc. and the struct doc). HINF storage
+    // resets: CFG_DATA0 0x2222_6666 (sdio_hinf_reg.h:12-23), CFG_DATA1 SDIO_VER 0x111<<16 |
+    // SDIO_CD_ENABLE | SDIO_ENABLE (sdio_hinf_reg.h:38-43,92-97,116-121), CFG_DATA7 IOREADY0.
+    cfg_data0: u32,
+    cfg_data1: u32,
+    hinf_ram: RegRam,
+    host_ram: RegRam,
+    host_raw: [u32; 2],
+    host_ena: [u32; 2],
+    card_state: ClassicCardState,
+    rca: u16,
+    ioe: u8,
+    ien: u8,
+    bus_ctrl: u8,
+    ehs: bool,
+    blksz: [u16; 3],
+    xfer: Option<ClassicXfer>,
+    /// Bytes already taken from the oldest `host_out` packet by CMD53 reads (packet seam cursor).
+    fifo_rd_off: usize,
+    /// A CMD53 write packet being assembled; queued to `host_in` whole when its packet window
+    /// (0x1F800 - start address) fills.
+    fifo_wr: Vec<u8>,
+    fifo_wr_cap: u32,
+}
+const SRC_SLC0: usize = 10;
+const SRC_SLC1: usize = 11;
 impl ClassicSlc {
     const LINKS: [u32; 4] = [0x3c, 0x40, 0x44, 0x48];
     const STROBES: u32 = 0b111 << 28;
     const PARK: u32 = 1 << 31;
-    fn new() -> Self { Self(RegRam::new()) }
+    const DMA_BASE: u32 = 0x3ff0_0000;
+    const DESC_OWNER: u32 = 1 << 31;
+    const DESC_EOF: u32 = 1 << 30;
+    const MAX_DESCS: usize = 256;
+    const MAX_FRAME: usize = 16_384;
+    const QUEUE_CAP: usize = 64;
+    // INT_RAW bits (sdio_slc_reg.h SLC0INT_RAW): TX_DONE 14, TX_SUC_EOF 15, RX_DONE 16,
+    // RX_EOF 17, TX_DSCR_ERR 19, RX_DSCR_ERR 20.
+    const INT_TX_DONE: u32 = 1 << 14;
+    const INT_TX_SUC_EOF: u32 = 1 << 15;
+    const INT_RX_DONE: u32 = 1 << 16;
+    const INT_RX_EOF: u32 = 1 << 17;
+    const INT_TX_DSCR_ERR: u32 = 1 << 19;
+    const INT_RX_DSCR_ERR: u32 = 1 << 20;
+    const SDIO_IO_FUNCTIONS: u32 = 2;
+    const SDIO_IO_OCR: u32 = 0x00ff_8000;
+    const SDIO_CARD_CAP: u8 = 0x17;
+    const SDIO_FIFO_START: u32 = 0x400;
+    const SDIO_FIFO_END: u32 = 0x1_f800;
+    const SDIO_CIS_ADDR: u32 = 0x1000;
+    // R5 flags (SDIO spec §5.2.1 Table 5-1, as in esp-periph/src/sdio.rs).
+    const R5_CMD: u32 = 0x10 << 8;
+    const R5_TRN: u32 = 0x20 << 8;
+    const R5_FUNCTION: u32 = 0x02 << 8;
+    const R5_RANGE: u32 = 0x01 << 8;
+    // HINF_CFG_DATA1 bits the hardware drives (sdio_hinf_reg.h): HIGHSPEED_MODE 3, IOENABLE2 7,
+    // CD_DISABLE 8, FUNC1_EPS 9, EMP 10 (no memory), IOENABLE1 11, FUNC2_EPS 28.
+    const HINF_CFG1_RO: u32 = (1 << 3) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 28);
+    // SLCHOST interrupt bits (sdio_slc_host_reg.h SLC0HOST_INT_RAW): RX_SOF 12, RX_EOF 13,
+    // RX_START 14, TX_START 15, RX_UDF 16, TX_OVF 17, RX_NEW_PACKET 23; token edges at
+    // TOKENx_1TO0 bits 8/9 and TOKENx_0TO1 bits 10/11 (sdio_slc_host_struct.h slc0_int_raw).
+    const HINT_RX_SOF: u32 = 1 << 12;
+    const HINT_RX_EOF: u32 = 1 << 13;
+    const HINT_RX_START: u32 = 1 << 14;
+    const HINT_TX_START: u32 = 1 << 15;
+    const HINT_RX_UDF: u32 = 1 << 16;
+    const HINT_TX_OVF: u32 = 1 << 17;
+    const HINT_RX_NEW_PACKET: u32 = 1 << 23;
+    fn new() -> Self {
+        let mut hinf_ram = RegRam::new();
+        hinf_ram.write(0x1c, 1 << 17); // CFG_DATA7 SDIO_IOREADY0 resets to 1 (sdio_hinf_reg.h:124-129)
+        Self {
+            ram: RegRam::new(), running: [false; 4], int_raw: [0; 2], token: [0; 4], cur: [0; 4], last: [0; 4], kick: [false; 4], len: 0,
+            host_out: Vec::new(), host_in: Vec::new(),
+            cfg_data0: 0x2222_6666, cfg_data1: 0x0111_0011, hinf_ram, host_ram: RegRam::new(), host_raw: [0; 2], host_ena: [0; 2],
+            card_state: ClassicCardState::Inactive, rca: 0, ioe: 0, ien: 0, bus_ctrl: 0, ehs: false, blksz: [512; 3], xfer: None,
+            fifo_rd_off: 0, fifo_wr: Vec::new(), fifo_wr_cap: 0,
+        }
+    }
+    fn link_index(&self, off: u32) -> Option<usize> { Self::LINKS.iter().position(|&l| l == off) }
+    fn ena(&self, slc: usize) -> u32 { self.ram.read(if slc == 0 { 0x0c } else { 0x1c }) }
+    fn irq(&self, slc: usize) -> bool { self.int_raw[slc] & self.ena(slc) != 0 }
+    fn auto_wrback(&self, slc: usize) -> bool { self.ram.read(0x00) & (1 << if slc == 0 { 6 } else { 22 }) != 0 }
+    /// Host seam: queue one host->guest packet for the receive (TX) links, EOF at its end.
+    /// Bytes wait (bounded queue) until a started TX link offers owned descriptors.
+    pub fn slave_host_push(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > Self::MAX_FRAME || self.host_in.len() >= Self::QUEUE_CAP { return false; }
+        self.host_in.push(data.to_vec());
+        true
+    }
+    /// Host seam: drain guest->host packets completed by send (RX) links, oldest first.
+    pub fn take_host_packets(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.host_out) }
+    /// Host seam (bridge): length of the oldest queued guest->host packet, if any.
+    pub fn host_peek_len(&self) -> Option<usize> { self.host_out.first().map(|p| p.len()) }
+    /// Host seam (bridge): pop the oldest queued guest->host packet, if any.
+    pub fn take_host_packet(&mut self) -> Option<Vec<u8>> {
+        if self.host_out.is_empty() { None } else { Some(self.host_out.remove(0)) }
+    }
+    /// Work for `SocBus::slc_step`: a kicked running link, or queued packets on a running recv link.
+    pub fn dma_pending(&self) -> bool {
+        (0..4).any(|i| self.kick[i] && self.running[i])
+            || (!self.host_in.is_empty() && (self.running[1] || self.running[3]))
+    }
+
+    // ------------------------------------------------------------ the peer SDIO host's side
+    // CMD5/3/7/52 semantics mirror the shared core (esp-periph/src/sdio.rs, SDIO Simplified
+    // Specification v3.00) with classic HINF values; CMD53 follows in `sdio_cmd53` below.
+    // `None` is "no response on CMD" (card disabled or wrong bus state).
+    fn sdio_enabled(&self) -> bool { self.cfg_data1 & 1 != 0 }
+
+    fn func1_pending(&self) -> bool { self.host_raw[0] & self.host_ena[0] != 0 }
+
+    /// DAT1 low: function 1 pending with IEN1 and IENM set (spec §6.3), unless HINF masks it
+    /// (SDIO_INT_MASK, sdio_hinf_reg.h:80-85).
+    pub fn sdio_host_interrupt(&self) -> bool {
+        self.sdio_enabled() && self.cfg_data1 & (1 << 6) == 0 && self.ien & 0x03 == 0x03 && self.func1_pending()
+    }
+
+    /// CMD5 IO_SEND_OP_COND (spec §3.2/§3.3; esp_sdio_slave_protocol.rst:60-68): arg 0 asks the
+    /// OCR without starting init (R4 ready=0); arg carrying the OCR starts init -> ready=1.
+    /// R4 = IORDY<<31 | #IO functions<<28 | memory-present(0)<<23 | OCR, as the shared core lays
+    /// it out. Polling CMD5 in Init keeps reporting ready.
+    pub fn sdio_cmd5(&mut self, arg: u32) -> Option<u32> {
+        if !self.sdio_enabled() { return None; }
+        match self.card_state {
+            ClassicCardState::Inactive | ClassicCardState::Init => {
+                if arg & Self::SDIO_IO_OCR != 0 { self.card_state = ClassicCardState::Init; }
+                let ready = self.card_state == ClassicCardState::Init;
+                Some((ready as u32) << 31 | Self::SDIO_IO_FUNCTIONS << 28 | Self::SDIO_IO_OCR)
+            }
+            _ => None,
+        }
+    }
+
+    /// CMD3 SET_RELATIVE_ADDR (spec §4.3): RCA 1 on this card (shared-core precedent).
+    pub fn sdio_cmd3(&mut self) -> Option<u32> {
+        if !self.sdio_enabled() { return None; }
+        match self.card_state {
+            ClassicCardState::Init | ClassicCardState::Standby => {
+                self.rca = 1;
+                self.card_state = ClassicCardState::Standby;
+                Some((self.rca as u32) << 16)
+            }
+            _ => None,
+        }
+    }
+
+    /// CMD7 SELECT_CARD (R1b: bus state as found, ready-for-data bit 8).
+    pub fn sdio_cmd7(&mut self, arg: u32) -> Option<u32> {
+        if !self.sdio_enabled() { return None; }
+        match self.card_state {
+            ClassicCardState::Standby | ClassicCardState::Command => {
+                if arg >> 16 == self.rca as u32 && self.rca != 0 {
+                    let was = self.card_state;
+                    self.card_state = ClassicCardState::Command;
+                    Some((if was == ClassicCardState::Standby { 3 } else { 4 }) << 9 | 1 << 8)
+                } else { self.card_state = ClassicCardState::Standby; None }
+            }
+            _ => None,
+        }
+    }
+
+    /// CMD52 IO_RW_DIRECT (spec §5.1): [31] write, [30:28] function, [27] read-after-write,
+    /// [25:9] address, [7:0] data; R5 = flags<<8 | data byte. The one CMD52 answered before
+    /// Command is the protocol's step-1 IO reset (esp_sdio_slave_protocol.rst:48: write
+    /// 0x06 = 0x08), so a host can reset a powered-on card before CMD5.
+    pub fn sdio_cmd52(&mut self, arg: u32) -> Option<u32> {
+        if !self.sdio_enabled() { return None; }
+        let (write, func, raw, addr, data) = (arg >> 31 != 0, (arg >> 28 & 7) as u8, arg >> 27 & 1 != 0, arg >> 9 & 0x1_ffff, arg as u8);
+        if self.card_state == ClassicCardState::Inactive && write && func == 0 && addr == 0x06 && data == 0x08 {
+            self.sdio_io_reset();
+            return Some(Self::R5_CMD | data as u32);
+        }
+        if self.card_state != ClassicCardState::Command { return None; }
+        if func as u32 > Self::SDIO_IO_FUNCTIONS { return Some(Self::R5_CMD | Self::R5_FUNCTION); }
+        let out = if write {
+            self.sdio_io_write(func, addr, data);
+            if raw { self.sdio_io_read(func, addr) } else { data }
+        } else { self.sdio_io_read(func, addr) };
+        Some(Self::R5_CMD | out as u32)
+    }
+
+    /// CMD53 IO_RW_EXTENDED (spec §5.3): [31] write, [30:28] function, [27] block mode,
+    /// [26] incrementing address, [25:9] address, [8:0] byte or block count. Opens the phase
+    /// (`sdio_cmd53_read`/`sdio_cmd53_write` move bytes); R5_TRN on success. Block mode moves
+    /// count × blksz[func] bytes (byte-mode count 0 = 512 bytes; block count 0 is RANGE —
+    /// infinite transfers are not modelled). Function-1 FIFO phases carry a packet window of
+    /// 0x1F800 − address bytes (esp_sdio_slave_protocol.rst:168-172): reads pull from the
+    /// sending queue and zero-fill past it, writes join the receiving packet and discard
+    /// past the window. Which bytes cross where: exactly the `host_out` packets (guest DMA
+    /// -> host, in order, packet boundaries kept) and exactly one `host_in` packet per FIFO
+    /// packet (host -> guest DMA); no parallel FIFO storage beyond the open packet itself.
+    pub fn sdio_cmd53(&mut self, arg: u32) -> Option<u32> {
+        if !self.sdio_enabled() || self.card_state != ClassicCardState::Command { return None; }
+        let (write, func, block, incr, addr, count) = (arg >> 31 != 0, (arg >> 28 & 7) as u8, arg >> 27 & 1 != 0, arg >> 26 & 1 != 0, arg >> 9 & 0x1_ffff, arg & 0x1ff);
+        if func as u32 > Self::SDIO_IO_FUNCTIONS { return Some(Self::R5_CMD | Self::R5_FUNCTION); }
+        self.fifo_flush(); // retry a write packet held by a full host queue
+        let left = if block { count * self.blksz[func as usize] as u32 } else if count == 0 { 512 } else { count };
+        if left == 0 { return Some(Self::R5_CMD | Self::R5_RANGE); }
+        let packet = if func == 1 && addr >= Self::SDIO_FIFO_START { Self::SDIO_FIFO_END.saturating_sub(addr) } else { 0 };
+        self.xfer = Some(ClassicXfer { write, func, addr, incr, left, packet });
+        Some(Self::R5_TRN)
+    }
+
+    /// Whether a CMD53 data phase is open.
+    pub fn sdio_cmd53_active(&self) -> bool { self.xfer.is_some() }
+
+    /// Card-to-host bytes of the open CMD53 read phase; returns requested bytes filled
+    /// (zero-filled past the FIFO packet window / queued data, RX_UDF latched). 0 with no
+    /// read phase open.
+    pub fn sdio_cmd53_read(&mut self, buf: &mut [u8]) -> usize {
+        let Some(mut x) = self.xfer.filter(|x| !x.write) else { return 0 };
+        let n = (buf.len() as u32).min(x.left) as usize;
+        if x.func == 1 && x.addr >= Self::SDIO_FIFO_START {
+            let take = (n as u32).min(x.packet) as usize;
+            let got = self.fifo_pull(&mut buf[..take]);
+            if got < take { self.host_raw[0] |= Self::HINT_RX_UDF; }
+            buf[got..].fill(0);
+            x.packet -= take as u32;
+        } else {
+            for b in buf[..n].iter_mut() { *b = self.sdio_io_read(x.func, x.addr); if x.incr { x.addr += 1; } }
+            buf[n..].fill(0);
+        }
+        x.left -= n as u32;
+        self.xfer = (x.left > 0).then_some(x);
+        n
+    }
+
+    /// Host-to-card bytes of the open CMD53 write phase; returns requested bytes consumed
+    /// (past the FIFO packet window they are discarded, per the protocol doc). 0 with no
+    /// write phase open.
+    pub fn sdio_cmd53_write(&mut self, data: &[u8]) -> usize {
+        let Some(mut x) = self.xfer.filter(|x| x.write) else { return 0 };
+        let n = (data.len() as u32).min(x.left) as usize;
+        if x.func == 1 && x.addr >= Self::SDIO_FIFO_START {
+            self.fifo_push(&data[..n], x.packet);
+            x.packet = x.packet.saturating_sub(n as u32);
+        } else {
+            for &b in &data[..n] { self.sdio_io_write(x.func, x.addr, b); if x.incr { x.addr += 1; } }
+        }
+        x.left -= n as u32;
+        self.xfer = (x.left > 0).then_some(x);
+        n
+    }
+
+    /// A byte of a function's register space for CMD52. Function-1 FIFO bytes (>= 0x400) are
+    /// handled by the CMD53 data phase (`sdio_io_read`/`sdio_io_write` below match the shared
+    /// core: reads pull from the sending queue, writes join the receiving packet).
+    fn sdio_io_read(&mut self, func: u8, addr: u32) -> u8 {
+        match func {
+            0 => self.cccr_read(addr),
+            1 if addr < Self::SDIO_FIFO_START => (self.host_word(addr & !3) >> ((addr & 3) * 8)) as u8,
+            1 => { let mut b = [0u8]; if self.fifo_pull(&mut b) == 0 { self.host_raw[0] |= Self::HINT_RX_UDF; } b[0] }
+            _ => 0,
+        }
+    }
+
+    fn sdio_io_write(&mut self, func: u8, addr: u32, v: u8) {
+        match func {
+            0 => self.cccr_write(addr, v),
+            1 if addr < Self::SDIO_FIFO_START => self.host_write_byte(addr, v),
+            1 if addr < Self::SDIO_FIFO_END => { self.fifo_push(&[v], Self::SDIO_FIFO_END - addr); }
+            _ => {}
+        }
+    }
+
+    /// The I/O reset (CCCR 0x06 bit 3, spec §4.4): card state back to power-on. The SLC links
+    /// and both packet queues stay as the guest left them (shared-core precedent); an open
+    /// CMD53 write packet is dropped with the phase.
+    fn sdio_io_reset(&mut self) {
+        self.card_state = ClassicCardState::Inactive;
+        self.rca = 0;
+        self.ioe = 0;
+        self.ien = 0;
+        self.ehs = false;
+        self.xfer = None;
+        self.fifo_wr.clear();
+        self.fifo_wr_cap = 0;
+        self.bus_ctrl &= 0x80; // CD Disable survives a reset (spec §6.9)
+        self.blksz = [512; 3];
+    }
+
+    /// CCCR (function 0, 0x00-0x1F) plus the FBR block sizes, mirroring the shared core's table
+    /// (spec §6.9): 0x00/0x01 version nibbles split from HINF SDIO_VER (sdio_hinf_reg.h:38-43;
+    /// the guest driver writes 0x232 via `sdio_slave_ll_init_version`), 0x02 IO_ENABLE,
+    /// 0x03 IO_READY, 0x04 INT_ENABLE, 0x05 INT_PENDING, 0x07 bus interface, 0x08 capability,
+    /// 0x09-0x0B CIS pointer, 0x10/0x11 func0 block size, 0x13 high-speed, 0x110/0x210 func1/2
+    /// block sizes. Unlisted addresses read 0.
+    fn cccr_read(&self, addr: u32) -> u8 {
+        match addr {
+            0x00 => (self.cfg_data1 >> 12) as u8,
+            0x01 => (self.cfg_data1 >> 20 & 0xf) as u8,
+            0x02 => self.ioe,
+            0x03 => self.io_ready(),
+            0x04 => self.ien,
+            0x05 => (self.func1_pending() as u8) << 1,
+            0x07 => self.bus_ctrl,
+            0x08 => Self::SDIO_CARD_CAP,
+            0x09..=0x0b => (Self::SDIO_CIS_ADDR >> (8 * (addr - 0x09))) as u8,
+            0x10 | 0x11 => (self.blksz[0] >> (8 * (addr - 0x10))) as u8,
+            0x13 => (self.cfg_data1 & (1 << 2) != 0) as u8 | (self.ehs as u8) << 1,
+            0x110 | 0x111 => (self.blksz[1] >> (8 * (addr - 0x110))) as u8,
+            0x210 | 0x211 => (self.blksz[2] >> (8 * (addr - 0x210))) as u8,
+            _ => 0,
+        }
+    }
+
+    fn cccr_write(&mut self, addr: u32, v: u8) {
+        match addr {
+            0x02 => self.ioe = v & 0x06,
+            0x04 => self.ien = v & 0x07,
+            0x06 => {
+                if v & 0x08 != 0 { self.sdio_io_reset(); }
+                else if v & 7 != 0 && self.xfer.is_some_and(|x| x.func == v & 7) { self.xfer = None; } // abort (spec §4.9)
+            }
+            0x07 => self.bus_ctrl = v & 0xe3,
+            0x10 => self.blksz[0] = (self.blksz[0] & 0xff00) | v as u16,
+            0x11 => self.blksz[0] = (self.blksz[0] & 0x00ff) | (v as u16) << 8,
+            0x13 => self.ehs = v & 2 != 0 && self.cfg_data1 & (1 << 2) != 0,
+            0x110 => self.blksz[1] = (self.blksz[1] & 0xff00) | v as u16,
+            0x111 => self.blksz[1] = (self.blksz[1] & 0x00ff) | (v as u16) << 8,
+            0x210 => self.blksz[2] = (self.blksz[2] & 0xff00) | v as u16,
+            0x211 => self.blksz[2] = (self.blksz[2] & 0x00ff) | (v as u16) << 8,
+            _ => {}
+        }
+    }
+
+    /// IO Ready: host enabled the function (CCCR 0x02) and the guest set HINF IOREADY
+    /// (cfg_data1 bits 1/5, sdio_hinf_reg.h:86-91,110-115; `sdio_slave_ll_set_ioready`).
+    fn io_ready(&self) -> u8 {
+        ((self.ioe & 2 != 0 && self.cfg_data1 & (1 << 1) != 0) as u8) << 1
+            | ((self.ioe & 4 != 0 && self.cfg_data1 & (1 << 5) != 0) as u8) << 2
+    }
+
+    /// An SLCHOST register as both sides read it (sdio_slc_host_reg.h offsets; guest MMIO at
+    /// 0x3ff55000 and host CMD52 function 1 share this). TOKEN_RDATA (0x44) = SLC0 token1<<16 |
+    /// token0; INT_RAW/ST (_0 0x50/0x58, _1 0x54/0x5c); PKT_LEN (0x60) = the guest's SLC0 length
+    /// (LEN_CHECK 31:20 reads 0, undocumented on the shared core too); CONF_W7's low byte is
+    /// the host's auto-clearing SLAVE_INT, masked on read; INT_CLR reads 0. Everything else
+    /// is shared storage (`host_ram`); PF_DATA (0x48/0x4c) reads 0 (prefetch deferred).
+    fn host_word(&self, off: u32) -> u32 {
+        match off {
+            0x44 => (self.token[1] & 0xfff) << 16 | (self.token[0] & 0xfff),
+            0x48 | 0x4c => 0,
+            0x50 => self.host_raw[0],
+            0x54 => self.host_raw[1],
+            0x58 => self.host_raw[0] & self.host_ena[0],
+            0x5c => self.host_raw[1] & self.host_ena[1],
+            0x60 => self.len & 0xf_ffff,
+            0x8c => self.host_ram.read(off) & !0xff,
+            0xd4 | 0xd8 => 0,
+            0xdc => self.host_ena[0],
+            0xe0 => self.host_ena[1],
+            _ => self.host_ram.read(off),
+        }
+    }
+
+    /// A word the guest writes to SLCHOST (guest MMIO side).
+    fn host_write(&mut self, off: u32, v: u32) {
+        match off {
+            0xd4 => self.host_raw[0] &= !v,
+            0xd8 => self.host_raw[1] &= !v,
+            0xdc => self.host_ena[0] = v,
+            0xe0 => self.host_ena[1] = v,
+            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 => {} // host-read-only
+            _ => self.host_ram.write(off, v),
+        }
+    }
+
+    /// A byte the host writes through function 1 (CMD52/CMD53 register window). CONF_W7's low
+    /// byte interrupts the slave (SLC0 FRHOST bits 0-7; `sdio_slave_ll_host_send_int` reaches
+    /// the same latch via INTVEC_TOHOST).
+    fn host_write_byte(&mut self, addr: u32, b: u8) {
+        let (off, sh) = (addr & 0x3fc, (addr & 3) * 8);
+        let bits = (b as u32) << sh;
+        match off {
+            0xd4 => self.host_raw[0] &= !bits,
+            0xd8 => self.host_raw[1] &= !bits,
+            0x8c if sh == 0 => self.int_raw[0] |= b as u32,
+            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 => {}
+            0xdc => self.host_ena[0] = (self.host_ena[0] & !(0xff << sh)) | bits,
+            0xe0 => self.host_ena[1] = (self.host_ena[1] & !(0xff << sh)) | bits,
+            _ => { let w = self.host_ram.read(off); self.host_ram.write(off, (w & !(0xff << sh)) | bits); }
+        }
+    }
+
+    fn hinf_read(&self, off: u32) -> u32 {
+        match off {
+            0x00 => self.cfg_data0,
+            0x04 => {
+                let ro = (self.ehs as u32) << 3
+                    | ((self.ioe & 4 != 0) as u32) << 7
+                    | ((self.bus_ctrl & 0x80 != 0) as u32) << 8
+                    | ((self.ioe & 2 != 0) as u32) << 11;
+                (self.cfg_data1 & !Self::HINF_CFG1_RO) | ro
+            }
+            _ => self.hinf_ram.read(off),
+        }
+    }
+
+    fn hinf_write(&mut self, off: u32, v: u32) {
+        match off {
+            0x00 => self.cfg_data0 = v,
+            0x04 => self.cfg_data1 = v & !Self::HINF_CFG1_RO,
+            _ => self.hinf_ram.write(off, v),
+        }
+    }
+
+    /// Sending-FIFO pull: bytes from the oldest queued guest->host packet(s), across packet
+    /// boundaries (the host reads one stream; PKT_LEN is its budget). Returns bytes filled;
+    /// the caller zero-fills and raises RX_UDF on a short pull (protocol: zero-filled past
+    /// the data, esp_sdio_slave_protocol.rst:172).
+    fn fifo_pull(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            let Some(front) = self.host_out.first() else { break };
+            if self.fifo_rd_off >= front.len() { self.host_out.remove(0); self.fifo_rd_off = 0; continue; }
+            let take = (front.len() - self.fifo_rd_off).min(out.len() - n);
+            out[n..n + take].copy_from_slice(&front[self.fifo_rd_off..self.fifo_rd_off + take]);
+            self.fifo_rd_off += take;
+            n += take;
+            if self.fifo_rd_off >= self.host_out[0].len() { self.host_out.remove(0); self.fifo_rd_off = 0; }
+        }
+        n
+    }
+
+    /// Receiving-FIFO push: append to the packet being assembled; it queues whole (one
+    /// `host_in` packet for `slc_recv`) when the packet window fills. Bytes past the window
+    /// are discarded (protocol:172) and reported by the returned count. A full host queue
+    /// holds the completed packet for the next flush attempt (mirrors the send-side hold).
+    fn fifo_push(&mut self, data: &[u8], packet_cap: u32) -> usize {
+        if self.fifo_wr_cap == 0 { self.fifo_wr_cap = packet_cap; }
+        let take = (data.len() as u32).min(self.fifo_wr_cap.saturating_sub(self.fifo_wr.len() as u32)) as usize;
+        self.fifo_wr.extend_from_slice(&data[..take]);
+        if self.fifo_wr.len() as u32 >= self.fifo_wr_cap && self.fifo_wr_cap != 0 { self.fifo_flush(); }
+        take
+    }
+
+    fn fifo_flush(&mut self) -> bool {
+        if self.fifo_wr.is_empty() { self.fifo_wr_cap = 0; return true; }
+        if (self.fifo_wr.len() as u32) < self.fifo_wr_cap { return true; } // packet still open (combo legs)
+        if self.host_in.len() >= Self::QUEUE_CAP || self.fifo_wr.len() > Self::MAX_FRAME { self.host_raw[0] |= Self::HINT_TX_OVF; return false; }
+        self.host_in.push(std::mem::take(&mut self.fifo_wr));
+        self.fifo_wr_cap = 0;
+        true
+    }
 }
 impl Device for ClassicSlc {
     fn read(&mut self, off: u32) -> u32 {
-        let v = self.0.read(off);
-        if Self::LINKS.contains(&off) { (v & !Self::STROBES) | Self::PARK } else { v }
+        // Aliased blocks: HINF at +0x1000 (0x3ff4b000), SLCHOST at +0x2000 (0x3ff55000);
+        // the mounts add those deltas (device_set! below).
+        if (0x1000..0x2000).contains(&off) { return self.hinf_read(off - 0x1000); }
+        if off >= 0x2000 { return self.host_word(off - 0x2000); }
+        if let Some(i) = self.link_index(off) {
+            // Strobes act once and read back 0; PARK (bit 31) reads 1 while the link is parked.
+            return (self.ram.read(off) & !Self::STROBES) | if self.running[i] { 0 } else { Self::PARK };
+        }
+        match off {
+            0x04 => self.int_raw[0],
+            0x08 => self.int_raw[0] & self.ram.read(0x0c),
+            0x14 => self.int_raw[1],
+            0x18 => self.int_raw[1] & self.ram.read(0x1c),
+            0x4c => 0,
+            0x50..=0x5c => self.token[((off - 0x50) / 4) as usize] << 16,
+            0xe8 => self.len, // SLC0_LENGTH
+            _ => self.ram.read(off),
+        }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        // The strobes act once and read back as 0; PARK is read-only. Only the address field is kept.
-        self.0.write(off, if Self::LINKS.contains(&off) { v & 0x000f_ffff } else { v });
+        if (0x1000..0x2000).contains(&off) { self.hinf_write(off - 0x1000, v); return WriteEffect::NONE; }
+        if off >= 0x2000 { self.host_write(off - 0x2000, v); return WriteEffect::NONE; }
+        if let Some(i) = self.link_index(off) {
+            if v & (1 << 28) != 0 { self.running[i] = false; self.kick[i] = false; }
+            if v & (1 << 29) != 0 {
+                self.running[i] = true;
+                self.cur[i] = Self::DMA_BASE | (v & 0x000f_ffff);
+                self.last[i] = 0;
+                self.kick[i] = true;
+            }
+            if v & (1 << 30) != 0 && self.running[i] { self.kick[i] = true; }
+            self.ram.write(off, v & 0x000f_ffff);
+            return WriteEffect::NONE;
+        }
+        match off {
+            0x00 => {
+                for (bit, i) in [(0u32, 1usize), (1, 0), (16, 3), (17, 2)] {
+                    if v & (1 << bit) != 0 { self.running[i] = false; self.kick[i] = false; self.cur[i] = 0; self.last[i] = 0; }
+                }
+                self.ram.write(off, v);
+            }
+            0x04 | 0x08 | 0x14 | 0x18 => {} // INT_RAW/INT_ST are hardware-driven
+            0x10 => self.int_raw[0] &= !v,
+            0x20 => self.int_raw[1] &= !v,
+            0x4c => {
+                self.int_raw[0] |= v & 0xff; self.int_raw[1] |= (v >> 16) & 0xff;
+                // The host sees the same TOHOST bits in SLCHOST INT_RAW (0x50/0x54 bits 0-7).
+                self.host_raw[0] |= v & 0xff; self.host_raw[1] |= (v >> 16) & 0xff;
+            }
+            0x50..=0x5c => {
+                let idx = ((off - 0x50) / 4) as usize;
+                let old = self.token[idx];
+                let mut t = old;
+                if v & (1 << 12) != 0 { t = v & 0xfff; }
+                if v & (1 << 13) != 0 { t = (t + 1) & 0xfff; }
+                if v & (1 << 14) != 0 { t = (t + (v & 0xfff)) & 0xfff; }
+                self.token[idx] = t;
+                // Token-count edges latch the host-visible bits (TOKEN0_1TO0/TOKEN1_1TO0
+                // 1->0 at bits 8/9, TOKENx_0TO1 0->1 at bits 10/11, per SLC token index).
+                if old == 1 && t == 0 { self.host_raw[idx / 2] |= 1 << (8 + idx % 2); }
+                if old == 0 && t == 1 { self.host_raw[idx / 2] |= 1 << (10 + idx % 2); }
+            }
+            // SLC0_LEN_CONF (+0xe4): WDATA[19:0], WR bit20, INC bit21, INC_MORE bit22.
+            0xe4 => {
+                let wdata = v & 0xf_ffff;
+                if v & (1 << 20) != 0 { self.len = wdata; }
+                if v & (1 << 21) != 0 { self.len = (self.len + 1) & 0xf_ffff; }
+                if v & (1 << 22) != 0 { self.len = (self.len + wdata) & 0xf_ffff; }
+                // The guest announcing a length raises RX_NEW_PACKET for the host (SLCHOST
+                // INT_RAW bit 23); the driver writes len right after send start.
+                if v & ((1 << 20) | (1 << 21) | (1 << 22)) != 0 { self.host_raw[0] |= Self::HINT_RX_NEW_PACKET; }
+                self.ram.write(off, v);
+            }
+            _ => self.ram.write(off, v),
+        }
         WriteEffect::NONE
+    }
+    fn irq_sources(&self) -> u64 { self.irq(0) as u64 | (self.irq(1) as u64) << 1 }
+}
+
+impl crate::bus::SocBus {
+    /// SLC descriptor DMA (needs DRAM, so it runs on the bus like `eth_step`): send (RX)
+    /// links deliver owned chains to the host queue, receive (TX) links fill owned chains
+    /// from the host queue. Bounded walks (<=256 descs/link/step, <=16 KiB/packet),
+    /// `dma_range` bounds, owner=0 or a wild pointer simply stops that link.
+    pub fn slc_step(&mut self) {
+        if !self.periph.slc.dma_pending() { return; }
+        let before = self.periph.slc.int_raw;
+        for link in 0..4 {
+            if !self.periph.slc.running[link] { continue; }
+            if link % 2 == 0 { self.slc_send(link); } else { self.slc_recv(link); }
+        }
+        if before != self.periph.slc.int_raw { self.irq_dirty = true; }
+    }
+
+    fn slc_send(&mut self, link: usize) {
+        use crate::bus::dma_range;
+        let slc = link / 2;
+        let mut cur = self.periph.slc.cur[link];
+        let mut frame: Vec<u8> = Vec::new();
+        let mut segs: Vec<(u32, u32)> = Vec::new();
+        let mut err = false;
+        let mut held = false;
+        let mut steps = 0usize;
+        while cur != 0 && steps < ClassicSlc::MAX_DESCS {
+            steps += 1;
+            let (Some(w0), Some(buf), Some(next)) = (self.dma_read_word(cur), self.dma_read_word(cur + 4), self.dma_read_word(cur + 8)) else { err = true; break };
+            if w0 & ClassicSlc::DESC_OWNER == 0 { break; }
+            let (size, len) = ((w0 & 0xfff) as usize, ((w0 >> 12) & 0xfff) as usize);
+            if len > size { err = true; break; }
+            match dma_range(buf, len) {
+                Some(r) if frame.len() + len <= ClassicSlc::MAX_FRAME => frame.extend_from_slice(&self.dram[r]),
+                _ => { err = true; break; }
+            }
+            segs.push((cur, w0));
+            cur = next;
+            if w0 & ClassicSlc::DESC_EOF != 0 {
+                if self.periph.slc.host_out.len() >= ClassicSlc::QUEUE_CAP {
+                    // Host queue full: hold the completed packet — no
+                    // writeback, no DONE bits; descriptors stay owned and
+                    // slc_step retries next tick (kick stays set below).
+                    held = true;
+                    break;
+                }
+                self.periph.slc.host_out.push(std::mem::take(&mut frame));
+                // Host-visible DMA progress (SLCHOST INT_RAW RX_SOF/RX_EOF/RX_START).
+                self.periph.slc.host_raw[slc] |= ClassicSlc::HINT_RX_SOF | ClassicSlc::HINT_RX_EOF | ClassicSlc::HINT_RX_START;
+                let wrback = self.periph.slc.auto_wrback(slc);
+                for &(desc, w) in &segs { if wrback { self.dma_write_word(desc, w & !ClassicSlc::DESC_OWNER); } }
+                segs.clear();
+                self.periph.slc.int_raw[slc] |= ClassicSlc::INT_RX_DONE | ClassicSlc::INT_RX_EOF;
+                if cur == 0 { break; }
+            }
+        }
+        if err { self.periph.slc.int_raw[slc] |= ClassicSlc::INT_RX_DSCR_ERR; }
+        // Incomplete packet at a dead/wild/unowned descriptor: nothing delivered, ownership kept.
+        self.periph.slc.cur[link] = if segs.is_empty() { cur } else { segs[0].0 };
+        self.periph.slc.kick[link] = held;
+    }
+
+    fn slc_recv(&mut self, link: usize) {
+        use crate::bus::dma_range;
+        let slc = link / 2;
+        'packets: while let Some(packet) = self.periph.slc.host_in.first().cloned() {
+            if !self.periph.slc.running[link] { break; }
+            let mut cur = self.periph.slc.cur[link];
+            if cur == 0 && self.periph.slc.last[link] != 0 {
+                cur = self.dma_read_word(self.periph.slc.last[link] + 8).unwrap_or(0);
+            }
+            // Pre-walk owned descriptors until their capacity covers the packet; else wait.
+            let mut descs: Vec<(u32, u32, u32, u32)> = Vec::new(); // desc, w0, buf, next
+            let mut cap = 0usize;
+            let mut c = cur;
+            let mut err = false;
+            while c != 0 && descs.len() < ClassicSlc::MAX_DESCS {
+                let (Some(w0), Some(buf), Some(next)) = (self.dma_read_word(c), self.dma_read_word(c + 4), self.dma_read_word(c + 8)) else { err = true; break };
+                if w0 & ClassicSlc::DESC_OWNER == 0 { break; }
+                cap += (w0 & 0xfff) as usize;
+                descs.push((c, w0, buf, next));
+                if cap >= packet.len() { break; }
+                c = next;
+            }
+            if err { self.periph.slc.int_raw[slc] |= ClassicSlc::INT_TX_DSCR_ERR; }
+            if cap < packet.len() || descs.is_empty() {
+                let keep = if descs.is_empty() { c } else { descs[0].0 };
+                self.periph.slc.cur[link] = keep;
+                break 'packets;
+            }
+            // Validate every fill range before touching DRAM.
+            let mut pos = 0usize;
+            let mut takes: Vec<usize> = Vec::with_capacity(descs.len());
+            for &(_, w0, buf, _) in &descs {
+                let take = ((w0 & 0xfff) as usize).min(packet.len() - pos);
+                if dma_range(buf, take).is_none() { self.periph.slc.int_raw[slc] |= ClassicSlc::INT_TX_DSCR_ERR; break 'packets; }
+                takes.push(take);
+                pos += take;
+                if pos >= packet.len() { break; }
+            }
+            let used = takes.len();
+            let mut at = 0usize;
+            for (i, &(_, w0, buf, _)) in descs[..used].iter().enumerate() {
+                if let Some(r) = dma_range(buf, takes[i]) { self.dram[r].copy_from_slice(&packet[at..at + takes[i]]); self.written(buf, takes[i]); }
+                at += takes[i];
+                let last = i + 1 == used;
+                // Length writeback: size/offset/sosf kept, owner cleared, EOF on the packet's last desc.
+                let w = (w0 & (0xfff | 0x3f << 24)) | ((takes[i] as u32) << 12) | if last { ClassicSlc::DESC_EOF } else { 0 };
+                self.dma_write_word(descs[i].0, w);
+                self.periph.slc.int_raw[slc] |= ClassicSlc::INT_TX_DONE;
+            }
+            self.periph.slc.int_raw[slc] |= ClassicSlc::INT_TX_SUC_EOF;
+            self.periph.slc.host_raw[slc] |= ClassicSlc::HINT_TX_START; // host-visible RX-side start
+            let tail = descs[used - 1];
+            self.periph.slc.last[link] = tail.0;
+            self.periph.slc.cur[link] = tail.3;
+            self.periph.slc.host_in.remove(0);
+        }
+        self.periph.slc.kick[link] = false;
     }
 }
 
@@ -1238,6 +1943,11 @@ pub struct Peripherals {
     /// PERIP_CLK_EN/PERIP_RST_EN bits 17 and 20 (dport_reg.h DPORT_PWM0_CLK_EN, DPORT_PWM1_CLK_EN).
     pub mcpwm: [esp_periph::Mcpwm; 2],
     pub rtc: ClassicRtc,
+    /// RTC_I2C at DR_REG_RTC_I2C_BASE 0x3ff48c00 (IDF v5.5.4 soc/esp32/register/soc/
+    /// reg_base.h:24; register map rtc_i2c_reg.h:0x00 SCL_LOW_PERIOD .. 0x48 CMD0).
+    /// Storage only: the ULP I2C opcode (ulp.rs) latches its read datum at +0x1c;
+    /// the block FSM/interrupts are, per that header, debug-only/not connected.
+    pub rtc_i2c: RegRam,
     pub efuse: ClassicEfuse,
     /// DPORT secure-boot engine (DPORT+0x4000), key synced from efuse BLK2.
     pub secure_boot: SecureBootEngine,
@@ -1263,6 +1973,17 @@ pub struct Peripherals {
     pub fe: crate::wifi::FrontEnd,
     pub adc: ClassicAdc,
     pub i2s: [crate::i2s::ClassicI2s; 2],
+    /// SD/MMC host at DR_REG_SDMMC_BASE 0x3FF68000 (IDF v5.5.4
+    /// components/soc/esp32/register/soc/reg_base.h:53; register offsets in
+    /// sdmmc_reg.h:10-59), the shared DesignWare core as wired on the S3.
+    /// Boxed, as on the S3, so unused it adds a pointer, not its registers.
+    /// The classic bus DMA run/route integration (pin routing, IDMAC memory
+    /// window) is not wired here: `run` is driven by the owning bus, as the
+    /// S3 bus does; the per-peripheral proof below drives it directly.
+    pub sdmmc: Box<esp_periph::sdmmc::Sdmmc>,
+    /// Ethernet MAC at DR_REG_EMAC_BASE 0x3FF69000 (reg_base.h:54): DMA block 0x69
+    /// (EXT at +0x800 inside it) and MAC block 0x6a, esp32.peripherals.ld:35-37.
+    pub emac: Box<crate::eth::ClassicEmac>,
 }
 
 device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)];
@@ -1283,6 +2004,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x75 "WIFI_MAC" alias (wifi) delta 0x2000 => [];
     0x48 "RTC_IO" alias (adc.rtc_io) delta -0x400 @ 0x400..=0x4ff => [];
     0x48 "SENS" alias (adc) delta -0x800 @ 0x800..=0x8ff => [];
+    0x48 "RTC_I2C" alias (rtc_i2c) delta -0xc00 @ 0xc00..=0xcff => [];
     0x48 "RTCCNTL" (rtc) => [SRC_RTC_CORE];
     0x49 "IO_MUX" alias (gpio) delta 0x1000 => [];
     0x50 "UART1" (uart[1]) => [SRC_UART1];
@@ -1293,7 +2015,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x5e "MCPWM0" optional (mcpwm[0]) => [SRC_PWM0];
     0x6c "MCPWM1" optional (mcpwm[1]) => [SRC_PWM0 + 1];
     0x59 "LEDC" (ledc) => [SRC_LEDC];
-    0x58 "SLC" (slc) => [];
+    0x58 "SLC" (slc) => [SRC_SLC0, SRC_SLC1];
+    0x4b "HINF" alias (slc) delta 0x1000 => [];
+    0x55 "SLCHOST" alias (slc) delta 0x2000 => [];
     0x5a "EFUSE" (efuse) => [];
     0x04 "SECURE_BOOT" (secure_boot) => [];
     0x5b "SPI_ENCRYPT" (spi_encrypt) => [];
@@ -1303,6 +2027,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x65 "SPI3" (spi[1]) => [SRC_SPI3, SRC_SPI3_DMA];
     0x66 "SYSCON" (syscon) => [];
     0x67 "I2C1" (i2c[1]) => [SRC_I2C1];
+    0x68 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
+    0x69 "EMAC" optional (emac) => [SRC_EMAC];
+    0x6a "EMAC_MAC" alias (emac) delta 0x1000 => [];
     0x6e "UART2" (uart[2]) => [SRC_UART2];
 }
 
@@ -1320,7 +2047,7 @@ impl DeviceSet for Peripherals {
     /// The two engines read their keys from eFuse hardware blocks that
     /// software may not be able to read (RD_DIS); sync them from the
     /// physical storage before every access to their blocks.
-    fn pre_access(&mut self, block: u32, _off: u32, _write: bool) {
+    fn pre_access(&mut self, block: u32, off: u32, write: bool) {
         match block {
             0x04 => {
                 let key = self.efuse.hardware_key(2);
@@ -1331,6 +2058,18 @@ impl DeviceSet for Peripherals {
                 let key = self.efuse.hardware_key(1);
                 let conf = self.efuse.flash_crypt_config();
                 self.spi_encrypt.set_key(key, conf);
+            }
+            // RTC_GPIO_IN (RTC_IO page offset 0x400+0x24, rtc_io_reg.h:83-89:
+            // RTC_GPIO_IN_NEXT [31:14] RO) is live ClassicGpio pad state, not
+            // storage: sync the shared compose (adc.rs, same helper as the ULP
+            // RD_REG path; RTC_GPIO_OUT/ENABLE reflection included) into the
+            // rtc_io storage word before a read dispatch.
+            // Writes are not synced: a guest store to +0x24 lands in storage as
+            // before but the next read re-syncs, so it cannot forge pin levels
+            // (RO semantics; classic has no RTC_GPIO_IN_NEXT_CFG to source).
+            0x48 if !write && off == 0x400 + crate::adc::RTC_GPIO_IN_OFF => {
+                let live = crate::adc::rtc_gpio_in_value(self.gpio.gpio.input, &self.adc.rtc_io);
+                self.adc.rtc_io.write(crate::adc::RTC_GPIO_IN_OFF, live);
             }
             _ => {}
         }
@@ -1366,6 +2105,7 @@ impl Peripherals {
             twai: esp_periph::Twai::new(true),
             mcpwm: [esp_periph::Mcpwm::new(32, 9), esp_periph::Mcpwm::new(108, 9)],
             rtc: ClassicRtc::new(),
+            rtc_i2c: RegRam::new(),
             efuse: ClassicEfuse::new(mac),
             secure_boot: SecureBootEngine::new(),
             spi_encrypt: SpiEncrypt::new(),
@@ -1386,6 +2126,8 @@ impl Peripherals {
             fe: crate::wifi::FrontEnd::default(),
             adc: ClassicAdc::new(),
             i2s: [crate::i2s::ClassicI2s::for_port(0), crate::i2s::ClassicI2s::for_port(1)],
+            sdmmc: Box::new(esp_periph::sdmmc::Sdmmc::new(esp_periph::sdmmc::SdmmcLayout::Esp32)),
+            emac: Box::new(crate::eth::ClassicEmac::new()),
         };
         for uart in &mut p.uart { uart.write(0x20, 1 << 27); }
         p.sync_crypto();
@@ -1429,7 +2171,12 @@ impl Peripherals {
             0x5f => "TIMG0",
             0x60 => "TIMG1",
             0x6b => "TWAI",
+            0x68 => "SDMMC",
+            0x69 | 0x6a => "EMAC",
             0x6e => "UART2",
+            0x4b => "HINF",
+            0x55 => "SLCHOST",
+            0x58 => "SLC",
             _ => "?",
         }
     }
@@ -1463,6 +2210,10 @@ impl Peripherals {
             0x3ff4_8400..=0x3ff4_84ff => {
                 let old = self.gpio.driven_levels();
                 mmio::write32(self, addr, v);
+                // Fold OUT/ENABLE W1TS/W1TC writes into the RW registers the
+                // IN compose reads (adc.rs `rtc_io_write`); the re-store of the
+                // written word is a no-op over the dispatch store above.
+                self.adc.rtc_io_write(addr - 0x3ff4_8400, v);
                 self.gpio.rtc_pads = self.adc.rtc_pad_mask();
                 self.gpio.refresh_level_status();
                 self.gpio.note_driven(old);
@@ -1493,6 +2244,8 @@ impl Peripherals {
         }
         // IDF v5.5.4 dport_reg.h:1064,1069: DPORT_CORE_RST_EN_REG bit 2 is DPORT_WIFIMAC_RST.
         if addr == 0x3ff0_00d0 && v & (1 << 2) != 0 { self.wifi.reset(); }
+        // DPORT_EMAC_RST bit7 (dport_reg.h:1074): EMAC registers reset, host queues stay.
+        if addr == 0x3ff0_00d0 && v & (1 << 7) != 0 { self.emac.reset(); }
         if addr == 0x3ff0_00c4 && v & (1 << 11) != 0 {
             self.ledc = ClassicLedc::new();
         }
@@ -1540,6 +2293,10 @@ impl Peripherals {
             // IDF v5.5.4 dport_reg.h:1040-1043,1064,1069.
             self.wifi.clock_enabled = self.dport.ram.read(0xcc) & 0x406 == 0x406
                 && self.dport.ram.read(0xd0) & (1 << 2) == 0;
+            // DPORT_WIFI_CLK_EMAC_EN bit14 (dport_reg.h:1061) / DPORT_EMAC_RST bit7.
+            self.emac.clock_enabled = self.dport.ram.read(0xcc) & (1 << 14) != 0
+                && self.dport.ram.read(0xd0) & (1 << 7) == 0;
+            self.refresh_optional(0x69);
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff56) { self.sync_rmt_outputs(); }
     }
@@ -1724,6 +2481,786 @@ mod tests {
     }
 
     #[test]
+    fn slc_link_start_doorbell_and_token_state() {
+        // agent/guest-slaves-sdio: START unparks (no DONE bits are faked), STOP/CONF0_RST
+        // re-park, INTVEC_TOHOST latches FRHOST, TOKEN counts follow WR/INC/INC_MORE.
+        let mut p = Peripherals::new([0; 6]);
+        let base = 0x3ff5_8000u32;
+        p.write32(base + 0x40, (1 << 29) | 0x1234); // SLC_0TX_LINK START
+        let v = p.read32(base + 0x40);
+        assert_eq!(v & (1 << 31), 0, "link started: PARK clears");
+        assert_eq!(v & 0xf_ffff, 0x1234);
+        assert_eq!(p.read32(base + 0x04) & ((1 << 14) | (1 << 15) | (1 << 16) | (1 << 17)), 0, "no TX/RX completion is faked without a host");
+        p.write32(base + 0x40, 1 << 28); // STOP
+        assert_ne!(p.read32(base + 0x40) & (1 << 31), 0, "STOP re-parks");
+        p.write32(base + 0x44, 1 << 29); // SLC_1RX_LINK START
+        p.write32(base, 1 << 17); // CONF0 SLC1_RX_RST
+        assert_ne!(p.read32(base + 0x44) & (1 << 31), 0, "CONF0 reset re-parks");
+        p.write32(base + 0x0c, 0xff);    // SLC0 INT_ENA FRHOST byte
+        p.write32(base + 0x4c, 0x05 | (0x40 << 16)); // INTVEC_TOHOST both SLCs
+        assert_eq!(p.read32(base + 0x04) & 0xff, 0x05);
+        assert_eq!(p.read32(base + 0x08) & 0xff, 0x05, "INT_ST = RAW & ENA");
+        assert_eq!(p.read32(base + 0x14) & 0xff, 0x40);
+        p.write32(base + 0x10, 0x05);    // SLC0 INT_CLR
+        assert_eq!(p.read32(base + 0x04) & 0xff, 0);
+        p.write32(base + 0x50, (1 << 12) | 7);       // TOKEN0 WR 7
+        p.write32(base + 0x50, 1 << 13);             // INC
+        p.write32(base + 0x50, (1 << 14) | 5);       // INC_MORE 5
+        assert_eq!((p.read32(base + 0x50) >> 16) & 0xfff, 13);
+    }
+
+    #[test]
+    fn slc_send_chain_reaches_host_queue_with_rx_done() {
+        // RX link = slave->host send (sdio_slave_ll send_*): owned chain -> host queue,
+        // RX_DONE|RX_EOF, owners written back under CONF0 RX_AUTO_WRBACK (bit 6).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let (d0, d1, buf0, buf1) = (0x3ffb_0000u32, 0x3ffb_0010, 0x3ffb_1000, 0x3ffb_1100);
+        b.write32(base, 1 << 6).unwrap(); // SLC0_RX_AUTO_WRBACK (sdio_slave_ll_init sets it)
+        b.write32(base + 0x0c, (1 << 16) | (1 << 17)).unwrap(); // INT_ENA RX_DONE|RX_EOF
+        b.write32(buf0, u32::from_le_bytes(*b"hell")).unwrap();
+        b.write8(buf0 + 4, b'o').unwrap();
+        b.write32(buf1, u32::from_le_bytes(*b" wor")).unwrap();
+        b.write32(buf1 + 4, u32::from_le_bytes([b'l', b'd', b'!', 0])).unwrap();
+        let desc = |len: u32, size: u32, eof: bool| (1 << 31) | (eof as u32) << 30 | len << 12 | size;
+        b.write32(d0, desc(5, 8, false)).unwrap();
+        b.write32(d0 + 4, buf0).unwrap();
+        b.write32(d0 + 8, d1).unwrap();
+        b.write32(d1, desc(7, 16, true)).unwrap();
+        b.write32(d1 + 4, buf1).unwrap();
+        b.write32(d1 + 8, 0).unwrap();
+        b.write32(base + 0xe4, (1 << 20) | 12).unwrap(); // LEN_CONF WR 12
+        assert_eq!(b.read32(base + 0xe8).unwrap(), 12, "SLC0_LENGTH");
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap(); // SLC_0RX_LINK START
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_ne!(raw & (1 << 16), 0, "RX_DONE: buffer sent (raw {raw:#x})");
+        assert_ne!(raw & (1 << 17), 0, "RX_EOF: packet finished");
+        assert_eq!(b.periph.slc.take_host_packets(), vec![b"hello world!".to_vec()]);
+        assert_eq!(b.dma_read_word(d0).unwrap() >> 31, 0, "owner written back");
+        assert_eq!(b.dma_read_word(d1).unwrap() >> 31, 0, "owner written back");
+        assert_eq!(b.periph.slc.irq_sources(), 1, "SLC0 source 10 asserted (RX_DONE enabled)");
+        assert_eq!((b.periph.source_status(0)[0] >> SRC_SLC0) & 1, 1, "source 10 in source_status");
+        b.write32(base + 0x10, (1 << 16) | (1 << 17)).unwrap(); // INT_CLR
+        assert_eq!(b.periph.slc.irq_sources(), 0);
+    }
+
+    #[test]
+    fn slc_recv_inject_fills_descriptor_with_tx_done() {
+        // TX link = host->slave receive (sdio_slave_ll recv_*): host packet fills owned
+        // descriptors, length/EOF writeback, TX_DONE|TX_SUC_EOF.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let (d0, buf) = (0x3ffb_2000u32, 0x3ffb_3000);
+        b.write32(base + 0x0c, (1 << 14) | (1 << 15)).unwrap(); // INT_ENA TX_DONE|TX_SUC_EOF
+        b.write32(d0, (1 << 31) | 64).unwrap(); // owner, size 64, length 0
+        b.write32(d0 + 4, buf).unwrap();
+        b.write32(d0 + 8, 0).unwrap();
+        b.write32(base + 0x40, (1 << 29) | (d0 & 0xf_ffff)).unwrap(); // SLC_0TX_LINK START
+        assert!(!b.periph.slc.slave_host_push(&[]), "empty packet refused");
+        let packet: Vec<u8> = (0..20u8).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+        assert!(b.periph.slc.slave_host_push(&packet));
+        b.tick(64);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_ne!(raw & (1 << 14), 0, "TX_DONE: buffer filled (raw {raw:#x})");
+        assert_ne!(raw & (1 << 15), 0, "TX_SUC_EOF: packet finished");
+        let w0 = b.dma_read_word(d0).unwrap();
+        assert_eq!(w0 >> 31, 0, "descriptor handed back to CPU");
+        assert_eq!((w0 >> 12) & 0xfff, packet.len() as u32, "length writeback");
+        assert_ne!(w0 & (1 << 30), 0, "EOF set on the packet's last descriptor");
+        assert_eq!(w0 & 0xfff, 64, "size preserved");
+        for (i, chunk) in packet.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(b.dma_read_word(buf + 4 * i as u32).unwrap().to_le_bytes()[..4], *chunk, "payload word {i}");
+        }
+        assert_eq!(b.periph.slc.irq_sources(), 1, "SLC0 source 10 (TX_DONE enabled)");
+    }
+
+    #[test]
+    fn slc_peer_round_trip_send_then_host_reply_across_descriptors() {
+        // Peer scenario the single-direction tests do not cover: the guest SENDS a packet
+        // (RX link chain -> host queue, exact bytes), the peer host takes it and pushes a
+        // reply back (TX link), which must fill RECEIVE descriptors ACROSS a chain
+        // (4+4+4 of a 12-byte reply, EOF + length writeback only on the last), and a second
+        // host packet then continues into the next descriptor of the same started link
+        // without any re-START. Host side is driven only through the queue seam
+        // (take_host_packets / slave_host_push); the SDIO CMD5/52/53 peer is external.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let int_all = (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17); // TX_DONE|TX_SUC_EOF|RX_DONE|RX_EOF
+        b.write32(base, 1 << 6).unwrap(); // SLC0_RX_AUTO_WRBACK
+        b.write32(base + 0x0c, int_all).unwrap();
+        // Guest->host chain: "hello world!" over two owned descriptors.
+        let (d0, d1, buf0, buf1) = (0x3ffb_0000u32, 0x3ffb_0010, 0x3ffb_1000, 0x3ffb_1100);
+        b.write32(buf0, u32::from_le_bytes(*b"hell")).unwrap();
+        b.write8(buf0 + 4, b'o').unwrap();
+        b.write32(buf1, u32::from_le_bytes(*b" wor")).unwrap();
+        b.write32(buf1 + 4, u32::from_le_bytes([b'l', b'd', b'!', 0])).unwrap();
+        let desc = |len: u32, size: u32, eof: bool| (1 << 31) | (eof as u32) << 30 | len << 12 | size;
+        b.write32(d0, desc(5, 8, false)).unwrap();
+        b.write32(d0 + 4, buf0).unwrap();
+        b.write32(d0 + 8, d1).unwrap();
+        b.write32(d1, desc(7, 16, true)).unwrap();
+        b.write32(d1 + 4, buf1).unwrap();
+        b.write32(d1 + 8, 0).unwrap();
+        // Host->guest chain: four owned descriptors, sizes 4/4/16/16.
+        let (r0, r1, r2, r3) = (0x3ffb_2000u32, 0x3ffb_2010, 0x3ffb_2020, 0x3ffb_2030);
+        let (rb0, rb1, rb2, rb3) = (0x3ffb_3000u32, 0x3ffb_3100, 0x3ffb_3200, 0x3ffb_3300);
+        for (r, buf, next, size) in [(r0, rb0, r1, 4u32), (r1, rb1, r2, 4), (r2, rb2, r3, 16), (r3, rb3, 0, 16)] {
+            b.write32(r, (1 << 31) | size).unwrap(); // owner, size, length 0
+            b.write32(r + 4, buf).unwrap();
+            b.write32(r + 8, next).unwrap();
+        }
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap(); // SLC_0RX_LINK START (send)
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap(); // SLC_0TX_LINK START (recv)
+        b.tick(64);
+        let sent = b.periph.slc.take_host_packets();
+        assert_eq!(sent, vec![b"hello world!".to_vec()], "guest packet reaches the peer host byte-exact");
+        assert_ne!(b.read32(base + 0x04).unwrap() & ((1 << 16) | (1 << 17)), 0, "RX_DONE|RX_EOF on send");
+        b.write32(base + 0x10, int_all).unwrap(); // INT_CLR before the reply
+        assert_eq!(b.periph.slc.irq_sources(), 0);
+        // Peer replies with the upper-cased packet (12 bytes: 4 + 4 + 4 across r0/r1/r2).
+        let reply: Vec<u8> = sent[0].iter().map(|c| c.to_ascii_uppercase()).collect();
+        assert!(b.periph.slc.slave_host_push(&reply));
+        b.tick(64);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_ne!(raw & (1 << 14), 0, "TX_DONE: reply buffers filled (raw {raw:#x})");
+        assert_ne!(raw & (1 << 15), 0, "TX_SUC_EOF: reply packet finished");
+        assert_eq!(raw & ((1 << 16) | (1 << 17)), 0, "no new send completion");
+        for (r, buf, take, eof, size) in [(r0, rb0, 4u32, false, 4u32), (r1, rb1, 4, false, 4), (r2, rb2, 4, true, 16)] {
+            let w0 = b.dma_read_word(r).unwrap();
+            assert_eq!(w0 >> 31, 0, "descriptor handed back to the guest");
+            assert_eq!((w0 >> 12) & 0xfff, take, "per-descriptor length writeback");
+            assert_eq!(w0 & (1 << 30) != 0, eof, "EOF only on the packet's last descriptor");
+            assert_eq!(w0 & 0xfff, size, "size preserved");
+            let at = if r == r0 { 0 } else if r == r1 { 4 } else { 8 };
+            let got: Vec<u8> = (0..take).map(|i| b.read8(buf + i).unwrap()).collect();
+            assert_eq!(got, reply[at..at + take as usize], "reply slice in descriptor buffer");
+        }
+        assert_eq!(b.dma_read_word(r3).unwrap() >> 31, 1, "r3 still owned: continuation untouched");
+        // Second host packet continues into r3 on the same started link, no re-START.
+        b.write32(base + 0x10, int_all).unwrap();
+        assert!(b.periph.slc.slave_host_push(b"again"));
+        b.tick(64);
+        let w3 = b.dma_read_word(r3).unwrap();
+        assert_eq!(w3 >> 31, 0, "continuation descriptor handed back");
+        assert_eq!((w3 >> 12) & 0xfff, 5, "continuation length writeback");
+        assert_ne!(w3 & (1 << 30), 0, "EOF on the continuation packet");
+        let got: Vec<u8> = (0..5).map(|i| b.read8(rb3 + i).unwrap()).collect();
+        assert_eq!(got, b"again");
+        assert_ne!(b.read32(base + 0x04).unwrap() & (1 << 14), 0, "TX_DONE for the second packet");
+        assert_eq!(b.periph.slc.irq_sources(), 1, "SLC0 source asserted (TX_DONE enabled)");
+    }
+
+    #[test]
+    fn slc_owner0_and_wild_pointers_stop_without_panic() {
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let base = 0x3ff5_8000u32;
+        // owner=0: the walk stops at once, nothing delivered, no completion bits.
+        let mut b = SocBus::new(0, [0; 6]);
+        let d0 = 0x3ffb_0000u32;
+        b.write32(d0, 5 << 12 | 8).unwrap(); // owner clear
+        b.write32(d0 + 4, 0x3ffb_1000).unwrap();
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap();
+        assert!(b.periph.slc.take_host_packets().is_empty(), "unowned descriptor sends nothing");
+        assert_eq!(b.read32(base + 0x04).unwrap() & ((1 << 16) | (1 << 17)), 0, "no RX completion faked");
+        assert_eq!(b.dma_read_word(d0).unwrap(), 5 << 12 | 8, "descriptor untouched");
+        // Wild link address (outside the DRAM DMA window): stops, descriptor-error bit only.
+        let mut b = SocBus::new(0, [0; 6]);
+        b.write32(base + 0x3c, (1 << 29) | 0xbeef).unwrap();
+        assert!(b.periph.slc.take_host_packets().is_empty());
+        assert_eq!(b.read32(base + 0x04).unwrap() & (1 << 16), 0, "no RX_DONE on a wild link address");
+        assert_ne!(b.read32(base + 0x04).unwrap() & (1 << 20), 0, "RX_DSCR_ERR latched");
+        // Wild buffer pointer on an owned descriptor: no delivery, no panic.
+        let mut b = SocBus::new(0, [0; 6]);
+        b.write32(d0, (1 << 31) | (1 << 30) | 4 << 12 | 4).unwrap();
+        b.write32(d0 + 4, 0x4000_0000).unwrap(); // IROM window, not DMA DRAM
+        b.write32(d0 + 8, 0).unwrap();
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap();
+        assert!(b.periph.slc.take_host_packets().is_empty());
+        assert_ne!(b.read32(base + 0x04).unwrap() & (1 << 20), 0, "RX_DSCR_ERR on wild buffer");
+        assert_eq!(b.dma_read_word(d0).unwrap() >> 31, 1, "ownership kept on error");
+    }
+
+    /// Test-side SDIO host peer for the classic SLC queue seam. No CMD5/52/53 bus side exists to
+    /// model (classic SLC has no on-chip SDIO host; the peer is external hardware), so the peer
+    /// drives the seam exactly as an ESP-Hosted-style host would: drain completed guest->host
+    /// packets with `take_host_packets`, push host->guest packets with `slave_host_push`.
+    /// Framing as implemented by `SocBus::slc_send`: NO header bytes cross the seam. A drained
+    /// packet is the raw concatenation of the guest descriptors' `length` payload bytes in chain
+    /// order, terminated by the EOF descriptor; descriptor word0 (size[11:0]/length[23:12]/
+    /// offset[28:24]/sosf/eof/owner, sdio_slave_ll_desc_t) is guest-local DMA state and is never
+    /// emitted. Packet boundaries survive the host queue intact, so peer reassembly is the
+    /// identity over each drained packet. `slave_host_push` is likewise packet-atomic: the seam
+    /// has no partial-push API, partiality lives on the guest descriptor-availability side.
+    struct SlcHostPeer;
+    impl SlcHostPeer {
+        fn drain(b: &mut crate::bus::SocBus) -> Vec<Vec<u8>> { b.periph.slc.take_host_packets() }
+        fn push(b: &mut crate::bus::SocBus, data: &[u8]) -> bool { b.periph.slc.slave_host_push(data) }
+        fn write_guest(b: &mut crate::bus::SocBus, addr: u32, bytes: &[u8]) {
+            use xtensa_lx7::bus::Bus as _;
+            for (i, &c) in bytes.iter().enumerate() { b.write8(addr + i as u32, c).unwrap(); }
+        }
+        fn read_guest(b: &mut crate::bus::SocBus, addr: u32, len: usize) -> Vec<u8> {
+            use xtensa_lx7::bus::Bus as _;
+            (0..len).map(|i| b.read8(addr + i as u32).unwrap()).collect()
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn desc(b: &mut crate::bus::SocBus, at: u32, buf: u32, next: u32, size: u32, len: u32, eof: bool, owner: bool) {
+            use xtensa_lx7::bus::Bus as _;
+            let w0 = (owner as u32) << 31 | (eof as u32) << 30 | len << 12 | size;
+            b.write32(at, w0).unwrap();
+            b.write32(at + 4, buf).unwrap();
+            b.write32(at + 8, next).unwrap();
+        }
+        fn check_desc(b: &mut crate::bus::SocBus, at: u32, size: u32, len: u32, eof: bool) {
+            let w0 = b.dma_read_word(at).unwrap();
+            assert_eq!(w0 >> 31, 0, "descriptor handed back to the guest");
+            assert_eq!(w0 & 0xfff, size, "size preserved in writeback");
+            assert_eq!((w0 >> 12) & 0xfff, len, "length writeback");
+            assert_eq!(w0 & (1 << 30) != 0, eof, "EOF writeback");
+        }
+        fn reassemble(packet: &[u8], original: &[u8]) {
+            assert_eq!(packet.len(), original.len(), "no framing bytes added or stripped at the seam");
+            assert_eq!(packet.first(), original.first(), "first wire byte is payload[0]: no header prefix");
+            assert_eq!(packet, original, "peer reassembly is byte-exact");
+        }
+    }
+
+    #[test]
+    fn slc_peer_drains_multidescriptor_send_and_reassembles_without_framing() {
+        // Guest sends TWO back-to-back packets on one started RX (send) link: packet A over
+        // three descriptors (3+5+4, EOF only on the last), packet B chained off A's EOF
+        // descriptor (2+6) with no re-START. The peer drains both via the host queue and
+        // reassembles each byte-exact; per the framing documented on SlcHostPeer the seam
+        // emits raw payload only, so the first drained byte is payload[0].
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        b.write32(base, 1 << 6).unwrap(); // SLC0_RX_AUTO_WRBACK
+        b.write32(base + 0x0c, (1 << 16) | (1 << 17)).unwrap(); // INT_ENA RX_DONE|RX_EOF
+        let packet_a: Vec<u8> = (0..12u8).map(|i| 0xa0u8.wrapping_add(i)).collect();
+        let packet_b: Vec<u8> = (0..8u8).map(|i| 0x50u8.wrapping_add(i.wrapping_mul(7))).collect();
+        let (a0, a1, a2, b0, b1) = (0x3ffb_0000u32, 0x3ffb_0010, 0x3ffb_0020, 0x3ffb_0030, 0x3ffb_0040);
+        let (ba0, ba1, ba2, bb0, bb1) = (0x3ffb_1000u32, 0x3ffb_1100, 0x3ffb_1200, 0x3ffb_1300, 0x3ffb_1400);
+        SlcHostPeer::write_guest(&mut b, ba0, &packet_a[0..3]);
+        SlcHostPeer::write_guest(&mut b, ba1, &packet_a[3..8]);
+        SlcHostPeer::write_guest(&mut b, ba2, &packet_a[8..12]);
+        SlcHostPeer::write_guest(&mut b, bb0, &packet_b[0..2]);
+        SlcHostPeer::write_guest(&mut b, bb1, &packet_b[2..8]);
+        SlcHostPeer::desc(&mut b, a0, ba0, a1, 8, 3, false, true);
+        SlcHostPeer::desc(&mut b, a1, ba1, a2, 8, 5, false, true);
+        SlcHostPeer::desc(&mut b, a2, ba2, b0, 8, 4, true, true); // EOF desc chains into packet B
+        SlcHostPeer::desc(&mut b, b0, bb0, b1, 8, 2, false, true);
+        SlcHostPeer::desc(&mut b, b1, bb1, 0, 8, 6, true, true);
+        b.write32(base + 0x3c, (1 << 29) | (a0 & 0xf_ffff)).unwrap(); // SLC_0RX_LINK START, once
+        b.tick(64);
+        let got = SlcHostPeer::drain(&mut b);
+        assert_eq!(got.len(), 2, "both back-to-back packets reach the peer, oldest first");
+        SlcHostPeer::reassemble(&got[0], &packet_a);
+        SlcHostPeer::reassemble(&got[1], &packet_b);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_eq!(raw & ((1 << 16) | (1 << 17)), (1 << 16) | (1 << 17), "RX_DONE|RX_EOF latched (raw {raw:#x})");
+        assert_eq!(raw & ((1 << 14) | (1 << 15)), 0, "no receive completion on the send link");
+        // Auto-writeback clears only the owner bit: size/length/EOF stay as the guest wrote them.
+        for (d, len, eof) in [(a0, 3, false), (a1, 5, false), (a2, 4, true), (b0, 2, false), (b1, 6, true)] {
+            SlcHostPeer::check_desc(&mut b, d, 8, len, eof);
+        }
+        assert_eq!(b.periph.slc.irq_sources(), 1, "SLC0 source 10 asserted (RX_DONE enabled)");
+        assert!(SlcHostPeer::drain(&mut b).is_empty(), "queue drained by the peer");
+    }
+
+    #[test]
+    fn slc_peer_reply_splits_across_descriptors_and_packets_run_without_restart() {
+        // Peer replies on the TX (receive) link: packet 1 (10 bytes) splits 2+3+5 across the
+        // first three descriptors with EOF/length writeback only where due, then packets 2
+        // (4+2) and 3 (8) continue into the remaining descriptors of the SAME started link,
+        // no re-START. Guest payload slices must be byte-exact in every descriptor buffer.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let tx_bits = (1 << 14) | (1 << 15); // TX_DONE|TX_SUC_EOF
+        b.write32(base + 0x0c, tx_bits).unwrap(); // INT_ENA TX_DONE|TX_SUC_EOF
+        let sizes = [2u32, 3, 5, 4, 4, 8];
+        let descs: Vec<u32> = (0..6).map(|i| 0x3ffb_2000 + 0x10 * i).collect();
+        let bufs: Vec<u32> = (0..6).map(|i| 0x3ffb_3000 + 0x100 * i).collect();
+        for (i, (&size, (&d, &buf))) in sizes.iter().zip(descs.iter().zip(&bufs)).enumerate() {
+            let next = descs.get(i + 1).copied().unwrap_or(0);
+            SlcHostPeer::desc(&mut b, d, buf, next, size, 0, false, true);
+        }
+        b.write32(base + 0x40, (1 << 29) | (descs[0] & 0xf_ffff)).unwrap(); // SLC_0TX_LINK START, once
+        let reply = |seed: u8, mul: u8, len: u8| -> Vec<u8> { (0..len).map(|i| seed.wrapping_add(i.wrapping_mul(mul))).collect() };
+        // Packet 1: 10 bytes over descriptors 0..=2.
+        let p1 = reply(0x30, 3, 10);
+        assert!(SlcHostPeer::push(&mut b, &p1), "peer packet 1 queued");
+        b.tick(64);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_ne!(raw & (1 << 14), 0, "TX_DONE for packet 1 (raw {raw:#x})");
+        assert_ne!(raw & (1 << 15), 0, "TX_SUC_EOF for packet 1");
+        let mut at = 0usize;
+        for (i, take) in [(0usize, 2usize), (1, 3), (2, 5)] {
+            SlcHostPeer::check_desc(&mut b, descs[i], sizes[i], take as u32, i == 2);
+            assert_eq!(SlcHostPeer::read_guest(&mut b, bufs[i], take), p1[at..at + take], "packet 1 slice in descriptor {i}");
+            at += take;
+        }
+        for (i, &d) in descs.iter().enumerate().skip(3) { assert_eq!(b.dma_read_word(d).unwrap() >> 31, 1, "descriptor {i} still owned: untouched"); }
+        // Packet 2: 6 bytes over descriptors 3..=4, same started link.
+        b.write32(base + 0x10, tx_bits).unwrap(); // INT_CLR
+        assert_eq!(b.periph.slc.irq_sources(), 0);
+        let p2 = reply(0x70, 5, 6);
+        assert!(SlcHostPeer::push(&mut b, &p2), "peer packet 2 queued");
+        b.tick(64);
+        assert_ne!(b.read32(base + 0x04).unwrap() & tx_bits, 0, "TX_DONE|TX_SUC_EOF for packet 2");
+        SlcHostPeer::check_desc(&mut b, descs[3], sizes[3], 4, false);
+        SlcHostPeer::check_desc(&mut b, descs[4], sizes[4], 2, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, bufs[3], 4), p2[0..4]);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, bufs[4], 2), p2[4..6]);
+        assert_eq!(b.dma_read_word(descs[5]).unwrap() >> 31, 1, "descriptor 5 still owned");
+        // Packet 3: 8 bytes in descriptor 5 alone, still no re-START.
+        b.write32(base + 0x10, tx_bits).unwrap();
+        let p3 = reply(0xb0, 9, 8);
+        assert!(SlcHostPeer::push(&mut b, &p3), "peer packet 3 queued");
+        b.tick(64);
+        assert_ne!(b.read32(base + 0x04).unwrap() & tx_bits, 0, "TX_DONE|TX_SUC_EOF for packet 3");
+        SlcHostPeer::check_desc(&mut b, descs[5], sizes[5], 8, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, bufs[5], 8), p3);
+        assert_eq!(b.periph.slc.irq_sources(), 1, "SLC0 source asserted (TX_DONE enabled)");
+    }
+
+    #[test]
+    fn slc_peer_short_rx_ring_holds_packet_until_rest_of_ring_offered() {
+        // Negative/partial path through the peer: a 10-byte host packet against a ring whose
+        // first descriptor covers only 4 bytes (the rest not yet offered, owner=0). Existing
+        // semantics asserted as-is: `slc_recv` pre-walks capacity atomically, so the packet
+        // WAITS whole in the host queue — no partial fill, no TX_DONE/TX_SUC_EOF, and notably
+        // no TX_DSCR_ERR latched for a merely-short ring. That last point diverges from a
+        // partial-fill-then-error reading of the headers; recorded here as a finding, not
+        // fixed (the packet is preserved intact for delivery once the ring is extended).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let tx_bits = (1 << 14) | (1 << 15) | (1 << 19); // TX_DONE|TX_SUC_EOF|TX_DSCR_ERR
+        b.write32(base + 0x0c, tx_bits).unwrap();
+        let (r0, r1, rb0, rb1) = (0x3ffb_2000u32, 0x3ffb_2010, 0x3ffb_3000, 0x3ffb_3100);
+        SlcHostPeer::write_guest(&mut b, rb0, &[0xee; 16]);
+        SlcHostPeer::write_guest(&mut b, rb1, &[0xee; 16]);
+        SlcHostPeer::desc(&mut b, r0, rb0, r1, 4, 0, false, true);
+        SlcHostPeer::desc(&mut b, r1, rb1, 0, 6, 0, false, false); // rest of ring not offered yet
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap(); // SLC_0TX_LINK START
+        let packet: Vec<u8> = (0..10u8).map(|i| 0x40u8.wrapping_add(i.wrapping_mul(11))).collect();
+        assert!(SlcHostPeer::push(&mut b, &packet));
+        b.tick(64);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_eq!(raw & tx_bits, 0, "short ring: packet waits, no completion and no TX_DSCR_ERR (raw {raw:#x})");
+        let w0 = b.dma_read_word(r0).unwrap();
+        assert_eq!((w0 >> 31, (w0 >> 12) & 0xfff), (1, 0), "first descriptor untouched, still owned");
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 10), vec![0xee; 10], "no partial fill of buffer 0");
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb1, 6), vec![0xee; 6], "no partial fill of buffer 1");
+        // Guest offers the rest of the ring; the held packet now fills across both descriptors.
+        SlcHostPeer::desc(&mut b, r1, rb1, 0, 6, 0, false, true);
+        b.tick(64);
+        assert_eq!(b.read32(base + 0x04).unwrap() & ((1 << 14) | (1 << 15)), (1 << 14) | (1 << 15), "TX_DONE|TX_SUC_EOF once the ring covers the packet");
+        assert_eq!(b.read32(base + 0x04).unwrap() & (1 << 19), 0, "still no TX_DSCR_ERR");
+        SlcHostPeer::check_desc(&mut b, r0, 4, 4, false);
+        SlcHostPeer::check_desc(&mut b, r1, 6, 6, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 4), packet[0..4]);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb1, 6), packet[4..10]);
+    }
+
+
+    #[test]
+    fn slc_send_holds_packet_when_host_queue_full_until_drained() {
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let (d0, d1, buf0, buf1) = (0x3ffb_0000u32, 0x3ffb_0010, 0x3ffb_1000, 0x3ffb_1100);
+        for _ in 0..ClassicSlc::QUEUE_CAP { b.periph.slc.host_out.push(vec![0xEE]); }
+        b.write32(base, 1 << 6).unwrap();
+        b.write32(base + 0x0c, (1 << 16) | (1 << 17)).unwrap();
+        b.write32(buf0, u32::from_le_bytes(*b"hell")).unwrap();
+        b.write8(buf0 + 4, b'o').unwrap();
+        b.write32(buf1, u32::from_le_bytes(*b" wor")).unwrap();
+        b.write32(buf1 + 4, u32::from_le_bytes([b'l', b'd', b'!', 0])).unwrap();
+        let desc = |len: u32, size: u32, eof: bool| (1 << 31) | (eof as u32) << 30 | len << 12 | size;
+        b.write32(d0, desc(5, 8, false)).unwrap();
+        b.write32(d0 + 4, buf0).unwrap();
+        b.write32(d0 + 8, d1).unwrap();
+        b.write32(d1, desc(7, 16, true)).unwrap();
+        b.write32(d1 + 4, buf1).unwrap();
+        b.write32(d1 + 8, 0).unwrap();
+        b.write32(base + 0xe4, (1 << 20) | 12).unwrap();
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap(); // START (write path steps)
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_eq!(raw & ((1 << 16) | (1 << 17)), 0, "no RX_DONE/RX_EOF while held (raw {raw:#x})");
+        assert_ne!(b.dma_read_word(d0).unwrap() >> 31, 0, "owner held while the host queue is full");
+        let drained = b.periph.slc.take_host_packets();
+        assert_eq!(drained.len(), ClassicSlc::QUEUE_CAP);
+        b.tick(64);
+        let raw = b.read32(base + 0x04).unwrap();
+        assert_ne!(raw & (1 << 16), 0, "RX_DONE after the queue drains");
+        assert_eq!(b.dma_read_word(d0).unwrap() >> 31, 0, "owner written back after drain");
+        assert_eq!(b.periph.slc.take_host_packets(), vec![b"hello world!".to_vec()]);
+    }
+
+    #[test]
+    fn slc_peer_push_beyond_host_queue_cap_rejected_guest_unchanged() {
+        // Negative path: the host->guest queue is bounded (ClassicSlc::QUEUE_CAP). Pushes past
+        // the cap (and oversize/empty packets) return false and change nothing: queued packets
+        // keep their order and guest DRAM/latches are untouched. Proof: after filling the
+        // queue and getting rejected, the FIRST queued packet is still the one delivered.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        assert!(!SlcHostPeer::push(&mut b, &vec![0xaau8; ClassicSlc::MAX_FRAME + 1]), "oversize packet refused");
+        assert!(!SlcHostPeer::push(&mut b, &[]), "empty packet refused");
+        let (r0, rb0) = (0x3ffb_2000u32, 0x3ffb_3000);
+        SlcHostPeer::write_guest(&mut b, rb0, &[0x5a; 8]);
+        SlcHostPeer::desc(&mut b, r0, rb0, 0, 64, 0, false, true); // guest ring staged, link not started
+        for i in 0..ClassicSlc::QUEUE_CAP {
+            let pkt = [i as u8, 0xa5, i as u8];
+            assert!(SlcHostPeer::push(&mut b, &pkt), "packet {i} within cap");
+        }
+        assert!(!SlcHostPeer::push(&mut b, b"overflow"), "push beyond QUEUE_CAP rejected");
+        assert!(!SlcHostPeer::push(&mut b, &[9, 9, 9]), "queue still full: another push rejected");
+        assert_eq!(b.dma_read_word(r0).unwrap(), (1 << 31) | 64, "guest descriptor unchanged by rejected pushes");
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 8), vec![0x5a; 8], "guest buffer unchanged");
+        assert_eq!(b.read32(base + 0x04).unwrap(), 0, "no completion/error latched by rejected pushes");
+        // Start the receive link: queued packet 0 (not any rejected packet) is delivered first.
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap(); // SLC_0TX_LINK START
+        b.tick(64);
+        assert_ne!(b.read32(base + 0x04).unwrap() & ((1 << 14) | (1 << 15)), 0, "TX_DONE|TX_SUC_EOF for packet 0");
+        SlcHostPeer::check_desc(&mut b, r0, 64, 3, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 3), [0, 0xa5, 0], "first queued packet delivered intact, in order");
+    }
+
+    /// CMD52 argument (SDIO spec §5.1): write/func/raw/addr[25:9]/data[7:0].
+    fn sdio_cmd52_arg(write: bool, func: u32, raw: bool, addr: u32, data: u8) -> u32 {
+        ((write as u32) << 31) | func << 28 | (raw as u32) << 27 | addr << 9 | data as u32
+    }
+    fn sdio_cmd52_read(b: &mut crate::bus::SocBus, func: u32, addr: u32) -> Option<u8> {
+        b.periph.slc.sdio_cmd52(sdio_cmd52_arg(false, func, false, addr, 0)).map(|r| r as u8)
+    }
+    fn sdio_cmd52_write(b: &mut crate::bus::SocBus, func: u32, addr: u32, data: u8) -> Option<u32> {
+        b.periph.slc.sdio_cmd52(sdio_cmd52_arg(true, func, false, addr, data))
+    }
+    /// CMD5(arg 0) -> CMD5(OCR) -> CMD3 -> CMD7 to the Command state (protocol doc steps 4-6).
+    fn sdio_handshake(b: &mut crate::bus::SocBus) {
+        assert_eq!(b.periph.slc.sdio_cmd5(0), Some(0x20ff_8000), "R4: 2 functions, OCR, not ready");
+        assert_eq!(b.periph.slc.sdio_cmd5(0x00ff_8000), Some(0xa0ff_8000), "R4: ready once OCR is offered");
+        assert_eq!(b.periph.slc.sdio_cmd3(), Some(0x0001_0000), "R6: RCA 1");
+        assert_eq!(b.periph.slc.sdio_cmd7(0x0001_0000), Some(3 << 9 | 1 << 8), "R1b from standby");
+    }
+
+    #[test]
+    fn sdio_peer_cmd5_handshake_gating_and_hinf_readback() {
+        // Peer host: only CMD5 (and the pre-init IO reset) is answered in Inactive; CMD52/53
+        // need Command. CMD5 arg 0 reports the OCR unready, polling with the OCR reports
+        // ready (esp_sdio_slave_protocol.rst:60-68). Guest HINF resets read back sourced
+        // values, and the guest's sdio_ver=0x232 write (`sdio_slave_ll_init_version`) shows
+        // up split across CCCR 0x00/0x01.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        assert_eq!(b.periph.slc.sdio_cmd3(), None, "no CMD3 before CMD5");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x07), None, "no CMD52 in Inactive");
+        // Protocol step 1: SDIO reset before CMD0/CMD5 (esp_sdio_slave_protocol.rst:48).
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x06, 0x08), Some(ClassicSlc::R5_CMD | 8));
+        assert_eq!(b.periph.slc.sdio_cmd5(0), Some(0x20ff_8000), "R4 ready=0 after bare CMD5");
+        assert_eq!(b.periph.slc.card_state, ClassicCardState::Inactive);
+        assert_eq!(b.periph.slc.sdio_cmd5(0x00ff_8000).map(|r| r & (1 << 31)), Some(1 << 31), "R4 IORDY set");
+        assert_eq!(b.periph.slc.card_state, ClassicCardState::Init);
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x07), None, "no CMD52 in Init");
+        assert_eq!(b.periph.slc.sdio_cmd3(), Some(0x0001_0000));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x07), None, "no CMD52 in Standby");
+        assert_eq!(b.periph.slc.sdio_cmd7(0x0002_0000), None, "CMD7 with wrong RCA refused");
+        assert_eq!(b.periph.slc.card_state, ClassicCardState::Standby);
+        assert_eq!(b.periph.slc.sdio_cmd7(0x0001_0000), Some(3 << 9 | 1 << 8));
+        assert_eq!(b.periph.slc.card_state, ClassicCardState::Command);
+        assert_eq!(b.periph.slc.sdio_cmd5(0x00ff_8000), None, "no CMD5 in Command");
+        // HINF guest readback (DR_REG_HINF_BASE 0x3ff4b000, reg_base.h:26).
+        assert_eq!(b.read32(0x3ff4_b000).unwrap(), 0x2222_6666, "CFG_DATA0 reset (sdio_hinf_reg.h:12-23)");
+        assert_eq!(b.read32(0x3ff4_b004).unwrap(), 0x0111_0011, "CFG_DATA1 reset: VER 0x111, CD_ENABLE, ENABLE");
+        b.write32(0x3ff4_b004, (0x232 << 16) | (1 << 4) | 1).unwrap(); // sdio_slave_ll_init_version
+        assert_eq!(b.read32(0x3ff4_b004).unwrap() >> 16 & 0xfff, 0x232);
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x00), Some(0x20), "CCCR rev from SDIO_VER low bits");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x01), Some(0x03), "SDIO_VER>>4 & 0xf (shared-core split)");
+        // Clearing HINF SDIO_ENABLE silences the card; restoring it answers again.
+        b.write32(0x3ff4_b004, (0x232 << 16) | (1 << 4)).unwrap();
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x00), None, "SDIO_ENABLE=0: no CMD52 response");
+        b.write32(0x3ff4_b004, (0x232 << 16) | (1 << 4) | 1).unwrap();
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x00), Some(0x20));
+    }
+
+    #[test]
+    fn sdio_peer_cmd52_cccr_write_read_and_func1_registers() {
+        // After the handshake the host drives CCCR with CMD52 (bus width, IO enable/ready,
+        // interrupt enable, block sizes — protocol doc steps 7-11) and reaches SLCHOST
+        // through function 1 (TOKEN_RDATA reads the guest's SLC0 tokens, CONF_W7 byte 0
+        // interrupts the guest, INTVEC_TOHOST bits land in host INT_RAW/INT_ST).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let hinf = 0x3ff4_b000u32;
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        b.write32(hinf + 4, (0x232 << 16) | (1 << 4) | 1).unwrap();
+        // CCCR capability + CIS pointer (spec §6.9; CIS_ADDR 0x1000 shared-core precedent).
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x08), Some(0x17));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x09), Some(0x00));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x0a), Some(0x10));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x0b), Some(0x00));
+        // Bus interface control: write/read, and read-after-write returns the stored value.
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x07, 0x02).map(|r| r as u8), Some(0x02), "non-raw R5 carries the written byte");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x07), Some(0x02), "4-bit mode stored");
+        let raw = b.periph.slc.sdio_cmd52(sdio_cmd52_arg(true, 0, true, 0x07, 0x83)).map(|r| r as u8);
+        assert_eq!(raw, Some(0x83 & 0xe3), "RAW read-after-write (CD_DISABLE bit survives the mask)");
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x07, 0x02).map(|r| r as u8), Some(0x02));
+        // IO enable/ready: host enables fn1; ready follows the guest's HINF IOREADY1.
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x02, 0x02).map(|r| r as u8), Some(0x02));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x03), Some(0x00), "fn1 not ready until the guest says so");
+        let cfg1 = b.read32(hinf + 4).unwrap();
+        b.write32(hinf + 4, cfg1 | (1 << 1)).unwrap(); // sdio_slave_ll_set_ioready(1)
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x03), Some(0x02), "IOR fn1 bit");
+        assert_ne!(b.read32(hinf + 4).unwrap() & (1 << 11), 0, "HINF IOENABLE1 RO follows CCCR IOE");
+        // Interrupt enable + block sizes (protocol steps 9-11).
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x04, 0x03).map(|r| r as u8), Some(0x03));
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x04), Some(0x03));
+        for (addr, val) in [(0x10, 0x00), (0x11, 0x02), (0x110, 0x00), (0x111, 0x02)] {
+            assert_eq!(sdio_cmd52_write(&mut b, 0, addr, val).map(|r| r as u8), Some(val), "CCCR {addr:#x} write");
+            assert_eq!(sdio_cmd52_read(&mut b, 0, addr), Some(val), "CCCR {addr:#x} readback");
+        }
+        // Unknown function: R5 FUNCTION flag, data byte 0.
+        let bad = b.periph.slc.sdio_cmd52(sdio_cmd52_arg(false, 3, false, 0x00, 0));
+        assert_eq!(bad, Some(ClassicSlc::R5_CMD | ClassicSlc::R5_FUNCTION));
+        // Function 1: TOKEN_RDATA mirrors the guest's SLC0 TOKEN0/1 counts.
+        b.write32(base + 0x50, (1 << 12) | 5).unwrap(); // TOKEN0 WR 5
+        b.write32(base + 0x54, (1 << 12) | 9).unwrap(); // TOKEN1 WR 9
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x44), Some(0x05), "TOKEN_RDATA token0 byte");
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x46), Some(0x09), "TOKEN_RDATA token1 byte");
+        assert_eq!(b.read32(host + 0x44).unwrap(), (9 << 16) | 5, "guest SLCHOST TOKEN_RDATA readback");
+        // Host->guest interrupt byte (CONF_W7 low byte) latches SLC0 FRHOST; readback masked.
+        assert_eq!(sdio_cmd52_write(&mut b, 1, 0x8c, 0xa5).map(|r| r as u8), Some(0xa5));
+        assert_eq!(b.read32(base + 0x04).unwrap() & 0xff, 0xa5, "SLC0 INT_RAW FRHOST from CONF_W7");
+        assert_eq!(b.read32(host + 0x8c).unwrap() & 0xff, 0, "CONF_W7 low byte auto-clears");
+        b.write32(base + 0x10, 0xff).unwrap(); // INT_CLR the FRHOST byte
+        // Slave->host: INTVEC_TOHOST lands in SLCHOST INT_RAW; FUNC1_INT_ENA gates INT_ST
+        // and the DAT1 interrupt (IEN=3 above).
+        b.write32(base + 0x4c, 0x05).unwrap();
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x50), Some(0x05), "host INT_RAW byte 0");
+        assert_eq!(sdio_cmd52_write(&mut b, 1, 0xdc, 0x05).map(|r| r as u8), Some(0x05));
+        assert_eq!(b.read32(host + 0x58).unwrap(), 0x05, "guest INT_ST = RAW & FUNC1_INT_ENA");
+        assert!(b.periph.slc.sdio_host_interrupt(), "DAT1 asserted: pending + enabled + IEN");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x05), Some(0x02), "CCCR INT_PENDING fn1 bit");
+        b.write32(host + 0xd4, 0x01).unwrap(); // guest INT_CLR bit 0
+        assert_eq!(b.read32(host + 0x58).unwrap(), 0x04);
+        assert!(b.periph.slc.sdio_host_interrupt(), "bit 2 still pending");
+        // IO reset (CCCR 0x06 = 0x08): card back to Inactive, CCCR enables cleared.
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x06, 0x08).map(|r| r as u8), Some(0x08));
+        assert_eq!(b.periph.slc.card_state, ClassicCardState::Inactive);
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x02), None, "CMD52 unanswered until CMD5 again");
+        assert_eq!(b.periph.slc.sdio_cmd5(0x00ff_8000).map(|r| r >> 31), Some(1), "ready again after reset+CMD5");
+    }
+
+    /// CMD53 argument (spec §5.3): write/func/block/incr/addr[25:9]/count[8:0].
+    fn sdio_cmd53_arg(write: bool, func: u32, block: bool, incr: bool, addr: u32, count: u32) -> u32 {
+        ((write as u32) << 31) | func << 28 | (block as u32) << 27 | (incr as u32) << 26 | addr << 9 | count
+    }
+
+    #[test]
+    fn sdio_peer_cmd53_byte_mode_read_write_and_underflow() {
+        // Byte-mode CMD53 against the FIFO window: reads pull the guest's queued packet
+        // (PKT_LEN + RX_NEW_PACKET announced it), writes queue one packet the TX link then
+        // DMA-fills. Reading with nothing queued zero-fills and latches RX_UDF (protocol:
+        // past the packet, zero filled). Packet window = 0x1F800 - address (protocol:168).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        // No phase open: data calls are inert.
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut [0u8; 4]), 0);
+        assert_eq!(b.periph.slc.sdio_cmd53_write(&[1, 2, 3]), 0);
+        // Guest sends "hello sdio!" on the RX (send) link and announces its length.
+        b.write32(base, 1 << 6).unwrap(); // SLC0_RX_AUTO_WRBACK
+        let (d0, buf0) = (0x3ffb_0000u32, 0x3ffb_1000);
+        SlcHostPeer::write_guest(&mut b, buf0, b"hello sdio!");
+        SlcHostPeer::desc(&mut b, d0, buf0, 0, 64, 11, true, true);
+        b.write32(base + 0xe4, (1 << 20) | 11).unwrap(); // LEN_CONF WR 11
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap(); // RX link START
+        b.tick(64);
+        assert_eq!(b.read32(host + 0x60).unwrap(), 11, "SLCHOST PKT_LEN guest readback");
+        assert_ne!(b.read32(host + 0x50).unwrap() & (1 << 23), 0, "RX_NEW_PACKET announced");
+        assert_eq!(b.periph.slc.host_peek_len(), Some(11), "packet waits in the sending queue");
+        // Host reads it back with a byte-mode CMD53 in two chunks.
+        let arg = sdio_cmd53_arg(false, 1, false, true, ClassicSlc::SDIO_FIFO_END - 11, 11);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut first = [0u8; 5];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut first), 5);
+        assert!(b.periph.slc.sdio_cmd53_active(), "phase continues across host reads");
+        let mut rest = [0u8; 6];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut rest), 6);
+        assert!(!b.periph.slc.sdio_cmd53_active());
+        let mut got = first.to_vec();
+        got.extend_from_slice(&rest);
+        assert_eq!(got, b"hello sdio!", "CMD53 read bytes are the guest packet, exact");
+        assert!(b.periph.slc.take_host_packets().is_empty(), "read consumed the queue packet");
+        // Host writes "reply" (5 bytes, split calls): one packet for the guest TX link.
+        let (r0, rb0) = (0x3ffb_2000u32, 0x3ffb_3000);
+        SlcHostPeer::desc(&mut b, r0, rb0, 0, 64, 0, false, true);
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap(); // TX link START
+        let arg = sdio_cmd53_arg(true, 1, false, true, ClassicSlc::SDIO_FIFO_END - 5, 5);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        assert_eq!(b.periph.slc.sdio_cmd53_write(b"re"), 2);
+        b.tick(64);
+        assert_eq!(b.read32(base + 0x04).unwrap() & ((1 << 14) | (1 << 15)), 0, "packet still open: no DMA yet");
+        assert_eq!(b.periph.slc.sdio_cmd53_write(b"ply"), 3);
+        b.tick(64);
+        assert_eq!(b.read32(base + 0x04).unwrap() & ((1 << 14) | (1 << 15)), (1 << 14) | (1 << 15));
+        SlcHostPeer::check_desc(&mut b, r0, 64, 5, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 5), b"reply", "CMD53 write bytes DMA-filled byte-exact");
+        // Underflow: read with an empty sending queue -> zeros + RX_UDF (host-visible).
+        b.write32(host + 0xd4, u32::MAX).unwrap(); // INT_CLR all host bits
+        let arg = sdio_cmd53_arg(false, 1, false, true, ClassicSlc::SDIO_FIFO_END - 4, 4);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut z = [0xffu8; 4];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut z), 4);
+        assert_eq!(z, [0; 4], "underflow zero-fill");
+        assert_ne!(b.read32(host + 0x50).unwrap() & (1 << 16), 0, "RX_UDF latched for the guest");
+        // Unknown function: R5 FUNCTION flag, no phase.
+        let arg = sdio_cmd53_arg(false, 3, false, true, 0, 4);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_CMD | ClassicSlc::R5_FUNCTION));
+        assert!(!b.periph.slc.sdio_cmd53_active());
+    }
+
+    #[test]
+    fn sdio_peer_cmd53_block_mode_combo_and_window_discard() {
+        // Block mode (count x 512 after CCCR fn1 block size is set), the protocol's
+        // block+byte combo for one 1031-byte packet (esp_sdio_slave_protocol.rst:178-181),
+        // and discarding write bytes past the packet window (protocol:172).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        sdio_handshake(&mut b);
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x110, 0x00).map(|r| r as u8), Some(0));
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x111, 0x02).map(|r| r as u8), Some(2));
+        let pattern: Vec<u8> = (0..1031u32).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+        // Guest queues the first 1024 bytes as one send packet.
+        b.write32(base, 1 << 6).unwrap();
+        let (d0, buf0) = (0x3ffb_0000u32, 0x3ffb_1000);
+        SlcHostPeer::write_guest(&mut b, buf0, &pattern[..1024]);
+        SlcHostPeer::desc(&mut b, d0, buf0, 0, 1024, 1024, true, true);
+        b.write32(base + 0xe4, (1 << 20) | 1024).unwrap();
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap();
+        b.tick(64);
+        let arg = sdio_cmd53_arg(false, 1, true, true, ClassicSlc::SDIO_FIFO_END - 1024, 2);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN), "block read 2x512");
+        let mut block = vec![0u8; 1024];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut block[..512]), 512);
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut block[512..]), 512);
+        assert_eq!(block, pattern[..1024], "block-mode read byte-exact");
+        // Combo write: block 1024 (window 1031) then byte 7 closes the same packet.
+        let (r0, r1, rb0, rb1) = (0x3ffb_2000u32, 0x3ffb_2010, 0x3ffb_3000, 0x3ffb_3400);
+        SlcHostPeer::desc(&mut b, r0, rb0, r1, 512, 0, false, true);
+        SlcHostPeer::desc(&mut b, r1, rb1, 0, 600, 0, false, true);
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap(); // TX link START
+        let arg = sdio_cmd53_arg(true, 1, true, true, ClassicSlc::SDIO_FIFO_END - 1031, 2);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN), "combo block leg opens 1031 window");
+        assert_eq!(b.periph.slc.sdio_cmd53_write(&pattern[..1024]), 1024);
+        b.tick(64);
+        assert_eq!(b.read32(base + 0x04).unwrap() & (1 << 14), 0, "no TX_DONE before the packet closes");
+        let arg = sdio_cmd53_arg(true, 1, false, true, ClassicSlc::SDIO_FIFO_END - 7, 7);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN), "combo byte leg");
+        assert_eq!(b.periph.slc.sdio_cmd53_write(&pattern[1024..]), 7);
+        b.tick(64);
+        assert_ne!(b.read32(base + 0x04).unwrap() & ((1 << 14) | (1 << 15)), 0, "TX_DONE|TX_SUC_EOF on combo packet");
+        SlcHostPeer::check_desc(&mut b, r0, 512, 512, false);
+        SlcHostPeer::check_desc(&mut b, r1, 600, 519, true);
+        let mut got = SlcHostPeer::read_guest(&mut b, rb0, 512);
+        got.extend(SlcHostPeer::read_guest(&mut b, rb1, 519));
+        assert_eq!(got, pattern, "1031-byte combo packet reassembled byte-exact in guest DRAM");
+        // Past-window write bytes are discarded: 20 offered, window 12, guest gets 12.
+        let (r2, rb2) = (0x3ffb_2040u32, 0x3ffb_3800);
+        SlcHostPeer::desc(&mut b, r2, rb2, 0, 64, 0, false, true);
+        SlcHostPeer::write_guest(&mut b, rb2, &[0xee; 20]);
+        b.write32(base + 0x10, (1 << 14) | (1 << 15)).unwrap(); // INT_CLR
+        // Continue the started TX link: r1 chained to r2 by the guest beforehand is not
+        // modelled here; restart the link at r2 instead (guest re-START is legal).
+        b.write32(base + 0x40, (1 << 29) | (r2 & 0xf_ffff)).unwrap();
+        let offered: Vec<u8> = (0..20u8).map(|i| 0xc0 + i).collect();
+        let arg = sdio_cmd53_arg(true, 1, false, true, ClassicSlc::SDIO_FIFO_END - 12, 20);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        assert_eq!(b.periph.slc.sdio_cmd53_write(&offered), 20, "phase consumes all 20 requested bytes");
+        b.tick(64);
+        SlcHostPeer::check_desc(&mut b, r2, 64, 12, true);
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb2, 12), offered[..12], "only the packet window crossed");
+    }
+
+    #[test]
+    fn sdio_peer_slchost_guest_status_bits_and_shared_storage() {
+        // Item 3: the guest polls SLCHOST (0x3ff55000) for token edges and DMA progress;
+        // the host reads the same bits over CMD52; shared CONF registers are one storage
+        // written from either side (sdio_slc_host_reg.h offsets; protocol shared regs).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        // Token edges: TOKEN1 0->1 (0TO1 bit 11), INC 1->2 and WR 2->0 fire nothing,
+        // TOKEN0 0->1 (bit 10) then 1->0 (1TO0 bit 8).
+        b.write32(base + 0x54, (1 << 12) | 1).unwrap(); // TOKEN1 WR 1
+        b.write32(base + 0x54, 1 << 13).unwrap(); // INC -> 2
+        b.write32(base + 0x54, 1 << 12).unwrap(); // WR 0 (from 2: no edge)
+        b.write32(base + 0x50, (1 << 12) | 1).unwrap(); // TOKEN0 WR 1
+        b.write32(base + 0x50, 1 << 12).unwrap(); // TOKEN0 WR 0 -> 1TO0
+        let raw = b.read32(host + 0x50).unwrap();
+        assert_ne!(raw & (1 << 11), 0, "TOKEN1_0TO1 guest-visible");
+        assert_ne!(raw & (1 << 10), 0, "TOKEN0_0TO1 guest-visible");
+        assert_ne!(raw & (1 << 8), 0, "TOKEN0_1TO0 guest-visible");
+        assert_eq!(raw & (1 << 9), 0, "TOKEN1_1TO0 only from exactly 1");
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x51), Some(0x0d), "host reads INT_RAW byte 1 (bits 8,10,11)");
+        b.write32(host + 0xd4, 0xff00).unwrap(); // guest INT_CLR bits 8-15
+        assert_eq!(b.read32(host + 0x50).unwrap() & 0xff00, 0, "guest INT_CLR clears host bits");
+        // Shared storage: guest CONF_W0 word, host byte write into it, guest readback.
+        b.write32(host + 0x6c, 0xdead_beef).unwrap();
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x6c), Some(0xef));
+        assert_eq!(sdio_cmd52_write(&mut b, 1, 0x6d, 0x11).map(|r| r as u8), Some(0x11));
+        assert_eq!(b.read32(host + 0x6c).unwrap(), 0xdead_11ef, "one storage, both sides");
+        assert_eq!(b.read32(host + 0x90).unwrap(), 0, "PKT_LEN0 plain storage reset 0");
+        // DMA progress bits: guest send packet -> RX_SOF|RX_EOF|RX_START; host packet
+        // filled into the guest -> TX_START. (RX_NEW_PACKET from LEN_CONF: item-2 test.)
+        b.write32(base, 1 << 6).unwrap();
+        let (d0, buf0, r0, rb0) = (0x3ffb_0000u32, 0x3ffb_1000, 0x3ffb_2000, 0x3ffb_3000);
+        SlcHostPeer::write_guest(&mut b, buf0, b"ping");
+        SlcHostPeer::desc(&mut b, d0, buf0, 0, 16, 4, true, true);
+        b.write32(base + 0xe4, (1 << 20) | 4).unwrap();
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap();
+        SlcHostPeer::desc(&mut b, r0, rb0, 0, 64, 0, false, true);
+        b.write32(base + 0x40, (1 << 29) | (r0 & 0xf_ffff)).unwrap();
+        b.tick(64);
+        let raw = b.read32(host + 0x50).unwrap();
+        assert_eq!(raw & ((1 << 12) | (1 << 13) | (1 << 14)), (1 << 12) | (1 << 13) | (1 << 14), "RX_SOF|RX_EOF|RX_START after send (raw {raw:#x})");
+        assert!(b.periph.slc.slave_host_push(b"pong"));
+        b.tick(64);
+        let raw = b.read32(host + 0x50).unwrap();
+        assert_ne!(raw & (1 << 15), 0, "TX_START after receive fill (raw {raw:#x})");
+        assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 4), b"pong");
+    }
+
+    #[test]
     fn uart_autobaud_reports_a_sync_pattern_the_roms_formula_turns_into_115200() {
         // ROM uart_baudrate_detect: waits for UART_RXD_CNT (+0x30) > 127, then divisor*16 = ((high + low) << 3) + 144.
         let mut p = Peripherals::new([0; 6]);
@@ -1862,6 +3399,144 @@ mod tests {
         // The block-0x48 entries go to the analog model, not RTC_CNTL's register RAM.
         assert_eq!(p.rtc.0.ram.read(0x834), 0);
         assert!(p.adc.dac_outputs().is_empty());
+    }
+
+    /// RTC_GPIO_IN (+0x24 in the RTC_IO block at 0x3ff48400, rtc_io_reg.h:83-89
+    /// RO [31:14]) reads live ClassicGpio pins in RTC-IO channel order on the
+    /// main-CPU MMIO path too (shared adc.rs compose with the ULP RD_REG path):
+    /// GPIO36 is chan 0 -> bit 14, GPIO0 is chan 11 -> bit 25. A guest store to
+    /// +0x24 (or a forged storage word) must not fake levels on later reads.
+    #[test]
+    fn rtc_gpio_in_mmio_reads_live_pins_and_store_cannot_forge() {
+        const RTC_GPIO_IN: u32 = 0x3ff4_8424;
+        const RTC_PINS: [u8; 18] = [36, 37, 38, 39, 34, 35, 25, 26, 33, 32, 4, 0, 2, 15, 13, 12, 14, 27];
+        let mut p = Peripherals::new([0; 6]);
+        // Boot input bitmask is all-ones: drive every RTC pad low so only the
+        // two raised channels read back (same fixture as the ULP-path test).
+        for &pin in &RTC_PINS { p.gpio.set_input(pin, false); }
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "no pad driven high reads zero");
+        p.gpio.set_input(36, true);
+        p.gpio.set_input(0, true);
+        let live = (1 << 14) | (1 << 25);
+        assert_eq!(p.read32(RTC_GPIO_IN), live, "GPIO36 (chan 0) + GPIO0 (chan 11) live high; bits [13:0] zero");
+        // Guest store to the RO register: next read re-syncs live state.
+        p.write32(RTC_GPIO_IN, u32::MAX);
+        assert_eq!(p.read32(RTC_GPIO_IN), live, "MMIO store cannot forge pin levels");
+        // Forged storage word (ULP-path fixture shape): still live on MMIO read.
+        p.adc.rtc_io.write(crate::adc::RTC_GPIO_IN_OFF, u32::MAX);
+        assert_eq!(p.read32(RTC_GPIO_IN), live, "storage cannot forge live pin levels");
+        // Level follows the seam both ways.
+        p.gpio.set_input(0, false);
+        assert_eq!(p.read32(RTC_GPIO_IN), 1 << 14, "released input reads low");
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "all released reads zero despite earlier MAX store");
+    }
+
+    /// RTC_GPIO_OUT/ENABLE reflection (adc.rs compose): GPIO36 is chan 0 ->
+    /// IN bit 14. ENABLE set reads the driven OUT level (RTC drive wins over
+    /// the host seam, adc.rs precedence doc); ENABLE clear follows the seam
+    /// again. W1TS/W1TC writes fold into the RW registers (the ll setters only
+    /// write the W1x mirrors, rtc_io_ll.h:74-101). A forged +0x24 storage word
+    /// still cannot fake IN_NEXT.
+    #[test]
+    fn rtc_gpio_out_enable_reflect_into_in_mmio_and_store_cannot_forge() {
+        const RTC_GPIO_IN: u32 = 0x3ff4_8424;
+        const OUT: u32 = 0x3ff4_8400;
+        const OUT_W1TS: u32 = 0x3ff4_8404;
+        const OUT_W1TC: u32 = 0x3ff4_8408;
+        const ENABLE: u32 = 0x3ff4_840c;
+        const ENABLE_W1TS: u32 = 0x3ff4_8410;
+        const ENABLE_W1TC: u32 = 0x3ff4_8414;
+        const PIN0: u32 = 0x3ff4_8428;
+        const RTC_PINS: [u8; 18] = [36, 37, 38, 39, 34, 35, 25, 26, 33, 32, 4, 0, 2, 15, 13, 12, 14, 27];
+        let b14 = 1 << 14;
+        let mut p = Peripherals::new([0; 6]);
+        for &pin in &RTC_PINS { p.gpio.set_input(pin, false); }
+        // ENABLE clear: the seam decides, as before.
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "ENABLE clear: seam high reads high");
+        // ENABLE set with OUT=0: driven low beats the seam's high.
+        p.write32(ENABLE, b14);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "ENABLE+OUT0: RTC drive wins over seam high");
+        // OUT=1: reads back driven high even after the seam drops.
+        p.write32(OUT, b14);
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "OUTPUT readback: driven high with seam low");
+        // ENABLE clear again: the seam (low) decides once more.
+        p.write32(ENABLE, 0);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "ENABLE cleared: seam low reads low");
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "ENABLE cleared: seam high reads high");
+        // W1TS/W1TC folding (ll setter shapes): enable+drive via mirrors only.
+        p.write32(OUT_W1TC, b14);
+        p.write32(ENABLE_W1TS, b14);
+        assert_eq!(p.read32(OUT), 0, "OUT_W1TC folded into the RW register");
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "W1-folded ENABLE+OUT0 beats seam high");
+        p.write32(OUT_W1TS, b14);
+        assert_eq!(p.read32(OUT), b14, "OUT_W1TS folded into the RW register");
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "W1-folded driven high reads back");
+        p.write32(OUT_W1TC, b14);
+        p.write32(ENABLE_W1TC, b14);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "W1TC ENABLE clear: seam decides again");
+        // Open drain (PIN0 PAD_DRIVER bit 2): OUT=1 releases the pad to the seam.
+        p.write32(PIN0, 1 << 2);
+        p.write32(ENABLE, b14);
+        p.write32(OUT, b14);
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "OD released: seam low reads low");
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "OD released: seam high reads high");
+        p.write32(OUT, 0);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "OD pulling low beats seam high");
+        // Storage forge still cannot fake IN_NEXT with reflection active.
+        p.write32(RTC_GPIO_IN, u32::MAX);
+        p.adc.rtc_io.write(crate::adc::RTC_GPIO_IN_OFF, u32::MAX);
+        assert_eq!(p.read32(RTC_GPIO_IN), 0, "forged IN storage cannot fake levels");
+        p.write32(ENABLE_W1TC, b14);
+        assert_eq!(p.read32(RTC_GPIO_IN), b14, "ENABLE off again: seam high survives the forge");
+    }
+
+    #[test]
+    fn rtc_i2c_block_mounts_at_0x3ff48c00_without_aliasing_rtc_cntl() {
+        // DR_REG_RTC_I2C_BASE 0x3ff48c00 (reg_base.h:24), same 4 KiB page as
+        // RTCCNTL/RTC_IO/SENS (block 0x48, page offsets 0x000/0x400/0x800).
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(0x3ff4_8c04, 0x51); // RTC_I2C_CTRL (rtc_i2c_reg.h:0x04)
+        p.write32(0x3ff4_8c00, 0x123); // RTC_I2C_SCL_LOW_PERIOD [18:0]
+        assert_eq!(p.read32(0x3ff4_8c04), 0x51);
+        assert_eq!(p.read32(0x3ff4_8c00), 0x123);
+        assert_eq!(p.rtc.0.ram.read(0x4), 0, "did not land in RTC_CNTL storage");
+        assert_eq!(p.rtc.0.ram.read(0x0), 0);
+        p.write32(0x3ff4_8038, 0x6000);
+        assert_eq!(p.read32(0x3ff4_8038), 0x6000, "RTCCNTL page offset 0 still RTC_CNTL");
+        assert_eq!(p.read32(0x3ff4_8c04), 0x51, "RTC_CNTL write did not alias RTC_I2C");
+    }
+
+    /// Touch through the real SENS registers at DR_REG_SENS_BASE 0x3FF48800
+    /// (reg_base.h:23): CTRL2 +0x84 FSM_EN/START_EN/START_FORCE bits 11-13 and
+    /// MEAS_DONE bit 10 (sens_reg.h:695,708-729), counts in MEAS_OUT1 +0x70
+    /// (sens_reg.h:625). The model lives in ClassicAdc (adc.rs measure_touch);
+    /// this proves the SoC-level path, incl. the RTC_CNTL touch-sleep-timer
+    /// enable (STATE0 bit 23, rtc_cntl_reg.h) that re-measures on read.
+    #[test]
+    fn classic_touch_oneshot_and_timer_measure_through_sens_registers() {
+        const SENS: u32 = 0x3ff4_8800;
+        let mut p = Peripherals::new([0; 6]);
+        // One-shot: FSM_EN | START_EN | START_FORCE.
+        p.write32(SENS + 0x84, (1 << 11) | (1 << 12) | (1 << 13));
+        assert_ne!(p.read32(SENS + 0x84) & (1 << 10), 0, "MEAS_DONE after the FSM run");
+        assert_eq!(p.read32(SENS + 0x70), 1000 << 16 | 1000, "OUT0/OUT1 untouched counts");
+        assert_eq!(p.read32(SENS + 0x80), 1000 << 16 | 1000, "OUT4/OUT5 untouched counts");
+        // Host-side touch on GPIO4 (T0): a timer-driven re-measure lowers its count.
+        assert!(p.adc.set_touch_input(4, true));
+        p.write32(SENS + 0x84, 1 << 11); // FSM_EN only: timer mode, no force-start
+        p.write32(0x3ff4_8018, 1 << 23); // RTC_CNTL_STATE0.TOUCH_SLP_TIMER_EN
+        assert_eq!(p.read32(SENS + 0x70) >> 16, 300, "T0 count drops when touched");
+        assert_eq!(p.read32(SENS + 0x70) & 0xffff, 1000, "T1 still untouched");
+        // Disabling a channel in SENS_TOUCH_ENABLE (+0x8c, sens_reg.h:740) zeroes it.
+        p.write32(SENS + 0x8c, 0x3fff_ffff & !1);
+        assert_eq!(p.read32(SENS + 0x70) >> 16, 0, "T0 disabled reads zero");
+        assert!(!p.adc.set_touch_input(34, true), "GPIO34 is not a touch pad");
     }
 
     fn configure_i2c0_pins(p: &mut Peripherals) {
@@ -2123,6 +3798,41 @@ mod tests {
         assert_ne!(p.cpu_lines(0) & (1 << 12), 0);
         p.write32(0x3ff0_00c4, 1 << 17);
         assert!(p.pwm_output(4).is_none(), "held in reset");
+    }
+
+    /// The second classic group, MCPWM1 at 0x3FF6C000 (DR_REG_PWM1_BASE, reg_base.h:56), signal
+    /// base 108, clock/reset DPORT bits 20, source SRC_PWM0+1: same timer/operator
+    /// config shape as MCPWM0, proving the second group is wired independently.
+    #[test]
+    fn classic_mcpwm1_routes_pwm_and_interrupt_through_gpio_and_dport() {
+        let mut p = Peripherals::new([0; 6]);
+        p.write32(0x3ff4_8070, 1 << 27); // PLL: APB 80 MHz
+        p.write32(0x3ff0_0104 + 4 * (SRC_PWM0 + 1) as u32, 13);
+        let base = 0x3ff6_c000;
+        p.write32(base, 1);
+        p.write32(base + 0x04, (19999 << 8) | 79);
+        p.write32(base + 0x3c, 1);
+        p.write32(base + 0x40, 1500);
+        p.write32(base + 0x50, 2 | (1 << 4));
+        p.write32(base + 0x08, 2 | (1 << 3));
+        p.write32(base + 0x110, 1 << 3); // INT_ENA TEZ timer0
+        p.write32(0x3ff4_9088, (2 << 12) | (1 << 9)); // GPIO5 IO_MUX matrix function
+        p.write32(0x3ff4_4544, 108); // GPIO5 func-out = PWM1_OUT0A
+        p.write32(0x3ff4_4024, 1 << 5); // GPIO_ENABLE_W1TS
+        assert!(p.pwm_output(5).is_none(), "PWM1's clock is gated");
+        assert_eq!(Device::irq_sources(&p.mcpwm[1]), 0);
+        p.write32(0x3ff0_00c0, 1 << 20); // PERIP_CLK_EN PWM1
+        assert_eq!(p.pwm_output(5), Some((50.0, 0)), "compare not yet latched");
+        p.tick(4_800_000);
+        assert_eq!(p.pwm_output(5), Some((50.0, 4915)), "1500/20000 after the first wrap");
+        p.tick(240_000); // 1 ms past the wrap: counter reads mid-period, not the wrap instant 0
+        assert_ne!(p.read32(base + 0x10), 0, "timer0 counter advanced");
+        assert_ne!(p.cpu_lines(0) & (1 << 13), 0, "TEZ via DPORT source 40");
+        p.write32(base + 0x11c, 1 << 3); // INT_CLR TEZ
+        assert_eq!(Device::irq_sources(&p.mcpwm[1]), 0, "clear drops the group interrupt");
+        p.write32(0x3ff0_00c4, 1 << 20); // PERIP_RST_EN PWM1
+        assert!(p.pwm_output(5).is_none(), "held in reset");
+        assert_eq!(Device::irq_sources(&p.mcpwm[0]), 0, "MCPWM0 untouched by PWM1 reset");
     }
 
     #[test]
@@ -2402,6 +4112,108 @@ mod tests {
         // espsecure vector for key 0x00..0x1f at 0x1000 conf 0xF
         assert_eq!(got.iter().map(|b| format!("{b:02x}")).collect::<String>(),
             "a354ea55e9d9d83cd027e80a6b03a53cfc3886d3f8090e2da27c51dbc4a61351");
+    }
+
+    /// The same encrypt through the mounted peripherals: guest burns BLK1 key
+    /// storage and FLASH_CRYPT_CNT/CONFIG through eFuse WDATA+PGM_CMD at
+    /// 0x3FF5A000, then drives SPI_ENCRYPT at 0x3FF5B000 (flash_encryption_reg.h:
+    /// buffer 0x00, START 0x20, ADDRESS 0x24, DONE 0x28). The key/conf reach
+    /// SpiEncrypt only via Peripherals::pre_access syncing from eFuse BLK1 —
+    /// the path the direct-device test above bypasses — and the result
+    /// round-trips through esp_periph::flash_decrypt_block.
+    #[test]
+    fn classic_spi_encrypt_keys_from_efuse_blk1_and_round_trips() {
+        let mut p = Peripherals::new([0; 6]);
+        let storage: [u8; 32] = std::array::from_fn(|i| (31 - i) as u8); // reversed keyfile 0..31
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(0x3ff5_a098 + 4 * i as u32, u32::from_le_bytes(*w)); // BLK1 WDATA
+        }
+        p.write32(0x3ff5_a01c, 1 << 20); // BLK0 word0: FLASH_CRYPT_CNT=1
+        p.write32(0x3ff5_a030, 0xf << 28); // BLK0 word5: FLASH_CRYPT_CONFIG=0xF
+        p.write32(0x3ff5_a104, 2); // CMD PGM_CMD burn
+        assert!(p.efuse.flash_encryption_enabled(), "odd FLASH_CRYPT_CNT parity");
+        assert_eq!(p.efuse.flash_crypt_config(), 0xf);
+        const ENC: u32 = 0x3ff5_b000;
+        p.write32(ENC + 0x24, 0x1000);
+        let plain: [u8; 32] = std::array::from_fn(|i| i as u8);
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(ENC + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(ENC + 0x20, 1); // START
+        assert_eq!(p.read32(ENC + 0x28), 1, "DONE");
+        let mut cipher = [0u8; 32];
+        for (i, slot) in cipher.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&p.read32(ENC + 4 * i as u32).to_le_bytes());
+        }
+        assert_eq!(cipher.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "a354ea55e9d9d83cd027e80a6b03a53cfc3886d3f8090e2da27c51dbc4a61351",
+            "espsecure vector via the pre_access key sync");
+        let key = p.efuse.hardware_key(1);
+        assert_eq!(esp_periph::flash_decrypt_block(&key, 0x1000, p.efuse.flash_crypt_config(), &cipher), plain,
+            "decrypt(encrypt(x)) == x");
+        // Parity flips off when the second CNT bit burns (cnt := 0b11).
+        p.write32(0x3ff5_a01c, 1 << 21);
+        p.write32(0x3ff5_a104, 2);
+        assert!(!p.efuse.flash_encryption_enabled(), "even FLASH_CRYPT_CNT parity");
+    }
+
+    /// IDMAC memory for a command-only exchange: no data phase runs, so no
+    /// descriptor is ever fetched through it.
+    struct NoMem;
+    impl esp_periph::sdmmc::SdmmcMemory for NoMem {
+        fn read(&mut self, _addr: u32, buf: &mut [u8]) -> Result<(), emu_core::Fault> { buf.fill(0); Ok(()) }
+        fn write(&mut self, _addr: u32, _data: &[u8]) -> Result<(), emu_core::Fault> { Ok(()) }
+    }
+
+    #[test]
+    fn classic_sdmmc_host_at_3ff68000_answers_cmd0_and_cmd8() {
+        // DR_REG_SDMMC_BASE 0x3FF68000 (reg_base.h:53); offsets from sdmmc_reg.h:10-59.
+        const SDMMC: u32 = 0x3ff6_8000;
+        let mut p = Peripherals::new([0; 6]);
+        // Reset state of the shared core (esp-periph sdmmc.rs reset_registers).
+        assert_eq!(p.read32(SDMMC + 0x1c), 0x200, "BLKSIZ resets to 512");
+        assert_eq!(p.read32(SDMMC + 0x20), 0x200, "BYTCNT resets to 512");
+        assert_eq!(p.read32(SDMMC + 0x2c) >> 29 & 1, 1, "CMD.USE_HOLE_REG set at reset");
+        assert_eq!(p.read32(SDMMC + 0x6c), esp_periph::sdmmc::VERID_P4, "VERID");
+        // Clock/reset config: CLKDIV/CLKSRC/CLKENA round-trip, CTRL reset bits self-clear.
+        p.write32(SDMMC + 0x08, 7); // CLKDIV0=7 -> card clock /14
+        p.write32(SDMMC + 0x0c, 0); // CLKSRC slot0 divider 0
+        p.write32(SDMMC + 0x10, 1); // CLKENA slot0
+        assert_eq!(p.read32(SDMMC + 0x08) & 0xff, 7);
+        assert_eq!(p.read32(SDMMC + 0x10) & 1, 1);
+        p.write32(SDMMC, (1 << 4) | (1 << 0) | (1 << 2)); // INT_ENABLE | controller+DMA reset
+        assert_eq!(p.read32(SDMMC) & 0b111, 0, "reset strobes read back cleared");
+        assert_ne!(p.read32(SDMMC) & (1 << 4), 0, "INT_ENABLE kept");
+        // A real card on slot 0; the classic bus route/DMA run is deferred
+        // (see the field doc), so this peripheral test routes and runs directly.
+        let card = esp_periph::sdmmc::SdCard::new(Box::new(esp_periph::sdmmc::MemStore(vec![0; 1 << 20]))).unwrap();
+        let idx = p.sdmmc.attach(Box::new(card));
+        p.sdmmc.route = [Some(idx), None];
+        let mut mem = NoMem;
+        // CMD0 GO_IDLE_STATE: START|index 0, no response bits -> CMD_DONE, START self-clears in run().
+        p.write32(SDMMC + 0x44, 0xffff_ffff); // RINTSTS clear
+        p.write32(SDMMC + 0x28, 0); // CMDARG
+        p.write32(SDMMC + 0x2c, 1 << 31);
+        assert!(p.sdmmc.pending(), "CMD_START latched a pending command");
+        p.sdmmc.run(&mut mem);
+        assert_eq!(p.read32(SDMMC + 0x44) & (1 << 2), 1 << 2, "CMD_DONE after CMD0");
+        assert_eq!(p.read32(SDMMC + 0x2c) >> 31, 0, "START cleared by run");
+        // CMD8 SEND_IF_COND arg 0x1aa (2.7-3.6V, pattern 0xaa): R7 echoes it (card.rs CMD8).
+        p.write32(SDMMC + 0x44, 0xffff_ffff);
+        p.write32(SDMMC + 0x28, 0x1aa);
+        p.write32(SDMMC + 0x2c, 1 << 31 | 1 << 6 | 8); // START|RESP|index 8, slot 0
+        p.sdmmc.run(&mut mem);
+        assert_eq!(p.read32(SDMMC + 0x44), 1 << 2, "CMD_DONE, no RTO/error");
+        assert_eq!(p.read32(SDMMC + 0x30), 0x1aa, "RESP0 = R7 echo");
+        assert_eq!(p.sdmmc.stats.commands, 2);
+        // Interrupt path: INTMASK CMD_DONE + CTRL.INT_ENABLE, refreshed by a
+        // block write (the optional-device contract), reaches source 37.
+        p.write32(SDMMC + 0x24, 1 << 2);
+        p.write32(SDMMC, 1 << 4);
+        assert_ne!(Device::irq_sources(&*p.sdmmc), 0, "host irq asserted");
+        assert_ne!(p.source_status(0)[1] & (1 << (SRC_SDIO_HOST - 32)), 0, "source 37 in status");
+        p.write32(SDMMC + 0x44, 1 << 2); // W1C clear CMD_DONE
+        assert_eq!(p.read32(SDMMC + 0x44) & (1 << 2), 0);
     }
 
 }

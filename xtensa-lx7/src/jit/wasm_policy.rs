@@ -249,15 +249,44 @@ pub(in crate::jit) fn pie(i: &crate::Insn, fast: bool) -> bool {
     match OPS[i.imm as usize].kind {
         Kind::Andq | Kind::Orq | Kind::Xorq | Kind::Notq | Kind::MoviQ | Kind::ZeroQ => true,
         Kind::Vcmp { w, .. } => matches!(w, 8 | 16 | 32),
-        Kind::Vld128(Mode::Ip) | Kind::Vst128(Mode::Ip) => fast,
-        Kind::ZeroAccx => true,
+        Kind::Vld128(Mode::Ip | Mode::Xp) | Kind::Vst128(Mode::Ip | Mode::Xp) => fast,
+        Kind::LdUsar(_) => fast,
+        Kind::Ldbc { .. } => fast,
+        Kind::ZeroAccx | Kind::ZeroQacc | Kind::MoviA => true,
         // EX155: the 4-bit weight unpack (byte shift across two Q registers, lane shift, saturating
         // subtract of the zero point); none of these touch memory or an optional PIE price.
         Kind::SrcQ { ld: Mode::None, .. } | Kind::Vsr32 | Kind::Vsl32 => true,
-        Kind::Arith { op: ArithOp::Adds | ArithOp::Subs, w: 8 | 16, ld: false, st: false } => true,
+        Kind::SrcQ { ld: Mode::Ip | Mode::Xp, .. } | Kind::LdQr | Kind::StQr => fast,
+        Kind::Arith { op: ArithOp::Adds | ArithOp::Subs, w: 8 | 16 | 32, ld: false, st: false } => true,
+        // 32-bit lanes have no WASM saturating add; emitted lane-wise in i64 (wasm_pie).
+        Kind::Arith { op: ArithOp::Mul { .. }, w: 8 | 16, ld: false, st: false } => true,
         Kind::Arith { op: ArithOp::Max | ArithOp::Min, w: 8 | 16 | 32, ld: false, st: false } => true,
+        // .ld.incp/.st.incp tails (never both in the table): probe-guarded in wasm_pie,
+        // interpreter fallback on a miss, so admission needs the fast memory path.
+        Kind::Arith { op: ArithOp::Adds | ArithOp::Subs, w: 8 | 16 | 32, ld, st } if !(ld && st) => fast,
+        Kind::Arith { op: ArithOp::Mul { .. }, w: 8 | 16, ld, st } if !(ld && st) => fast,
+        Kind::Arith { op: ArithOp::Max | ArithOp::Min, w: 8 | 16 | 32, ld, st } if !(ld && st) => fast,
+        Kind::Vrelu { w: 8 | 16 } | Kind::Vprelu { w: 8 | 16 } => true,
+        Kind::CmulS16 { ld: false, st: false } => true,
+        Kind::Vzip { w: 8 | 16 | 32 } | Kind::Vunzip { w: 8 | 16 | 32 } => true,
+        Kind::R2bf => true,
+        Kind::R2bfSt | Kind::FftVstR32Decp => fast,
+        Kind::Slci | Kind::Srci => true,
+        Kind::SrsAccx => true,
         Kind::Vmulas { signed: true, w: 8 | 16, accx: true, ld: LdKind::None, qup: false } => true,
         Kind::Vmulas { signed: true, w: 8 | 16, accx: true, ld: LdKind::Ip, qup: false } => fast,
+        // Declined to the interpreter helper (correct, never wrong code). Missing emitter
+        // machinery in wasm_pie: QACC 20/40-bit lane pack/unpack across 64-bit windows
+        // (Ldqa, MovQacc, Srcmb, Vmulas accx=false, Vsmulas); unsigned widening-multiply
+        // accumulate (existing helper is signed-only) and the post-accumulate Qs0 src
+        // shift (Vmulas .qup forms); GPIO bus-latch write32 + gpio_out sync, which the
+        // fast-memory probe cannot express as an MMIO side effect; FftAms two-lane
+        // cross-product butterflies with UA_STATE/AT sequenced commits; Cmul/CmulS16
+        // memory forms (Sel/Upd-static result sequenced with Xp/Incp posts); Bitrev's
+        // runtime FFT_BIT_WIDTH-dependent reversal; Slc/Srcxxp runtime-nibble shifts
+        // with Xp posts; and the remaining memory forms with no span/result-sequenced
+        // probe yet (Vld64/Vst64, Ld/StAccx, Ld/StQacc, Ld/StUa, Ld/Stf, Ldhbc16,
+        // Xq32, SrcSt128, LD.XP Vmulas variants).
         _ => false,
     }
 }

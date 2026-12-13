@@ -72,4 +72,16 @@ mod tests {
         r.lockup_input(0, true).unwrap(); assert_eq!(r.request, Some(CpuReset { cores: [Some(Cause::Lockup), None] }));
         assert_eq!(r.lockup_input(usize::MAX, true), Err(Fault::Unmapped));
     }
+    #[test]
+    fn first_cause_wins_and_mmio_window_is_exact() {
+        let mut r = ResetControl::default();
+        assert!(ResetControl::is_mmio(BASE)); assert!(ResetControl::is_mmio(BASE + 7));
+        assert!(!ResetControl::is_mmio(BASE + 8)); assert!(!ResetControl::is_mmio(BASE - 4));
+        assert_eq!(r.read(BASE + 1), Err(Fault::Unmapped));
+        r.write(BASE, RESET | LOCKUP_GATE | SW_RESET).unwrap();
+        assert_eq!(r.request, Some(CpuReset { cores: [Some(Cause::Software), None] }));
+        r.lockup_input(0, true).unwrap();
+        assert_eq!(r.request, Some(CpuReset { cores: [Some(Cause::Software), None] })); // first request stands
+        assert_eq!(r.watchdog_targets(), [false, false]);
+    }
 }

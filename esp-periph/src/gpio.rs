@@ -7,6 +7,37 @@ use crate::regram::RegRam;
 /// Pins the arrays have room for: the P4's 57. `Gpio::pins` is how many a chip has (S3 49).
 pub const GPIO_MAX_PINS: usize = 57;
 
+/// Which register map this GPIO sits at: the low word-0 offsets of the ENABLE / IN /
+/// STATUS / PROCPU_INT / PINn blocks, plus (for `C5`) the matrix-table placement below.
+/// `C6` is the canonical map every other current adapter shares (S3/C3/C6/P4: ENABLE
+/// +0x20, IN +0x3c, STATUS +0x44, PROCPU_INT +0x5c, PIN0 +0x74 — e.g. IDF v5.5.4
+/// soc/esp32c6/register/soc/gpio_reg.h:113,197,221,293,365; FUNC0_IN_SEL_CFG +0x154,
+/// FUNC0_OUT_SEL_CFG +0x554). `C5` is the ESP32-C5 map (ENABLE +0x34, IN +0x64, STATUS
+/// +0x74, PROCPU_INT +0xa4, PIN0 +0xd4 — soc/esp32c5/register/soc/gpio_reg.h:137,235,266,
+/// 380,496; FUNC0_IN_SEL_CFG +0x2d4 :2787 through FUNC116 +0x4a4 :6102, FUNC0_OUT_SEL_CFG
+/// +0xad4 :6141 through FUNC28 +0xb44 :7569): `translate` folds those offsets onto the
+/// canonical ranges so the rest of the model is layout-free. OUT/OUT1 keep the canonical
+/// offsets on both maps (+0x4..+0x18). Named residuals on the C5 map: STRAP (+0x0,
+/// gpio_reg.h:17 — the canonical +0x38 is ENABLE_W1TS there) and DATE (+0xdfc :7634,
+/// default 37815040) stay on the canonical words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpioLayout {
+    /// ENABLE word 0 (W1TS/W1TC at +4/+8, word 1 block at +0xc..+0x14 on both maps).
+    pub enable: u32,
+    /// IN word 0 (word 1 at +4).
+    pub input: u32,
+    /// STATUS word 0 (W1TS/W1TC at +4/+8, word 1 block at +0xc..+0x14).
+    pub status: u32,
+    /// PROCPU_INT word 0 (PROCPU_INT1 at +0xc canonical / +8 C5 — see `translate`).
+    pub procpu_int: u32,
+    /// PIN0_CFG word (PINn at +4n).
+    pub pin0: u32,
+}
+impl GpioLayout {
+    pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74 };
+    pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4 };
+}
+
 pub struct Gpio {
     pub out: u64, pub enable: u64, pub input: u64, pub status: u64, pub pin: [u32; GPIO_MAX_PINS],
     pub func_in_sel: [u32; 256], pub func_out_sel: [u32; GPIO_MAX_PINS], ram: RegRam,
@@ -24,6 +55,8 @@ pub struct Gpio {
     matrix_input_pins: u64,
     /// GPIO matrix input-select bit: 6 on C3, 7 on S3/C6.
     pub input_select: u32,
+    /// Register-map variant (see `GpioLayout`): `C6` unless `with_layout` says otherwise.
+    pub layout: GpioLayout,
     /// This chip has the GPIO ETM extension (C6, P4): the GPIO_EXT event/task binding registers
     /// at block + 0xf60 / + 0xfa0 are live (elsewhere they stay register RAM, as before).
     pub etm: bool,
@@ -38,7 +71,47 @@ impl Gpio {
     /// A GPIO with `pins` pins, at most `GPIO_MAX_PINS` (the P4's 57).
     pub fn with_pins(pins: u8) -> Self {
         assert!(pins as usize <= GPIO_MAX_PINS, "{pins} GPIO pins, at most {GPIO_MAX_PINS}");
-        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80, etm: false, etm_event_cfg: [0; 8], etm_task_cfg: [0; 14] } }
+        Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80, layout: GpioLayout::C6, etm: false, etm_event_cfg: [0; 8], etm_task_cfg: [0; 14] } }
+    /// A GPIO on another chip's matrix map (see `GpioLayout`): `with_pins` plus the layout's
+    /// matrix input-select bit (C5 `GPIO_SIGn_IN_SEL` is bit 8, gpio_reg.h:2818, not the
+    /// canonical map's bit 7). The `func_out_sel` reset fill stays `with_pins`' 0x100 here:
+    /// that is the C5 header default 256 (gpio_reg.h:6142) and the S3/P4 one; the C3/C6
+    /// adapters keep overriding it with their own 128 fill as before.
+    pub fn with_layout(pins: u8, layout: GpioLayout) -> Self {
+        let mut g = Self::with_pins(pins);
+        g.layout = layout;
+        if layout == GpioLayout::C5 { g.input_select = 0x100; }
+        g
+    }
+    /// Fold this layout's offsets onto the canonical ranges the matches below use (C6
+    /// layout: identity). C5 matrix tables: FUNCn_IN_SEL_CFG +0x2d4..=0x4a4 (signals
+    /// 0..=116) and FUNCn_OUT_SEL_CFG +0xad4..=0xb44 (pins 0..=28) — gpio_reg.h:2787,6102,
+    /// 6141,7569 (IDF v5.5.4 soc/esp32c5/register/soc/). C5 low blocks fold by their
+    /// `GpioLayout` fields: ENABLE +0x34..+0x48 (six words incl. ENABLE1 at +0x40,
+    /// :137-218), IN +0x64/+0x68 (:235), STATUS +0x74..+0x88 (six words incl. STATUS1 at
+    /// +0x80, :266-362), PROCPU_INT +0xa4 and PROCPU_INT1 +0xac (:380,420), PINn
+    /// +0xd4..+4*pins (:496,2708). Real C5 registers win overlaps with canonical offsets
+    /// (e.g. +0x34 is canonical ENABLE1_W1TC but C5 ENABLE). Canonical-only offsets that
+    /// are reserved gaps on the C5 map (no registers there in gpio_reg.h) park in register
+    /// RAM (+0xe00+off low words, +0x800/+0xc00 matrix words) instead of driving the model.
+    fn translate(&self, off: u32) -> u32 {
+        if self.layout != GpioLayout::C5 { return off; }
+        let l = self.layout;
+        match off {
+            0x2d4..=0x4a4 => off - 0x180,
+            0xad4..=0xb44 => off - 0x580,
+            x if (l.enable..l.enable + 0x18).contains(&x) => x - l.enable + 0x20,
+            x if (l.input..l.input + 8).contains(&x) => x - l.input + 0x3c,
+            x if (l.status..l.status + 0x18).contains(&x) => x - l.status + 0x44,
+            x if x == l.procpu_int => 0x5c,
+            x if x == l.procpu_int + 8 => 0x68,
+            x if (l.pin0..l.pin0 + 4 * self.pins as u32).contains(&x) => x - l.pin0 + 0x74,
+            0x20..=0x30 | 0x4c..=0x63 | 0x8c..=0xd3 => 0xe00 + off,
+            0x154..=0x550 => off - 0x154 + 0x800,
+            0x554..=0x614 => off - 0x554 + 0xc00,
+            _ => off,
+        }
+    }
     /// The bits of this GPIO's pins.
     fn mask(&self) -> u64 { (1u64 << self.pins) - 1 }
     /// A PIN register by pin number (INT_TYPE 9:7, INT_ENA 17:13), for pins past the S3 map.
@@ -185,6 +258,7 @@ impl Gpio {
             ena && ((self.status & (1u64 << p) != 0) || (typ == 4 && !self.level(p)) || (typ == 5 && self.level(p))) })
     }
     pub fn read(&mut self, off: u32) -> u32 {
+        let off = self.translate(off);
         match off {
             0x4 => self.out as u32, 0x10 => (self.out >> 32) as u32,
             0x20 => self.enable as u32, 0x2c => (self.enable >> 32) as u32,
@@ -204,6 +278,7 @@ impl Gpio {
     // when another chip adapter also calls this shared implementation.
     #[inline(always)]
     pub fn write(&mut self, off: u32, v: u32) {
+        let off = self.translate(off);
         let (old, old_enable) = (self.out, self.enable);
         match off {
             0x4 => self.out = (self.out & !0xffff_ffff) | v as u64,
@@ -269,5 +344,45 @@ mod tests {
         assert!(!g.irq());
         let mut s3 = Gpio::new();
         assert!(!s3.set_input(50, false) && !s3.level(49));
+    }
+    /// The C5 layout puts the matrix tables at the C5 header offsets (FUNC0_IN_SEL_CFG
+    /// +0x2d4, FUNC0_OUT_SEL_CFG +0xad4; gpio_reg.h:2787,6141, IDF v5.5.4 esp32c5), keeps
+    /// the 256 software-signal fill, and leaves the canonical offsets as plain storage.
+    #[test]
+    fn c5_layout_places_matrix_tables_at_c5_offsets() {
+        let mut g = Gpio::with_layout(29, GpioLayout::C5);
+        assert_eq!(g.layout, GpioLayout::C5);
+        assert_eq!(g.input_select, 0x100);
+        assert_eq!(g.func_out_sel[0], 256);
+        g.write(0xad4, 64);
+        assert_eq!(g.func_out_sel[0], 64);
+        assert_eq!(g.read(0xad4), 64);
+        g.write(0x2d4 + 6 * 4, 0x100 | 3);
+        assert_eq!(g.func_in_sel[6], 0x100 | 3);
+        assert_eq!(g.read(0x2d4 + 6 * 4), 0x100 | 3);
+        g.write(0x554, 7);
+        assert_eq!(g.func_out_sel[0], 64, "the C6 offset is storage on the C5 map");
+        assert_eq!(g.read(0x554), 7);
+        // Low blocks at the C5 offsets (ENABLE +0x34, IN +0x64, STATUS +0x74,
+        // PROCPU_INT +0xa4, PIN0 +0xd4; gpio_reg.h:137,235,266,380,496).
+        assert_eq!((g.layout.enable, g.layout.input, g.layout.status, g.layout.procpu_int, g.layout.pin0), (0x34, 0x64, 0x74, 0xa4, 0xd4));
+        g.write(0x38, 1 << 5); // ENABLE_W1TS
+        assert_eq!(g.enable & (1 << 5), 1 << 5);
+        assert_eq!(g.read(0x34), 1 << 5, "ENABLE readback at +0x34");
+        g.write(0x3c, 1 << 5); // ENABLE_W1TC (canonical IN offset — C5 reg wins)
+        assert_eq!(g.enable & (1 << 5), 0);
+        assert_ne!(g.read(0x64) & (1 << 5), 0, "IN at +0x64 reads the reset-high input");
+        g.write(0xd4 + 4 * 5, 3 << 7 | 1 << 13); // PIN5_CFG: any-edge, core0 ena
+        assert_eq!(g.pin[5], 3 << 7 | 1 << 13);
+        g.set_input(5, false);
+        assert_eq!(g.read(0x64) & (1 << 5), 0, "IN reflects the driven low");
+        assert_ne!(g.read(0x74) & (1 << 5), 0, "STATUS at +0x74 latched the edge");
+        assert_ne!(g.read(0xa4) & (1 << 5), 0, "PROCPU_INT at +0xa4 sees STATUS");
+        g.write(0x7c, 1 << 5); // STATUS_W1TC
+        assert_eq!(g.read(0x74) & (1 << 5), 0, "STATUS_W1TC at +0x7c cleared it");
+        // Canonical-only low offsets park as storage on the C5 map.
+        g.write(0x20, 0x1234);
+        assert_eq!(g.read(0x20), 0x1234, "canonical ENABLE offset is a gap on C5");
+        assert_eq!(g.enable, 0, "parked write does not drive ENABLE");
     }
 }

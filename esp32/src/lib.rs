@@ -6,7 +6,9 @@ mod psram;
 pub mod periph;
 pub mod soc;
 mod sleep;
+pub mod ulp;
 pub mod timers;
+pub mod eth;
 pub mod wifi;
 
 pub use esp_soc::Stop;

@@ -44,6 +44,40 @@ fn boot_hello(rom: &[u8], dir: &str) -> esp_soc::Machine<esp32s31::S31> {
     m
 }
 
+fn firmware_dir() -> String {
+    std::env::var("S31_FIRMWARE_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/firmware").into())
+}
+
+fn machine_files(
+    rom: &[u8],
+    flash: usize,
+    inputs: esp32s31::soc::BoardInputs,
+    files: &[(usize, &str)],
+    dir: &str,
+) -> esp_soc::Machine<esp32s31::S31> {
+    let mut m = esp32s31::machine([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], flash);
+    m.bus.load_mask_rom(rom).unwrap();
+    for &(off, f) in files {
+        m.bus
+            .write_flash(off, &std::fs::read(format!("{dir}/{f}")).unwrap())
+            .unwrap();
+    }
+    m.bus.set_board_inputs(inputs).unwrap();
+    m.bus.set_strap(0x10); // SPI_FAST_FLASH_BOOT
+    m
+}
+
+fn start_usb_console(m: &mut esp_soc::Machine<esp32s31::S31>) {
+    m.boot_rom();
+    m.cores[0].x[2] = esp32s31::ROM_STACK;
+    m.console.mask = 1; // USB Serial/JTAG is this image's IDF console
+    m.console.capture = true;
+}
+
+fn usb_console(m: &esp_soc::Machine<esp32s31::S31>) -> String {
+    String::from_utf8_lossy(&m.console.usb).into_owned()
+}
+
 /// `S31_ROM_ELF`, else `$ESP32SIM_ROM_DIR/esp32s31_rev0_rom.elf` (what the project gate sets).
 fn rom_elf() -> String {
     std::env::var("S31_ROM_ELF").unwrap_or_else(|_| {
@@ -161,4 +195,108 @@ fn boot_app_skips_rom_and_reaches_hello_entry() {
         esp_soc::Stop::MaxInsns => {}
         other => panic!("boot_app entry trapped early: {other:?} pc={:#x}", m.cores[0].pc),
     }
+}
+
+#[test]
+#[ignore = "needs ESP32SIM_ROM_DIR (esp32s31_rev0_rom.elf) and the committed s31-wifi firmware images"]
+fn external_wifi_station_s31_mosaico_boots_and_connects() {
+    let rom = std::fs::read(rom_elf()).unwrap();
+    let dir = firmware_dir();
+    let mut m = machine_files(
+        &rom,
+        16 << 20,
+        esp32s31::soc::BoardInputs::mosaico_gd25q128(),
+        &[
+            (0x2000, "s31-wifi-bootloader.bin"),
+            (0x8000, "s31-wifi-ptable.bin"),
+            (0x10000, "s31-wifi_station.bin"),
+        ],
+        &dir,
+    );
+    let cfg = esp_soc::wifi::ApConfig::parse("ssid=esp32sim,psk=esp32sim-pass").unwrap();
+    m.bus.attach_wifi(cfg, None).unwrap();
+    start_usb_console(&mut m);
+    let mut n = 0u64;
+    loop {
+        match m.run(10_000_000) {
+            esp_soc::Stop::MaxInsns => {}
+            esp_soc::Stop::SwReset => {
+                let _ = m.reboot();
+            }
+            other => panic!("unexpected stop {other:?} pc={:#x} console:\n{}", m.cores[0].pc, usb_console(&m)),
+        }
+        n += 10_000_000;
+        let out = usb_console(&m);
+        if out.contains("PING done") {
+            break;
+        }
+        assert!(n < 20_000_000_000, "timed out pc={:#x} console:\n{out}", m.cores[0].pc);
+    }
+    let out = usb_console(&m);
+    assert!(out.contains("ESP-ROM:esp32s31-20251218"), "missing ROM banner:\n{out}");
+    assert!(out.contains("CONNECTED"), "station never connected:\n{out}");
+    assert!(out.contains("GOT_IP ip=10.0.2.15"), "station never got its lease:\n{out}");
+    assert!(out.contains("PING done sent=5 received=5"), "ping exchange incomplete:\n{out}");
+    assert!(!out.contains("Guru Meditation") && !out.contains("abort()"), "app panicked:\n{out}");
+}
+
+#[test]
+#[ignore = "needs ESP32SIM_ROM_DIR (esp32s31_rev0_rom.elf) and the committed s31-mosaico-board firmware image"]
+fn external_mosaico_board_s31_boots_keys_and_magnetometers() {
+    let rom = std::fs::read(rom_elf()).unwrap();
+    let dir = firmware_dir();
+    let mut m = machine_files(
+        &rom,
+        16 << 20,
+        esp32s31::soc::BoardInputs::mosaico_gd25q128(),
+        &[
+            (0x2000, "s31-wifi-bootloader.bin"),
+            (0x8000, "s31-hello-ptable.bin"),
+            (0x10000, "s31-mosaico-board.bin"),
+        ],
+        &dir,
+    );
+    m.bus.board = esp32s31::board::make_board("mosaico").expect("mosaico board");
+    m.bus.attach_board_devices();
+    start_usb_console(&mut m);
+    // The golden CLI test's timed presses (AI key GPIO 7 at 3.0 s, Boot key
+    // GPIO 61 at 3.5 s, 150 ms each); instruction-count pulsing misses the
+    // driver's poll windows.
+    m.load_script("3.0 press ai 150\n3.5 press boot 150\n").unwrap();
+    let mut n = 0u64;
+    loop {
+        match m.run(10_000_000) {
+            esp_soc::Stop::MaxInsns => {}
+            esp_soc::Stop::SwReset => {
+                let _ = m.reboot();
+            }
+            other => panic!("unexpected stop {other:?} pc={:#x} console:\n{}", m.cores[0].pc, usb_console(&m)),
+        }
+        n += 10_000_000;
+        let out = usb_console(&m);
+        if out.contains("board: DONE") {
+            break;
+        }
+        assert!(n < 20_000_000_000, "timed out pc={:#x} console:\n{out}", m.cores[0].pc);
+    }
+    let out = usb_console(&m);
+    assert!(out.contains("ESP-ROM:esp32s31-20251218"), "missing ROM banner:\n{out}");
+    assert!(
+        out.lines().any(|l| l.contains("board: KEYS ai=") && l.contains("boot=")),
+        "missing KEYS line:\n{out}"
+    );
+    for want in [
+        "KEYS ai=1 boot=1",
+        "KEY ai pressed",
+        "KEY ai released",
+        "KEY boot pressed",
+        "KEY boot released",
+        "MOTOR pwm init ESP_OK",
+        "MAG0 addr=0x11 chip_id=0x32 init=0 drdy=1",
+        "MAG1 addr=0x12 chip_id=0x32 init=0 drdy=1",
+        "DONE",
+    ] {
+        assert!(out.contains(want), "missing {want:?}:\n{out}");
+    }
+    assert!(!out.contains("Guru Meditation") && !out.contains("abort()"), "app panicked:\n{out}");
 }

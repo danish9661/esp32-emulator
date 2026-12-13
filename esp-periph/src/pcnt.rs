@@ -83,7 +83,9 @@ impl Pcnt {
     /// GPIO_MATRIX_CONST_ONE_INPUT (0x38; 0x3F on the P4, soc/gpio_pins.h) reads high and any
     /// other value low.
     pub fn matrix_edges(&mut self, gpio: &mut crate::Gpio) {
-        let (select, one) = (0x80, if self.layout == PcntLayout::P4 { 0x3f } else { 0x38 });
+        // The matrix enable/invert bits come from the GPIO layout (SIG_IN_SEL bit 7 on the
+        // canonical map, bit 8 on the C5 — gpio_reg.h:2818 there), not a hardcoded 0x80.
+        let (select, one) = (gpio.input_select, if self.layout == PcntLayout::P4 { 0x3f } else { 0x38 });
         // Each edge sees the other pins as they were at that edge: start from the levels before the
         // queued edges and replay them in order.
         let mut input = gpio.input;
@@ -94,7 +96,7 @@ impl Pcnt {
             let sig = |idx: u32| -> Option<(u8, bool)> {
                 let sel = *selections.get(idx as usize)?;
                 if sel & select != select { return None; }
-                let (pin, inv) = ((sel & 0x3f) as u8, sel & 0x40 != 0);
+                let (pin, inv) = ((sel & 0x3f) as u8, sel & (select >> 1) != 0);
                 Some(if pin < pins { (pin, ((input >> pin) & 1 != 0) ^ inv) } else { (u8::MAX, (sel & 0x3f == one) ^ inv) })
             };
             self.gpio_edge(pin, level, &sig);

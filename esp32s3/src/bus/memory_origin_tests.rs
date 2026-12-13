@@ -238,3 +238,29 @@ fn next_block_prefix_stores_invalidate_the_watched_previous_page() {
         assert_eq!(bus.read8(address).unwrap(), 2);
     }
 }
+
+/// PSRAM config and window agree: an 8 MiB array sizes MR2 on both SPI engines, a CS1-only
+/// SPI1 sync write (SPI_MEM_MISC 0x34 = CS0_DIS) lands in the PSRAM array marked `Psram`, and
+/// the MMU data window (page 0 = `MMU_SPIRAM`) reads and writes that same array.
+#[test]
+fn psram_spi1_cs1_write_and_mmu_window_share_the_array() {
+    let mut bus = SocBus::new(1 << 20, 8 << 20, [0; 6]);
+    assert!(bus.periph.spi1.has_psram && bus.periph.spi0.has_psram);
+    assert_eq!((bus.periph.spi1.psram_mr[2], bus.periph.spi0.psram_mr[2]), (0x8b, 0x8b), "MR2 density for 64 Mbit");
+    let spi = &mut bus.periph.spi1;
+    spi.write(0x34, 1);                                    // MISC: CS0 disabled, CS1 enabled
+    spi.write(0x18, (1 << 31) | (1 << 27));                // USER: command + MOSI phases
+    spi.write(0x20, 0x02);                                 // USER2: PSRAM sync write
+    spi.write(0x24, 31);                                   // MOSI_DLEN: 32 bits
+    spi.write(0x4, 0x80);                                  // ADDR
+    spi.write(0x58, 0xa5c3_3ca5);                          // W0
+    assert!(spi.write(0x0, 1 << 18), "USR starts the command");
+    assert_eq!(spi.read(0x34), 1, "CS routing config reads back");
+    bus.periph.spi1.execute(&mut bus.flash, &mut bus.psram);
+    assert_eq!(bus.periph.spi1.dirty, [(crate::periph::DirtyMem::Psram, 0x80, 4)]);
+    assert_eq!(bus.psram[0x80..0x84], 0xa5c3_3ca5u32.to_le_bytes(), "the bytes in the array");
+    bus.mmu[0] = MMU_SPIRAM;
+    assert_eq!(bus.read32(DBUS_LOW + 0x80).unwrap(), 0xa5c3_3ca5, "the window reads the SPI1 write");
+    bus.write32(DBUS_LOW + 0x90, 0xdead_beef).unwrap();
+    assert_eq!(bus.psram[0x90..0x94], 0xdead_beefu32.to_le_bytes(), "and a window write lands in the array");
+}

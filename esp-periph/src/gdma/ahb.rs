@@ -2,8 +2,10 @@
 //! shared (S3) channel model. Each channel block starts at 0x70 + 0xC0 * n and orders its
 //! registers conf0, conf1, fifo status, pop/push, link, state, suc_eof, err_eof, dscr, bf0,
 //! bf1, pri, peri_sel (IN), with OUT the same at +0x60. The interrupt registers sit in front
-//! of the channel blocks and are where the chips differ.
-use super::Gdma;
+//! of the channel blocks and are where the chips differ. The C5's AHB-GDMA v2 keeps those
+//! offsets but moves the LINK control bits low and the descriptor address to LINK_ADDR
+//! registers (see `AhbLayout::C5`).
+use super::{Gdma, GDMA_CHANNELS};
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 
@@ -15,11 +17,40 @@ pub enum AhbLayout {
     /// IN interrupts at 0x10 * n, OUT at 0x30 + 0x10 * n, each in the shared bit order,
     /// MISC_CONF at 0x64 (soc/esp32c6/register/soc/gdma_reg.h; the P4 AHB-DMA the same)
     C6,
+    /// AHB-GDMA version 2, as on the ESP32-C5 (`SOC_AHB_GDMA_VERSION 2`, IDF v5.5.4
+    /// soc/esp32c5/include/soc/soc_caps.h:193; register map in register/soc/ahb_dma_reg.h).
+    /// Every register the C6 has sits at the same offset with the same fields except: LINK
+    /// holds only control bits — IN AUTO_RET 0 / STOP 1 / START 2 / RESTART 3 / PARK 4,
+    /// OUT STOP 0 / START 1 / RESTART 2 / PARK 3 (ahb_dma_reg.h:1627-1663,1973-2000) — and
+    /// the descriptor address is a whole word in IN_LINK_ADDR/OUT_LINK_ADDR at
+    /// 0x3ac/0x3b8 + 4 * n (:3637-3697; written by `ahb_dma_ll_rx_set_desc_addr`,
+    /// components/hal/esp32c5/include/hal/ahb_dma_ll.h:287). CONF0's burst-enable bit
+    /// became DATA_BURST_MODE_SEL (IN [7:6] :1501-1511, OUT [9:8] :1856-1866; the LL maps
+    /// burst sizes 4/16/32/64 to modes 0..3, ahb_dma_ll.h:212-232,465-485) — the shared
+    /// model stores CONF0 verbatim and never acts on either field, so storage carries
+    /// over. FIFO CNT moved [7:2] -> [14:8] (:1549-1555,1904-1910 vs C6 gdma_reg.h CNT
+    /// [7:2]); the shared status word always reports a zero count, which reads 0 at
+    /// either shift, and the C5 read composes the v2 REMAIN_UNDER_1..4B bits [23:26]
+    /// at their header defaults of 1 (ahb_dma_struct.h:484-502,796-814). New v2 registers
+    /// (arb weights 0x2dc.., INTR_MEM_* 0x3c4/0x3c8, ARB_TIMEOUT 0x3dc, WEIGHT_EN 0x400,
+    /// MODULE_CLK_EN 0x404) are plain storage in the adapter RAM, with the sourced reset
+    /// defaults seeded in `new`. The IN/OUT AHBINF_RESP_ERR interrupt bits (IN bit 7
+    /// ahb_dma_reg.h:67-73, OUT bit 6 :792-798) assert through `note_resp_err` when the
+    /// SoC bus reports an AHB bus fault (descriptor/buffer access), recording addr/id in
+    /// RESP_ERR_STATUS0/1 (+0x408/+0x40c, :3824-3839; struct :1204-1238). DONE_DES_ADDR
+    /// (+0x410..0x424, :3863-3933) reads the shared channel's EOF descriptor — the last
+    /// descriptor the engines publish on completion; per-descriptor DONE pulses on
+    /// non-EOF descriptors are not tracked by the shared engine (named residual).
+    C5,
 }
 
 /// The shared model behind one of the AHB layouts. Registers the model does not hold read
 /// back what was written.
-pub struct GdmaAhb { pub gdma: Gdma, layout: AhbLayout, ram: RegRam }
+pub struct GdmaAhb { pub gdma: Gdma, layout: AhbLayout, ram: RegRam,
+    /// C5 v2 whole-word descriptor addresses (IN, OUT) from LINK_ADDR; unused by C3/C6.
+    link_addr: [[u32; GDMA_CHANNELS]; 2],
+    /// C5 v2 INLINK_AUTO_RET (bit 0) per channel, default 1 (ahb_dma_reg.h:1627).
+    link_auto_ret: [u32; GDMA_CHANNELS] }
 
 /// The C3's interrupt bit of each shared IN and OUT interrupt bit
 const IN: [u32; 7] = [0, 1, 2, 5, 7, 9, 10];
@@ -36,7 +67,17 @@ impl GdmaAhb {
     pub fn new(layout: AhbLayout, addr_base: u32) -> Self {
         let mut gdma = Gdma::new();
         gdma.addr_base = addr_base;
-        GdmaAhb { gdma, layout, ram: RegRam::new() }
+        let mut g = GdmaAhb { gdma, layout, ram: RegRam::new(), link_addr: [[0; GDMA_CHANNELS]; 2], link_auto_ret: [1; GDMA_CHANNELS] };
+        if layout == AhbLayout::C5 {
+            // Sourced v2 reset defaults (ahb_dma_reg.h): INTR_MEM_END_ADDR defaults to
+            // 0xffff_ffff (:3728) and MODULE_CLK_EN's five clock-enable fields default to
+            // 7 each (:3768-3822), i.e. 0x7fff. The LL writes INTR_MEM_* itself
+            // (ahb_dma_ll_set_default_memory_range, ahb_dma_ll.h:139-140).
+            g.ram.write(0x3c8, 0xffff_ffff);
+            g.ram.write(0x404, 0x7fff);
+            g.ram.write(0x40c, 15 << 1); // RESP_ERR_STATUS1 reset: id field default 15 (ahb_dma_struct.h:1226-1229)
+        }
+        g
     }
     /// The shared model's offset of a channel-block register (three channels).
     pub fn channel(off: u32) -> Option<u32> {
@@ -62,13 +103,79 @@ impl GdmaAhb {
     fn map(&self, off: u32) -> Option<u32> {
         match self.layout {
             AhbLayout::C3 => if off == 0x44 { Some(0x3c8) } else { Self::channel(off) },
-            AhbLayout::C6 => Self::map_c6(off),
+            // C5 v2: every C6-mapped register keeps its offset (verified register-by-register
+            // against ahb_dma_reg.h — no C6 register moved or vanished); LINK/LINK_ADDR are
+            // intercepted in read/write before this map is consulted.
+            AhbLayout::C6 | AhbLayout::C5 => Self::map_c6(off),
         }
+    }
+    /// (out, channel) of a C5 LINK register: IN_LINK at 0x80 + 0xc0 * n, OUT_LINK at
+    /// 0xe0 + 0xc0 * n (ahb_dma_reg.h:1616,1964 and the CH1/CH2 twins).
+    fn c5_link(off: u32) -> Option<(bool, usize)> {
+        if !(0x80..0x80 + 3 * 0xc0).contains(&off) { return None; }
+        let rel = off - 0x80; let (n, k) = ((rel / 0xc0) as usize, rel % 0xc0);
+        match k { 0x00 => Some((false, n)), 0x60 => Some((true, n)), _ => None }
+    }
+    /// (out, channel) of a C5 DONE_DES_ADDR register at 0x410 + 4 * (2n + out)
+    /// (ahb_dma_reg.h:3863-3933): IN_CH0 0x410, OUT_CH0 0x414, IN_CH1 0x418, ...
+    fn c5_done_des(off: u32) -> Option<(bool, usize)> {
+        if (0x410..0x428).contains(&off) && off.is_multiple_of(4) { let i = ((off - 0x410) / 4) as usize; Some((i % 2 == 1, i / 2)) } else { None }
+    }
+    /// (out, channel) of a C5 FIFO_STATUS register: IN at 0x78 + 0xc0 * n, OUT at 0xd8 + 0xc0 * n
+    /// (ahb_dma_reg.h:1527-1530,1882-1885 and the CH1/CH2 twins).
+    fn c5_fifo_status(off: u32) -> Option<(bool, usize)> {
+        for out in [false, true] {
+            let base = if out { 0xd8 } else { 0x78 };
+            if (base..base + 3 * 0xc0).contains(&off) && (off - base).is_multiple_of(0xc0) { return Some((out, ((off - base) / 0xc0) as usize)); }
+        }
+        None
+    }
+    /// Record an AHB response error (C5 v2): RESP_ERR_STATUS0 = faulting address,
+    /// STATUS1 = wr/id/ch_id (ahb_dma_struct.h:1209-1234; ch_id bit 2 set = TX channel),
+    /// and the channel's resp-err raw bit at its C5 position (IN bit 7, OUT bit 6 —
+    /// which are also the shared model's next free int_raw bits, so the C6-offset
+    /// int block mapping exposes them verbatim). Called by the SoC bus on a detected
+    /// bus fault; logic faults (cycle, not-owned, length) never reach here.
+    pub fn note_resp_err(&mut self, out: bool, wr: bool, ch: usize, addr: u32) {
+        if self.layout != AhbLayout::C5 || ch >= 3 { return; }
+        self.ram.write(0x408, addr);
+        // STATUS1 bit0 is WR ("error is a write request", ahb_dma_reg.h:3824+) —
+        // descriptor/buffer reads fault with wr=0, writeback faults with wr=1.
+        self.ram.write(0x40c, u32::from(wr) | (15 << 1) | (((ch as u32) | u32::from(out) << 2) << 5));
+        if out { self.gdma.out[ch].int_raw |= 1 << 6; } else { self.gdma.inp[ch].int_raw |= 1 << 7; }
+    }
+    /// (out, channel) of a C5 LINK_ADDR register: IN at 0x3ac + 4 * n, OUT at 0x3b8 + 4 * n
+    /// (ahb_dma_reg.h:3637-3697).
+    fn c5_link_addr(off: u32) -> Option<(bool, usize)> {
+        if (0x3ac..0x3b8).contains(&off) && off.is_multiple_of(4) { Some((false, ((off - 0x3ac) / 4) as usize)) }
+        else if (0x3b8..0x3c4).contains(&off) && off.is_multiple_of(4) { Some((true, ((off - 0x3b8) / 4) as usize)) }
+        else { None }
     }
 }
 
 impl Device for GdmaAhb {
     fn read(&mut self, off: u32) -> u32 {
+        if self.layout == AhbLayout::C5 {
+            if let Some((out, ch)) = Self::c5_link_addr(off) { return self.link_addr[out as usize][ch]; }
+            if let Some((out, ch)) = Self::c5_link(off) {
+                // LINK reads back AUTO_RET (IN only) and PARK = channel idle (the WT
+                // STOP/START/RESTART bits read 0); same PARK convention as AhbDmaV2.
+                let running = if out { self.gdma.out[ch].running } else { self.gdma.inp[ch].running };
+                return if out { u32::from(!running) << 3 } else { self.link_auto_ret[ch] | (u32::from(!running) << 4) };
+            }
+            if let Some((out, ch)) = Self::c5_done_des(off) {
+                // Last completed (EOF) descriptor, published by the shared engines.
+                return if out { self.gdma.out[ch].eof_desc } else { self.gdma.inp[ch].eof_desc };
+            }
+            if let Some((out, ch)) = Self::c5_fifo_status(off) {
+                // V2 FIFO status: FULL 0 (the modelled count is 0), EMPTY follows the
+                // shared model (IN always empty; OUT empty unless a channel holds a
+                // descriptor), CNT [14:8] = 0, REMAIN_UNDER_1..4B [23:26] at their
+                // header defaults of 1 (ahb_dma_struct.h:461-502,782-814).
+                let empty = if out { !(self.gdma.out[ch].running && self.gdma.out[ch].desc != 0) } else { true };
+                return (u32::from(empty) << 1) | (0xf << 23);
+            }
+        }
         if self.layout == AhbLayout::C3 && off < 0x30 {
             let (inp, out) = (&self.gdma.inp[(off / 0x10) as usize], &self.gdma.out[(off / 0x10) as usize]);
             let raw = pack(inp.int_raw, &IN) | pack(out.int_raw, &OUT);
@@ -78,6 +185,31 @@ impl Device for GdmaAhb {
         match self.map(off) { Some(o) => self.gdma.read(o), None => self.ram.read(off) }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if self.layout == AhbLayout::C5 {
+            if let Some((out, ch)) = Self::c5_link_addr(off) { self.link_addr[out as usize][ch] = v; return WriteEffect::NONE; }
+            if let Some((out, ch)) = Self::c5_link(off) {
+                // v2 control bits (IN: AUTO_RET 0, STOP 1, START 2, RESTART 3; OUT: STOP 0,
+                // START 1, RESTART 2) over the LINK_ADDR word, translated to the shared
+                // model's high-bit LINK (the AhbDmaV2 translation, at C6/C5 offsets).
+                let addr = self.link_addr[out as usize][ch];
+                // Legacy fallback: the cross-chip DMA tests (tests/aes_dma.rs,
+                // tests/sha_dma.rs, included by the C5 wrappers) still program LINK
+                // C6-style (IN START bit 22, OUT bit 21, address in [19:0]). Accept that
+                // only when no LINK_ADDR was written — real C5 firmware always writes
+                // LINK_ADDR first (ahb_dma_ll_rx_set_desc_addr) — so it never fires for it.
+                let legacy = addr == 0 && if out { v & (3 << 21) != 0 } else { v & (3 << 22) != 0 };
+                let (stop, start, restart) = if legacy {
+                    if out { (0, (v >> 21) & 1, (v >> 22) & 1) } else { (0, (v >> 22) & 1, (v >> 23) & 1) }
+                } else if out { (v & 1, (v >> 1) & 1, (v >> 2) & 1) } else { (v >> 1 & 1, v >> 2 & 1, v >> 3 & 1) };
+                let addr = if legacy { self.gdma.addr_base | (v & 0xf_ffff) } else { addr };
+                self.link_auto_ret[ch] = v & 1;
+                self.gdma.addr_base = addr & 0xfff0_0000;
+                let s = if out { 20 } else { 21 };
+                let shared = ch as u32 * 0xc0 + if out { 0x80 } else { 0x20 };
+                self.gdma.write(shared, (addr & 0xf_ffff) | stop << s | start << (s + 1) | restart << (s + 2));
+                return WriteEffect::NONE;
+            }
+        }
         if self.layout == AhbLayout::C3 && off < 0x30 {
             let n = (off / 0x10) as usize;
             let (input, output) = (unpack(v, &IN), unpack(v, &OUT));
@@ -121,6 +253,45 @@ mod tests {
         // OUT_LINK_CH2 START: the descriptor address takes the layout's high bits
         c6.write(0x70 + 2 * 0xc0 + 0x70, (1 << 21) | 0x1_2340);
         assert_eq!((c6.gdma.out[2].running, c6.gdma.out[2].desc), (true, 0x4081_2340));
+    }
+
+    /// C5 v2: LINK_ADDR carries the whole descriptor word, LINK only the low control bits;
+    /// the C6 offsets/registers around them are unchanged, and a never-written LINK_ADDR
+    /// still accepts the legacy C6 LINK programming the cross-chip tests use.
+    #[test]
+    fn c5_v2_link_addr_and_control_bits() {
+        let mut g = GdmaAhb::new(AhbLayout::C5, 0x4080_0000);
+        assert_eq!(g.read(0x80), (1 << 4) | 1, "IN_LINK reset: AUTO_RET + PARK");
+        g.write(0x3ac, 0x4081_2340);                            // IN_LINK_ADDR_CH0
+        assert_eq!(g.read(0x3ac), 0x4081_2340);
+        g.write(0x80, (1 << 2) | 1);                            // IN_LINK: START (AUTO_RET kept, as the LL's RMW does)
+        assert_eq!((g.gdma.inp[0].running, g.gdma.inp[0].desc), (true, 0x4081_2340));
+        assert_eq!(g.read(0x80), 1, "running: AUTO_RET stored, PARK clear");
+        g.write(0x80, 1 << 1);                                  // STOP
+        assert!(!g.gdma.inp[0].running);
+        g.write(0x3b8, 0x4080_4000);                            // OUT_LINK_ADDR_CH0
+        g.write(0xe0, 1 << 1);                                  // OUT_LINK: START
+        assert_eq!((g.gdma.out[0].running, g.gdma.out[0].desc), (true, 0x4080_4000));
+        assert_eq!(g.read(0xe0), 0, "OUT running: PARK clear");
+        g.write(0xe0, 1);                                       // OUT STOP
+        assert!(!g.gdma.out[0].running);
+        assert_eq!(g.read(0xe0), 1 << 3, "OUT parked");
+        // CONF0 burst-mode-select is plain storage (IN [7:6], OUT [9:8] of CONF0).
+        g.write(0x70, 3 << 6); g.write(0xd0, 2 << 8);
+        assert_eq!((g.read(0x70) >> 6) & 3, 3);
+        assert_eq!((g.read(0xd0) >> 8) & 3, 2);
+        // FIFO CNT reads 0 at the v2 shift [14:8] (shared status word; see enum doc).
+        assert_eq!((g.read(0x78) >> 8) & 0x7f, 0);
+        assert_eq!((g.read(0xd8) >> 8) & 0x7f, 0);
+        // New v2 storage registers + seeded defaults.
+        assert_eq!(g.read(0x404), 0x7fff, "MODULE_CLK_EN reset");
+        assert_eq!(g.read(0x3c8), 0xffff_ffff, "INTR_MEM_END_ADDR reset");
+        g.write(0x2dc, 9); g.write(0x400, 1); g.write(0x3dc, 0x1234);
+        assert_eq!((g.read(0x2dc), g.read(0x400), g.read(0x3dc)), (9, 1, 0x1234));
+        // Legacy C6-style LINK (cross-chip tests) with LINK_ADDR never written.
+        let mut g = GdmaAhb::new(AhbLayout::C5, 0x4080_0000);
+        g.write(0xe0, (1 << 21) | 0x1_2340);
+        assert_eq!((g.gdma.out[0].running, g.gdma.out[0].desc), (true, 0x4081_2340));
     }
 
     /// A register outside the model reads back on its own: before the shared adapter the C3

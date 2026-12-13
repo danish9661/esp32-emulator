@@ -33,6 +33,9 @@ pub struct Pads {
     gpio_date: u32, iomux_date: u32,
     /// GPIO_STATUS: pins whose interrupt condition was seen; `last` the levels at the previous evaluation.
     status: u64, last: u64,
+    /// ETM GPIO edge events (soc_etm_source.h GPIO_EVT_CH{0..7}_{RISE,FALL,ANY}_EDGE =
+    /// 1..24) recorded since the last `S31Bus::etm_dispatch` drain.
+    etm_edges: Vec<u8>,
 }
 
 impl Default for Pads {
@@ -41,7 +44,7 @@ impl Default for Pads {
         // claim about package-specific reset pull-ups/functions. Firmware must configure it.
         Self { out: 0, enable: 0, iomux: [0; PINS], pin: [0; PINS], out_sel: [256; PINS],
             held: [None; PINS], host: [None; PINS], unresolved_sample: [None; PINS], hold_lp: false, hold_hp: false, hold_pin: 0, strap: 0,
-            gpio_date: 38830416, iomux_date: 0x2502070, status: 0, last: 0 }
+            gpio_date: 38830416, iomux_date: 0x2502070, status: 0, last: 0, etm_edges: Vec::new() }
     }
 }
 impl Pads {
@@ -62,8 +65,42 @@ impl Pads {
             let (was, is) = (self.last >> p & 1 != 0, now >> p & 1 != 0);
             let hit = match self.pin[p] >> 7 & 7 { 1 => !was && is, 2 => was && !is, 3 => was != is, 4 => !is, 5 => is, _ => false };
             if hit { self.status |= 1 << p; }
+            // ETM sees plain level edges on channels 0..7 (pins 0..7) regardless of the
+            // pin interrupt configuration.
+            if p < 8 && was != is {
+                self.etm_edges.push(if is { p as u8 + 1 } else { p as u8 + 9 });
+                self.etm_edges.push(p as u8 + 17);
+            }
         }
         self.last = now;
+    }
+    /// Drain the ETM GPIO edge events recorded since the last drain (ids 1..24).
+    pub fn take_etm_edges(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.etm_edges)
+    }
+    /// ETM GPIO task on channel `ch` (0..7): 0 = set, 1 = clear, 2 = toggle the pin's
+    /// output-register bit. The C6 binds channels to pins through GPIO_ETM_TASK_CFG
+    /// registers; no such registers exist in the S31 gpio_reg.h (searched), so the
+    /// channel drives the same-numbered pin directly — a named seam, like the
+    /// electrical model above. Returns whether the output bit changed.
+    pub fn etm_gpio_task(&mut self, ch: u8, act: u8) -> bool {
+        let (ch, pin) = (usize::from(ch), usize::from(ch));
+        if ch >= 8 || !Self::valid(pin) {
+            return false;
+        }
+        let bit = 1u64 << pin;
+        let old = self.out & bit != 0;
+        let new = match act {
+            0 => true,
+            2 => !old,
+            _ => false,
+        };
+        if new {
+            self.out |= bit;
+        } else {
+            self.out &= !bit;
+        }
+        old != new
     }
     /// The four GPIO interrupt lines: a pin raises line n when its status bit is set and PIN<n>
     /// INT_ENA (bits 17:13) has bit n (esp_hal_gpio gpio_ll.h: one enable bit per CPU line).
@@ -120,6 +157,14 @@ impl Pads {
     pub fn drive(&self, pin: usize) -> Result<Drive, Fault> {
         if !Self::valid(pin) { return Err(Fault::Unmapped); }
         Ok(self.electrical(pin).drive)
+    }
+    /// Programmed latch, enable and IO_MUX pulls (the `SocBus::gpio_state` bits) for a bonded
+    /// pin; `None` for unbonded/out-of-range pins. Live register bits, as on the shared chips:
+    /// a pad-hold snapshot is not reflected.
+    pub fn programmed_state(&self, pin: usize) -> Option<(bool, bool, bool, bool)> {
+        if !Self::valid(pin) { return None; }
+        let mux = self.iomux[pin];
+        Some((self.out & (1u64 << pin) != 0, self.enable & (1u64 << pin) != 0, mux & (1 << 8) != 0, mux & (1 << 7) != 0))
     }
     fn sample(&self, pin: usize) -> Result<bool, Fault> {
         let e = self.electrical(pin);
@@ -382,5 +427,23 @@ mod tests {
         p.set_input(7, Some(true)).unwrap();
         assert_eq!(p.irq_lines(), [true, false, false, false]);
         assert_eq!(p.read(GPIO_BASE + 0xa4), Ok(1 << 7), "GPIO_INT_0: line 0, pins 0-31");
+    }
+    #[test]
+    fn programmed_state_reflects_latch_enable_and_pulls_for_bonded_pins_only() {
+        let mut p = Pads::default();
+        assert_eq!(p.programmed_state(0), Some((false, false, false, false)));
+        assert_eq!(p.programmed_state(61), Some((false, false, false, false)));
+        // GPIO5: GPIO function + input, pull-up only; output latch set, enabled (bank 0).
+        p.write(IO_MUX_BASE + 5 * 4, 0x1200 | (1 << 8)).unwrap();
+        p.write(GPIO_BASE + 8, 1 << 5).unwrap();                            // OUT_W1TS
+        p.write(GPIO_BASE + 0x38, 1 << 5).unwrap();                         // ENABLE_W1TS
+        assert_eq!(p.programmed_state(5), Some((true, true, true, false)));
+        p.write(GPIO_BASE + 12, 1 << 5).unwrap();                           // OUT_W1TC
+        p.write(IO_MUX_BASE + 5 * 4, 0x1200 | (1 << 7)).unwrap();           // pull-down only
+        assert_eq!(p.programmed_state(5), Some((false, true, false, true)));
+        // GPIO40 (bank 1): pull-down set, latch/enable clear.
+        p.write(IO_MUX_BASE + 40 * 4, 0x1200 | (1 << 7)).unwrap();
+        assert_eq!(p.programmed_state(40), Some((false, false, false, true)));
+        for pin in [29usize, 41, 62, 255, usize::MAX] { assert_eq!(p.programmed_state(pin), None, "pin {pin}"); }
     }
 }

@@ -126,4 +126,29 @@ mod tests {
         assert_eq!(n.transaction(&[0x03, 0, 4], 2), [0xff, 0xff]);
         assert_eq!(n.transaction(&[0x0f, 0xc0], 1), [0]);
     }
+    #[test]
+    fn features_reset_random_load_and_and_programming() {
+        let mut n = SpiNand::new();
+        assert_eq!(n.transaction(&[0x0f, 0xb0], 1), [0x18]); // B0 power-up: BUF=1, ECC-E=1
+        n.transaction(&[0x1f, 0xb0, 0x08], 0); assert_eq!(n.transaction(&[0x0f, 0xb0], 1), [0x08]);
+        n.transaction(&[0x1f, 0xc0, 0xff], 0); assert_eq!(n.transaction(&[0x0f, 0xc0], 1), [0]); // C0 is read-only status
+        n.transaction(&[0x06], 0); assert_eq!(n.transaction(&[0x0f, 0xc0], 1), [2]); // WEL in status bit 1
+        n.transaction(&[0x02, 0, 0, 0xaa, 0xbb], 0);
+        n.transaction(&[0x84, 0, 2, 0xcc], 0); // random load keeps the buffer
+        assert_eq!(n.transaction(&[0x03, 0, 0], 3), [0xaa, 0xbb, 0xcc]);
+        n.transaction(&[0xff], 0); // reset: WEL clear, buffer FF
+        assert_eq!(n.transaction(&[0x0f, 0xc0], 1), [0]);
+        assert_eq!(n.transaction(&[0x03, 0, 0], 2), [0xff, 0xff]);
+        let refused = n.stats.refused;
+        n.transaction(&[0x06], 0); n.transaction(&[0x10, 1, 0, 0], 0); // row 65536: out of range
+        assert_eq!(n.stats.refused, refused + 1);
+        assert_eq!(n.transaction(&[0x03, 0xff, 0xfe], 2), [0xff, 0xff]); // past the buffer: FF pad
+        // Program ANDs into the page: 0x0f then 0xf0 leaves 0x00, not the second load.
+        n.transaction(&[0x1f, 0xa0, 0], 0);
+        n.transaction(&[0x06], 0); n.transaction(&[0x02, 0, 0, 0x0f], 0); n.transaction(&[0x10, 0, 0, 7], 0);
+        n.transaction(&[0x06], 0); n.transaction(&[0x02, 0, 0, 0xf0], 0); n.transaction(&[0x10, 0, 0, 7], 0);
+        n.transaction(&[0x13, 0, 0, 7], 0);
+        assert_eq!(n.transaction(&[0x03, 0, 0], 1), [0x00]);
+        assert_eq!(n.transaction(&[0x03, 0x10, 0], 1), [0x00]); // column is 12 bits: 0x1000 wraps to 0
+    }
 }
