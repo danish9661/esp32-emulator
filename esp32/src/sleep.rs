@@ -1,15 +1,29 @@
-//! Classic deep sleep only. Sources: ESP-IDF v5.5.4 components/soc/esp32/
+//! Classic light/deep sleep, mirroring the S3/C3 mounts on the classic
+//! register layout. Sources: ESP-IDF v5.5.4 components/soc/esp32/
 //! register/soc/rtc_cntl_reg.h and components/esp_hw_support/port/esp32/rtc_sleep.c.
 //! Entry is synchronous at SLEEP_EN; analog sequencing/delays are not simulated.
+//! Deep sleep parks the cores (soc `peripheral_event`) and wakes into the reset
+//! path with cause 5; light sleep leaves core state alone (the guest stub's
+//! `waiti` halts it) and wake resumes at the next pc with no reset cause.
 use crate::bus::SocBus;
+
+pub(crate) const SLEEP_LIGHT: u8 = 1;
+pub(crate) const SLEEP_DEEP: u8 = 2;
 
 impl SocBus {
     #[inline(never)]
     pub(crate) fn enter_deep_sleep(&mut self) {
         let rtc = &self.periph.rtc.0.ram;
         if rtc.read(0x84) & (1 << 31) == 0 {
-            return; // DIG_PWC.DG_WRAP_PD_EN: light sleep is not modeled.
+            // DIG_PWC.DG_WRAP_PD_EN clear: light sleep (rtc_sleep.c sets it
+            // iff deep). Track the mode so the timer/EXT0 wake below can
+            // resume without a reset, mirroring esp32s3/esp32c3 sleep.rs.
+            self.sleep_mode = SLEEP_LIGHT;
+            self.ext0_wake();
+            self.timer_wake();
+            return;
         }
+        self.sleep_mode = SLEEP_DEEP;
         // PWC: SLOWMEM PD_EN/FORCE_PU/FORCE_PD = 17/16/15;
         // FASTMEM = 14/13/12 (rtc_cntl_reg.h:1153-1188).
         // Powered-down RAM becomes zero: deterministic model choice, not silicon contents.
@@ -73,21 +87,37 @@ impl SocBus {
     /// Called only on entry and from the tick while asleep. RTC_TIMER_TRIG_EN is bit 3 of the cause:
     /// ESP-IDF v5.5.4 esp_hw_support/port/esp32/include/soc/rtc.h:587.
     pub(crate) fn timer_wake(&mut self) {
-        if self.deep_sleep && self.periph.rtc.sleep_ticks_left() == Some(0) { self.wake(1 << 3); }
+        if self.sleep_mode != 0 && self.periph.rtc.sleep_ticks_left() == Some(0) { self.wake(1 << 3); }
     }
 
     fn wake(&mut self, cause: u32) {
+        let deep = self.sleep_mode == SLEEP_DEEP;
         let rtc = &mut self.periph.rtc.0;
         rtc.ram.write(0x34, (rtc.ram.read(0x34) & !0x7ff) | cause);
+        // The guest exit path (rtc_sleep_start, rtc_sleep.c:264-268) polls
+        // INT_RAW.SLP_WAKEUP_INT_RAW (bit 0, rtc_cntl_reg.h:630) after
+        // SLEEP_EN, not WAKEUP_CAUSE: without latching it here the guest
+        // spins in that poll until the RTC watchdog safety net bites,
+        // even though the wake itself fired. Storage 0x44 is INT_RAW
+        // (MMIO +0x40 read path in periph.rs ClassicRtc::read).
+        rtc.ram.write(0x44, rtc.ram.read(0x44) | 1);
         rtc.ram.write(0x18, rtc.ram.read(0x18) & !(1 << 31));
-        rtc.reset_cause = 5; // esp_rom/esp32/include/esp32/rom/rtc.h DEEPSLEEP_RESET
-        rtc.sw_reset = true;
+        self.sleep_mode = 0;
+        if deep {
+            rtc.reset_cause = 5; // esp_rom/esp32/include/esp32/rom/rtc.h DEEPSLEEP_RESET
+            rtc.sw_reset = true;
+        } else {
+            // Hardware RTC wakeup un-gates the cores from waiti regardless
+            // of interrupt enables (guest polls INT_RAW; SLP_WAKEUP_INT_ENA
+            // is typically 0). peripheral_event consumes this one-shot.
+            self.periph.rtc.1.set(true);
+        }
         self.irq_dirty = true;
     }
 
     /// Called only on entry and GPIO input changes, never from tick/dispatch.
     pub(crate) fn ext0_wake(&mut self) {
-        if !self.deep_sleep {
+        if self.sleep_mode == 0 {
             return;
         }
         let rtc = &mut self.periph.rtc.0;
@@ -227,5 +257,82 @@ mod tests {
         assert!(!b.periph.ledc.clock_enabled);
         assert!(!b.periph.rmt.clock_enabled);
         assert!(b.periph.i2s.iter().all(|i| !i.clock_enabled));
+    }
+
+    fn light_asleep_with_alarm_at(b: &mut SocBus, target: u64) {
+        b.write32(0x3ff4_8004, target as u32).unwrap(); // RTC_CNTL_SLP_TIMER0_REG
+        b.write32(0x3ff4_8008, (target >> 32) as u32).unwrap();
+        b.write32(0x3ff4_8038, 1 << (11 + 3)).unwrap(); // WAKEUP_ENA: RTC_TIMER_TRIG_EN
+        b.write32(0x3ff4_8084, 0).unwrap(); // DG_WRAP_PD_EN clear: light sleep
+        b.write32(0x3ff4_8018, 1 << 31).unwrap(); // STATE0.SLEEP_EN
+    }
+
+    #[test]
+    fn light_sleep_timer_wake_resumes_without_reset() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        light_asleep_with_alarm_at(&mut b, 100);
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        assert!(!b.deep_sleep);
+        b.periph.rtc.0.slow_ticks = 99;
+        b.tick(1);
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT, "not before the alarm");
+        b.periph.rtc.0.slow_ticks = 100;
+        b.tick(1);
+        assert_eq!(b.sleep_mode, 0, "woken at the alarm");
+        assert!(!b.periph.rtc.0.sw_reset && b.periph.rtc.0.reset_cause == 1, "resume keeps the old cause");
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 3, "WAKEUP_CAUSE timer");
+        assert_eq!(b.read32(0x3ff4_8018).unwrap() & (1 << 31), 0, "SLEEP_EN clears");
+        assert_eq!(b.read32(0x3ff4_8038).unwrap(), 1 << (11 + 3) | 1 << 3, "WAKEUP_ENA kept");
+    }
+
+    /// Guest-sequence replica: registers written exactly as the compiled
+    /// esp_light_sleep_start sketch writes them (SLP_TIMER0 = latch +
+    /// 500ms of slow ticks, WAKEUP_STATE = 0x4008, DIG_PWC = 0x20000,
+    /// STATE0.SLEEP_EN), then bus cycles ticked organically (no preset
+    /// slow_ticks). The timer must wake at +0.5s of CPU time.
+    #[test]
+    fn guest_sequence_light_sleep_timer_wake_fires() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.tick(60_000_000); // ~0.25s: boot + delay(200) stand-in
+        let now = b.periph.rtc.0.slow_ticks;
+        let target = now + 75_000; // 500ms at 150_000 slow ticks/s
+        b.write32(0x3ff4_8004, target as u32).unwrap();
+        b.write32(0x3ff4_8008, (target >> 32) as u32).unwrap();
+        b.write32(0x3ff4_8038, 0x4008).unwrap();
+        b.write32(0x3ff4_8084, 0x0002_0000).unwrap();
+        b.write32(0x3ff4_8018, 1 << 31).unwrap();
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        assert_eq!(b.periph.rtc.sleep_ticks_left(), Some(75_000));
+        for _ in 0..200 {
+            b.tick(1_000_000);
+            if b.sleep_mode == 0 { break; }
+        }
+        assert_eq!(b.sleep_mode, 0, "timer wake fired");
+        assert!(b.periph.rtc.1.get(), "peripheral_event must un-wait the cores once");
+        assert!(!b.periph.rtc.0.sw_reset, "no reset on light wake");
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 3, "WAKEUP_CAUSE timer visible to guest");
+        // rtc_sleep_start polls INT_RAW.SLP_WAKEUP_INT_RAW (MMIO +0x40
+        // bit 0) to leave its wait loop; the wake must latch it.
+        assert_eq!(b.read32(0x3ff4_8040).unwrap() & 1, 1, "SLP_WAKEUP_INT_RAW latched for the guest poll");
+    }
+
+    #[test]
+    fn ext0_wakes_light_sleep_at_the_active_level() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        // EXT0 on GPIO0 at low level (adc.ext0_pad default path as in deep tests):
+        // enable the source, mux GPIO0 to RTC IO11, then enter light sleep with
+        // the pin idle high; driving it low wakes without a reset.
+        b.write32(0x3ff4_8498, (1 << 19) | (1 << 13)).unwrap();
+        b.write32(0x3ff4_84bc, 11 << 27).unwrap();
+        b.write32(0x3ff4_8038, 1 << 11).unwrap(); // WAKEUP_ENA EXT0, low level (EXT_WAKEUP0_LV=0)
+        b.write32(0x3ff4_8084, 0).unwrap(); // light sleep
+        b.periph.gpio.set_input(0, true);
+        b.write32(0x3ff4_8018, 1 << 31).unwrap();
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT, "no wake while the level is inactive");
+        b.periph.gpio.set_input(0, false);
+        b.ext0_wake();
+        assert_eq!(b.sleep_mode, 0);
+        assert!(!b.periph.rtc.0.sw_reset);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1, "WAKEUP_CAUSE ext0");
     }
 }

@@ -51,9 +51,21 @@ impl GdmaInCh { pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 } }
 
 pub struct Gdma { pub out: [GdmaOutCh; GDMA_CHANNELS], pub inp: [GdmaInCh; GDMA_CHANNELS], ram: RegRam, pub misc: u32, pub dbg: bool,
                   /// the high bits of a descriptor address: the LINK registers carry 20 (S3 DRAM at 0x3FC0_0000, C6 SRAM at 0x4080_0000)
-                  pub addr_base: u32 }
+                  pub addr_base: u32,
+                  /// Cached "a trigger-8 (ADC0) IN channel is running" for the buses'
+                  /// per-tick DIGI drain gate: refreshed by `write` (the only guest/ETM
+                  /// arming path) and by `refresh_adc_in_armed` after the drain step's
+                  /// channel write-back (the only production path that clears `running`
+                  /// outside `write`). Direct field arming (tests) must call the refresh.
+                  adc_in_armed: bool }
 impl Gdma {
-    pub fn new() -> Self { Gdma { out: [GdmaOutCh::default(); GDMA_CHANNELS], inp: [GdmaInCh::default(); GDMA_CHANNELS], ram: RegRam::new(), misc: 0, dbg: false, addr_base: DMA_ADDR_BASE } }
+    pub fn new() -> Self { Gdma { out: [GdmaOutCh::default(); GDMA_CHANNELS], inp: [GdmaInCh::default(); GDMA_CHANNELS], ram: RegRam::new(), misc: 0, dbg: false, addr_base: DMA_ADDR_BASE, adc_in_armed: false } }
+    /// Recompute the cached trigger-8 IN-armed flag from the channel state.
+    pub fn refresh_adc_in_armed(&mut self) {
+        self.adc_in_armed = self.inp.iter().any(|c| c.running && c.peri_sel == GDMA_TRIG_PERIPH_ADC0);
+    }
+    /// Whether a trigger-8 IN channel is running (the ADC DIGI drain's gate).
+    pub fn adc_in_armed(&self) -> bool { self.adc_in_armed }
     pub fn read(&self, off: u32) -> u32 {
         if off < GDMA_CH_STRIDE * GDMA_CHANNELS as u32 {
             let ch = (off / GDMA_CH_STRIDE) as usize; let o = off % GDMA_CH_STRIDE; let c = &self.out[ch]; let r = &self.inp[ch];
@@ -81,18 +93,21 @@ impl Gdma {
         if off < GDMA_CH_STRIDE * GDMA_CHANNELS as u32 {
             let ch = (off / GDMA_CH_STRIDE) as usize; let o = off % GDMA_CH_STRIDE;
             if o < 0x60 {
-                let r = &mut self.inp[ch];
-                match o {
-                    0x00 => { r.conf0 = v & !1; if v & 1 != 0 { r.running = false; r.desc = 0; r.buf_pos = 0; r.rx_eof_pos = 0; } }   // IN_RST self-clears
-                    0x04 => r.conf1 = v, 0x10 => r.int_ena = v, 0x14 => r.int_raw &= !v,
-                    0x20 => {
-                        r.link = v & 0xF_FFFF;
-                        if v & (1 << 22) != 0 || v & (1 << 23) != 0 { r.desc = self.addr_base | (v & 0xF_FFFF); r.buf_pos = 0; r.rx_eof_pos = 0; r.running = true; }   // START / RESTART
-                        if v & (1 << 21) != 0 { r.running = false; }                                                                 // STOP
+                {
+                    let r = &mut self.inp[ch];
+                    match o {
+                        0x00 => { r.conf0 = v & !1; if v & 1 != 0 { r.running = false; r.desc = 0; r.buf_pos = 0; r.rx_eof_pos = 0; } }   // IN_RST self-clears
+                        0x04 => r.conf1 = v, 0x10 => r.int_ena = v, 0x14 => r.int_raw &= !v,
+                        0x20 => {
+                            r.link = v & 0xF_FFFF;
+                            if v & (1 << 22) != 0 || v & (1 << 23) != 0 { r.desc = self.addr_base | (v & 0xF_FFFF); r.buf_pos = 0; r.rx_eof_pos = 0; r.running = true; }   // START / RESTART
+                            if v & (1 << 21) != 0 { r.running = false; }                                                                 // STOP
+                        }
+                        0x44 => r.pri = v, 0x48 => r.peri_sel = v & 0x3f,
+                        _ => self.ram.write(off, v),
                     }
-                    0x44 => r.pri = v, 0x48 => r.peri_sel = v & 0x3f,
-                    _ => self.ram.write(off, v),
                 }
+                self.refresh_adc_in_armed();
                 return;
             }
             let c = &mut self.out[ch];

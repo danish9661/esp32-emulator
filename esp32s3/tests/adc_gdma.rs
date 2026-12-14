@@ -38,6 +38,8 @@ fn arm_in_ch0(bus: &mut SocBus) {
     c.conf1 = 1 << 12; // CHECK_OWNER
     c.desc = DESC;
     c.running = true;
+    // Direct arming bypasses `Gdma::write`; sync the drain gate's cache.
+    bus.periph.gdma.refresh_adc_in_armed();
 }
 
 /// GDMA trigger 8: DIGI pattern conversions timed by TIMER_TARGET drain through

@@ -253,9 +253,27 @@ impl Gpio {
         (0..self.pins).filter(|&p| { let typ = (self.pin[p as usize] >> 7) & 7; (typ == 4 && !self.level(p)) || (typ == 5 && self.level(p)) }).fold(self.status, |m, p| m | (1u64 << p))
     }
     pub fn irq(&self) -> bool {
-        // level-type interrupts on current input, plus latched edge status, gated by INT_ENA (bits 13..17, bit 13 = core0)
-        (0..self.pins).any(|p| { let cfg = self.pin[p as usize]; let ena = (cfg >> 13) & 1 != 0; let typ = (cfg >> 7) & 7;
-            ena && ((self.status & (1u64 << p) != 0) || (typ == 4 && !self.level(p)) || (typ == 5 && self.level(p))) })
+        // Level-type interrupts on current input, plus latched edge status, gated by INT_ENA
+        // (bits 13..17, bit 13 = core0). Only pins in `int_ena_pins` (INT_ENA set with a live
+        // type 1..=5, maintained by `set_pin_config`) can assert through the level/status
+        // terms, so the idle scan is a mask test instead of a per-pin loop over every pin.
+        let mut m = self.int_ena_pins;
+        while m != 0 {
+            let p = m.trailing_zeros() as u8;
+            m &= m - 1;
+            let typ = (self.pin[p as usize] >> 7) & 7;
+            if self.status & (1u64 << p) != 0 || (typ == 4 && !self.level(p)) || (typ == 5 && self.level(p)) { return true; }
+        }
+        // A latched status bit can outlive its pin's type (reconfigured to type 0 with INT_ENA
+        // still set, or set directly through STATUS_W1TS): the ungated scan asserts for any
+        // enabled pin carrying a status bit, so cover status bits outside `int_ena_pins` too.
+        let mut s = self.status & !self.int_ena_pins;
+        while s != 0 {
+            let p = s.trailing_zeros() as u8;
+            s &= s - 1;
+            if p < self.pins && self.pin[p as usize] & (1 << 13) != 0 { return true; }
+        }
+        false
     }
     pub fn read(&mut self, off: u32) -> u32 {
         let off = self.translate(off);

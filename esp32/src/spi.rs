@@ -40,6 +40,13 @@ pub struct ClassicGpSpi {
     slave_dma_prepared: bool,
     /// MOSI of a DMA-slave frame awaiting the bus INLINK write-back (spi_slave_hal_hw_prepare_rx).
     slave_dma_rx: Option<Vec<u8>>,
+    /// Cached SPI_SLAVE (0x38) gate bits for the per-tick slave-DMA pump:
+    /// SLAVE_MODE (bit 30) set and CMD_DEFINE (bit 27) clear. Refreshed at the
+    /// end of every guest write and after the internal 0x38 latches (which
+    /// preserve both bits) — their only inputs; mirrors the esp-periph
+    /// `GpSpi` slave-DMA gate cache. `slave_dma_active()` stays live-computed
+    /// for frame framing.
+    slave_dma_cfg: bool,
 }
 
 impl Default for ClassicGpSpi {
@@ -65,7 +72,13 @@ impl ClassicGpSpi {
             slave_dma_out_eof: 0,
             slave_dma_prepared: false,
             slave_dma_rx: None,
+            slave_dma_cfg: false,
         }
+    }
+
+    fn refresh_slave_dma_cfg(&mut self) {
+        let slave = self.regs.read(0x38);
+        self.slave_dma_cfg = slave & (1 << 30) != 0 && slave & (1 << 27) == 0;
     }
 
     pub fn read(&self, off: u32) -> u32 {
@@ -116,6 +129,7 @@ impl ClassicGpSpi {
             0x11c => self.dma_int_raw &= !v,
             _ => self.regs.write(off, v),
         }
+        self.refresh_slave_dma_cfg();
     }
 
     fn start(&mut self) {
@@ -231,6 +245,7 @@ impl ClassicGpSpi {
         self.out_active = false;
         self.in_active = false;
         self.regs.write(0x38, self.regs.read(0x38) | (1 << 4));
+        self.refresh_slave_dma_cfg();
         self.transfers += 1;
         if self.log {
             eprintln!(
@@ -281,8 +296,7 @@ impl ClassicGpSpi {
     }
 
     pub(crate) fn slave_dma_prepare_needed(&self) -> bool {
-        let slave = self.regs.read(0x38);
-        slave & (1 << 30) != 0 && slave & (1 << 27) == 0 && self.slave_armed && self.out_active && !self.slave_dma_prepared
+        self.slave_dma_cfg && self.slave_armed && self.out_active && !self.slave_dma_prepared
     }
 
     pub(crate) fn slave_dma_busy(&self) -> bool { self.slave_dma_rx.is_some() || self.slave_dma_prepare_needed() }
@@ -326,6 +340,7 @@ impl ClassicGpSpi {
         }
         s = (s & !(0xf << 23)) | ((((s >> 23) & 0xf) + 1) & 0xf) << 23;
         self.regs.write(0x38, s);
+        self.refresh_slave_dma_cfg();
         self.transfers += 1;
     }
 

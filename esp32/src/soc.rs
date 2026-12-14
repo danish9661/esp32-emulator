@@ -55,6 +55,20 @@ impl Soc for Esp32 {
         bus.periph.all_cpu_lines(out);
     }
     fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Light-sleep RTC wakeup un-gates the cores from waiti in hardware,
+        // independent of interrupt enables (the guest polls INT_RAW). The
+        // wake path sets this one-shot; consume it exactly once here.
+        // Consume only when a core is actually waiting: the wake tick can
+        // land while the guest is still executing its poll loop (not yet
+        // back in waiti); consuming then would lose the un-wait and the
+        // guest would re-enter waiti with nothing left to wake it. The
+        // guest INT_CLR handler retires the flag with the raw bit.
+        if bus.periph.rtc.1.get() && cores.iter().any(|c| c.waiting) {
+            bus.periph.rtc.1.set(false);
+            for core in &mut *cores {
+                core.waiting = false;
+            }
+        }
         if bus.deep_sleep {
             // The digital domain loses CPU state; park its snapshots using the existing
             // idle path. Only an RTC wake/system reset may release them, never a digital
@@ -218,6 +232,8 @@ impl esp_soc::SocBus for SocBus {
     }
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.deep_sleep = false;
+        self.sleep_mode = 0;
+        self.periph.rtc.1.set(false);
         self.reset_psram();
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset(self.cycles, periph::CPU_HZ);
@@ -235,6 +251,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.misc.log_unknown = old.misc.log_unknown;
         self.periph.gpio.gpio.strap = old.gpio.gpio.strap;
         self.periph.rtc.0.ram = old.rtc.0.ram;
+        self.periph.refresh_clock_caches();
         self.periph.rtc.0.slow_ticks = old.rtc.0.slow_ticks;
         self.periph.rtc.0.ram.write(0x38, cause | cause << 6);
         // ESP-IDF v5.5.4 esp32/rtc_cntl_reg.h:1615: WDTCONFIG0, not S3's +0x98.

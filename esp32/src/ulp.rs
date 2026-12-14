@@ -205,6 +205,10 @@ pub struct Ulp {
     /// previous tick's deep_sleep level for entry-edge detection.
     sleep_entry_slow: u64,
     deep_prev: bool,
+    /// Cached "a start source is live" (FORCE_START bits or SLP_TIMER_EN) for
+    /// `ulp_tick`'s idle gate: refreshed by the bus write hook on SENS/STATE0
+    /// writes (the only guest arming paths) and re-derived on every full tick.
+    armed: bool,
     /// Slices run since creation (test/observability counter).
     pub runs: u64,
 }
@@ -230,6 +234,7 @@ impl Default for Ulp {
             wake_at: None,
             sleep_entry_slow: 0,
             deep_prev: false,
+            armed: false,
             runs: 0,
         }
     }
@@ -424,7 +429,22 @@ impl SocBus {
     /// START_TOP starts the coprocessor only while FORCE_START_TOP selects SW
     /// over the timer), or restart expiry. Runs while the main cores are
     /// asleep as well as awake — that is the ULP's job.
+    /// Re-derive the idle-gate cache from the live start registers (bus write
+    /// hook on SENS/STATE0 writes; guest MMIO is the only arming path while the
+    /// FSM is Disabled — a running program's own WR_REG writes land while the
+    /// gate is open on state).
+    pub(crate) fn ulp_refresh_armed(&mut self) {
+        let force = self.ulp_sens_read(SENS_SAR_START_FORCE);
+        let force_now = force & (SENS_ULP_CP_FORCE_START_TOP | SENS_ULP_CP_START_TOP)
+            == SENS_ULP_CP_FORCE_START_TOP | SENS_ULP_CP_START_TOP;
+        self.ulp.armed = force_now || self.ulp_state0() & STATE0_SLP_TIMER_EN != 0;
+    }
+
     pub(crate) fn ulp_tick(&mut self) {
+        // Zero-cost while the ULP was never armed: Disabled, no wake latch due,
+        // no live start source (cached, refreshed on SENS/STATE0 writes), and
+        // no deep-sleep entry edge to bookkeep this tick.
+        if self.ulp.state == UlpState::Disabled && self.ulp.wake_at.is_none() && !self.ulp.armed && !self.ulp.force_prev && !self.ulp.timer_prev && self.deep_sleep == self.ulp.deep_prev { return; }
         let slow = self.periph.rtc.0.slow_ticks;
         let delta = slow.saturating_sub(self.ulp.last_slow);
         self.ulp.last_slow = slow;
@@ -451,6 +471,7 @@ impl SocBus {
         let force_edge = force_now && !self.ulp.force_prev;
         self.ulp.force_prev = force_now;
         let slp_en = self.ulp_state0() & STATE0_SLP_TIMER_EN != 0;
+        self.ulp.armed = force_now || slp_en;
         if force_edge {
             // SW start: same PC_INIT latch and fresh FSM context as a timer
             // (re)start (reset_run), independent of SLP_TIMER_EN.

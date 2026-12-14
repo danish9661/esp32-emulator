@@ -203,8 +203,14 @@ macro_rules! device_set {
             fn source_status(&self) -> [u32; 4] {
                 let mut st = [0u32; 4];
                 $( if !(false $(|| matches!(stringify!($alias), "alias" | "optional"))?) {
-                    let bits = $crate::Device::irq_sources(&self.$($f)+);
-                    if bits != 0 { let mut b = 0u32; $( if $src != $crate::NO_SOURCE && bits & (1u64 << b) != 0 { st[$src / 32] |= 1 << ($src % 32); } b += 1; )* let _ = b; }
+                    // A device that routes no sources contributes no bits (the mapping
+                    // loop below is empty), so skip its irq_sources call: the refresh
+                    // reaches source_status every round and idle devices pay nothing.
+                    let srcs: [usize; _] = [$($src),*];
+                    if !srcs.is_empty() {
+                        let bits = $crate::Device::irq_sources(&self.$($f)+);
+                        if bits != 0 { let mut b = 0u32; $( if $src != $crate::NO_SOURCE && bits & (1u64 << b) != 0 { st[$src / 32] |= 1 << ($src % 32); } b += 1; )* let _ = b; }
+                    }
                 } )*
                 // Preserve known-zero source bits so the matrix can eliminate unused routes.
                 const OPTIONAL_SOURCES: [u32; 4] = {

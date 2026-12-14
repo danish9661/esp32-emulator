@@ -218,6 +218,38 @@ pub fn efuse_key_purpose(e: &Efuse, l: &EfuseSecurityLayout, idx: usize) -> u32 
     (e.ram.read(word) >> shift) & ((1u32 << w) - 1)
 }
 
+/// ESP32-P4 hw_ver3 KEY_PURPOSE_n_H bit (word offset, bit) per slot 0..6:
+/// slots 0..4 are the high word bits of RD_REPEAT_DATA3 (+0x3c, register at
+/// `soc/esp32p4/register/hw_ver3/soc/efuse_reg.h:543-546` — _H0 bit 27
+/// `:627-633`, _H1 bit 28 `:634-640`, _H2 bit 29 `:641-647`, _H3 bit 30
+/// `:648-654`, _H4 bit 31 `:655-661`, each "Purpose of KeyN. The 5-th bit");
+/// slot 5 spills to RD_REPEAT_DATA4 (+0x40, register `:663-666`) bit 4
+/// (`:689-695`). The hw_ver1 header has no KEY_PURPOSE_n_H fields at all.
+pub const EFUSE_KEY_PURPOSE_H_BITS: [(u32, u32); 6] = [(0x3c, 27), (0x3c, 28), (0x3c, 29), (0x3c, 30), (0x3c, 31), (0x40, 4)];
+
+/// KEY_PURPOSE_n on a rev3-style 4-bit chip (ESP32-P4 hw_ver3): the low
+/// 4-bit field `efuse_key_purpose` decodes (hw_ver3 `efuse_reg.h:409-455`,
+/// identical shifts to hw_ver1 `:391-437`) OR'd with the slot's `_H` 5th
+/// bit at value 16, i.e. the 5-bit combined purpose `low4 | (_H << 4)`
+/// (IDF v5.5.4 `efuse/esp32p4/include/esp_efuse_chip.h:89-94`: purposes
+/// 16/17/18 exist only `#if !CONFIG_ESP32P4_SELECTS_REV_LESS_V3`, with
+/// `ESP_EFUSE_KEY_PURPOSE_MAX` 32 there vs 16 on rev < 3). Additive only:
+/// `efuse_key_purpose` above is unchanged, and for a non-4-bit layout
+/// (C5's packed 5-bit fields) this returns the plain decode, since the
+/// `_H` extension is defined against the 4-bit packing. Indices past
+/// slot 5 read 0 (the S31 `key_purpose` precedent).
+pub fn efuse_key_purpose_rev3(e: &Efuse, l: &EfuseSecurityLayout, idx: usize) -> u32 {
+    if idx >= 6 {
+        return 0;
+    }
+    let low = efuse_key_purpose(e, l, idx);
+    if l.key_purpose_bits != 4 {
+        return low;
+    }
+    let (word, bit) = EFUSE_KEY_PURPOSE_H_BITS[idx];
+    low | (((e.ram.read(word) >> bit) & 1) << 4)
+}
+
 fn key_block_bytes(e: &Efuse, idx: usize) -> [u8; 32] {
     let base = KEY_BLOCK_BASES[idx];
     let mut out = [0u8; 32];
@@ -237,6 +269,12 @@ fn key_block_bytes(e: &Efuse, idx: usize) -> [u8; 32] {
 /// gives the 64-byte key. `None` when neither is burned.
 pub fn efuse_xts_key(e: &Efuse, l: &EfuseSecurityLayout) -> Option<Vec<u8>> {
     let purposes: Vec<u32> = (0..6).map(|i| efuse_key_purpose(e, l, i)).collect();
+    xts_key_from_purposes(e, &purposes)
+}
+
+/// `efuse_xts_key` over an already-decoded purpose vector (the shared
+/// selection core; pure refactor of the selection above).
+fn xts_key_from_purposes(e: &Efuse, purposes: &[u32]) -> Option<Vec<u8>> {
     if let Some(i) = purposes.iter().position(|&p| p == KEY_PURPOSE_XTS_AES_128) {
         let mut storage = key_block_bytes(e, i);
         storage.reverse();
@@ -255,6 +293,17 @@ pub fn efuse_xts_key(e: &Efuse, l: &EfuseSecurityLayout) -> Option<Vec<u8>> {
         return Some(k);
     }
     None
+}
+
+/// `efuse_xts_key` with rev3 5-bit purposes (`efuse_key_purpose_rev3`):
+/// a slot whose `_H` bit aliases its low nibble onto XTS purpose 2/3/4
+/// (e.g. combined purpose 18 = ECDSA_KEY_P384_H, low4 = 2) is no longer
+/// selected as that XTS key. Direct purposes 2/3/4 with `_H` clear decode
+/// identically, so rev3 silicon with no `_H` bits burned selects the same
+/// key as `efuse_xts_key`.
+pub fn efuse_xts_key_rev3(e: &Efuse, l: &EfuseSecurityLayout) -> Option<Vec<u8>> {
+    let purposes: Vec<u32> = (0..6).map(|i| efuse_key_purpose_rev3(e, l, i)).collect();
+    xts_key_from_purposes(e, &purposes)
 }
 
 // ---------------------------------------------------------------- the device
@@ -470,6 +519,65 @@ mod tests {
         c5.ram.write(0x3c, 1 << 31);
         assert!(efuse_secure_boot_sha384_enabled(&c5, &EFUSE_SEC_LAYOUT_C5));
         assert!(!efuse_secure_boot_sha384_enabled(&e, &EFUSE_SEC_LAYOUT_4BIT), "no such field on S3");
+    }
+
+    #[test]
+    fn efuse_key_purpose_rev3_h_extension_decodes_5bit() {
+        // P4 hw_ver3 image: low4 fields as EFUSE_SEC_LAYOUT_4BIT decodes,
+        // _H bits in RD_REPEAT_DATA3 (+0x3c bits 27..31, slots 0..4) and
+        // RD_REPEAT_DATA4 (+0x40 bit 4, slot 5) — efuse_reg.h hw_ver3
+        // :627-661,689-695. Combined purposes: 18,3,22,16,31,21.
+        let mut e = Efuse::new([0; 6]);
+        e.ram.write(0x34, (2 << 24) | (3 << 28)); // KP0 low=2, KP1 low=3
+        e.ram.write(0x38, 6 | (15 << 8) | (5 << 12)); // KP2=6, KP3=0, KP4=15, KP5=5
+        e.ram.write(0x3c, (1 << 27) | (1 << 29) | (1 << 30) | (1 << 31)); // _H0,_H2,_H3,_H4
+        e.ram.write(0x40, 1 << 4); // _H5
+        let rev3: Vec<u32> = (0..6).map(|i| efuse_key_purpose_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT, i)).collect();
+        assert_eq!(rev3, [18, 3, 22, 16, 31, 21], "5-bit combined purposes");
+        // The legacy 4-bit decode is byte-identical (ignores the _H words).
+        let legacy: Vec<u32> = (0..6).map(|i| efuse_key_purpose(&e, &EFUSE_SEC_LAYOUT_4BIT, i)).collect();
+        assert_eq!(legacy, [2, 3, 6, 0, 15, 5]);
+        assert_eq!(efuse_key_purpose_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT, 6), 0, "past slot 5 reads 0");
+        // Non-4-bit layout: _H guard leaves the packed decode untouched.
+        let mut c5 = Efuse::new([0; 6]);
+        c5.ram.write(0x34, 4 << 22);
+        c5.ram.write(0x3c, 1 << 27);
+        assert_eq!(efuse_key_purpose_rev3(&c5, &EFUSE_SEC_LAYOUT_C5, 0), 4);
+        // XTS selection: KEY0 combined 18 must not alias to XTS-256_1 (2);
+        // with KEY1=3 alone the rev3 decode finds no key, the legacy
+        // decode pairs KEY0+KEY1 (the pre-fix aliasing, pinned here).
+        let burn = |e: &mut Efuse, idx: usize, keyfile: &[u8; 32]| {
+            let storage: Vec<u8> = keyfile.iter().rev().copied().collect();
+            for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+                e.ram.write(KEY_BLOCK_BASES[idx] + 4 * i as u32, u32::from_le_bytes(*w));
+            }
+        };
+        let mut k0 = [0u8; 32];
+        let mut k1 = [0u8; 32];
+        let mut k2 = [0u8; 32];
+        for i in 0..32 {
+            k0[i] = i as u8;
+            k1[i] = 32 + i as u8;
+            k2[i] = 64 + i as u8;
+        }
+        burn(&mut e, 0, &k0);
+        burn(&mut e, 1, &k1);
+        assert_eq!(efuse_xts_key_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT), None, "purpose 18 + 3: no XTS pair");
+        let mut pair: Vec<u8> = k0.to_vec();
+        pair.extend_from_slice(&k1);
+        assert_eq!(efuse_xts_key(&e, &EFUSE_SEC_LAYOUT_4BIT), Some(pair), "legacy aliasing pinned");
+        // Clearing _H0 restores the pair under the rev3 decode too.
+        e.ram.write(0x3c, (1 << 29) | (1 << 30) | (1 << 31));
+        let mut pair: Vec<u8> = k0.to_vec();
+        pair.extend_from_slice(&k1);
+        assert_eq!(efuse_xts_key_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT), Some(pair.clone()));
+        // A genuine purpose-4 slot (KEY2, _H2 set above -> combined 20)
+        // must not alias either; clear _H2 and it selects KEY2 storage.
+        e.ram.write(0x38, 4 | (15 << 8) | (5 << 12)); // KP2 low=4
+        burn(&mut e, 2, &k2);
+        assert_eq!(efuse_xts_key_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT), Some(pair.clone()), "combined 20 is not XTS-128");
+        e.ram.write(0x3c, 1 << 30 | 1 << 31);
+        assert_eq!(efuse_xts_key_rev3(&e, &EFUSE_SEC_LAYOUT_4BIT), Some(k2.to_vec()), "purpose 4 selects KEY2");
     }
 
     #[test]

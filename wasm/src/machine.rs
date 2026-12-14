@@ -232,6 +232,12 @@ impl MachineKind {
         match self { Self::S3(m) => Some(m), _ => None }
     }
     /// Re-run the board's device attachment after a host bridge device was added.
+    ///
+    /// The P4 variants mirror `p4_machine` in `lib.rs`, which attaches the P4
+    /// board (when it has one) but never wraps it in the host bridge: the
+    /// bridge factory refuses P4 boards, so these arms are unreachable via the
+    /// bridge setters today. A co-sim's C6 has no board (`coproc_c6`), so only
+    /// its P4 bus — the machine the page sees — is re-attached.
     pub(super) fn attach_devices(&mut self) {
         match self {
             Self::S3(m) => m.bus.attach_board_devices(),
@@ -239,7 +245,11 @@ impl MachineKind {
             Self::C6(m) => m.bus.attach_board_devices(),
             Self::C5(m) => m.bus.attach_board_devices(),
             Self::Esp32(m) => m.bus.attach_board_devices(),
-            _ => {}
+            Self::P4(m) => m.bus.attach_board_devices(),
+            Self::P4Rev3(m) => m.bus.attach_board_devices(),
+            Self::P4C6(m) => m.p4.bus.attach_board_devices(),
+            Self::P4Rev3C6(m) => m.p4.bus.attach_board_devices(),
+            Self::S31(m) => m.bus.attach_board_devices(),
         }
     }
 

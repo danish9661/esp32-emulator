@@ -11,6 +11,7 @@
 use emu_core::Bus as _;
 use esp32s3::bus::{SocBus, DRAM_LOW};
 use esp32s3::periph::Peripherals;
+use esp_periph::gpspi::{HdLaneFrame, HdLaneSegment};
 
 const SPI2: u32 = 0x6002_4000;
 const GDMA: u32 = 0x6003_f000;
@@ -123,4 +124,113 @@ fn spi2_hd_rddma_wrdma_stream_through_the_bus_gdma_pump() {
     let got: Vec<u8> = (0..LEN).map(|i| bus.read8(RX_BUF + i as u32).unwrap()).collect();
     assert_eq!(got, (0..LEN).map(payload).collect::<Vec<_>>(), "payload in the guest DMA buffer");
     assert_eq!(bus.periph.spi2.transfers, 2);
+}
+
+/// Pack per-clock lane groups MSB-first clock-major (the `HdLaneSegment` wire shape).
+fn lane_pack(groups: &[(u32, usize)]) -> Vec<u8> {
+    let mut bits: Vec<bool> = Vec::new();
+    for &(v, n) in groups { for i in (0..n).rev() { bits.push((v >> i) & 1 == 1); } }
+    while !bits.len().is_multiple_of(8) { bits.push(false); }
+    bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect()
+}
+
+#[test]
+fn spi2_hd_lane_packed_frames_round_trip_through_the_s3_bus_pump() {
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    bus.write32(SPI2 + 0x98, 0x4433_2211).unwrap(); // W0 preset
+    bus.write32(SPI2 + 0xe0, 1 << 26).unwrap(); // SLAVE_MODE
+    bus.write32(SPI2 + 0x10, (1 << 31) | (1 << 30) | (1 << 29)).unwrap(); // HD phases, DOUTDIN=0
+    bus.write32(SPI2 + 0x14, (7 << 27) | 7).unwrap();
+    bus.write32(SPI2 + 0x18, 7 << 28).unwrap();
+    bus.write32(SPI2 + 0x30, 1 << 18).unwrap(); // DMA_SLV_SEG_TRANS_EN (PIO window first)
+    bus.write32(SPI2 + 0x34, (1 << 12) | (1 << 11) | (1 << 10)).unwrap(); // TRANS|WR_BUF|RD_BUF inten
+    assert!(bus.periph.spi2.slave_hd_mode());
+
+    // WRBUF|QIO-data (0x21): cmd 1-lane, addr 1-lane, data 4-lane packed nibbles D E A D.
+    let cmd = lane_pack(&[(0x21, 8)]);
+    let addr = lane_pack(&[(2, 8)]);
+    let data = lane_pack(&[(0xd, 4), (0xe, 4), (0xa, 4), (0xd, 4)]);
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+        addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr },
+        data: HdLaneSegment { lanes: 4, clocks: 4, bytes: &data },
+    };
+    let miso = bus.gpspi_slave_hd_lanes_transfer(2, frame).unwrap();
+    assert_eq!(miso, [0, 0], "WRBUF zero clocks back, lane-packed");
+    assert_eq!(bus.read32(SPI2 + 0x98).unwrap(), 0xadde_2211, "QIO payload at W0 byte addr 2 via MMIO");
+    let s1 = bus.read32(SPI2 + 0xe4).unwrap();
+    assert_eq!(((s1 >> 18) & 0xff, (s1 >> 26) & 0x3f, s1 & 0x3_ffff), (0x21, 2, 16), "SLAVE1 LAST_COMMAND/ADDR/DATA_BITLEN");
+    assert_eq!(bus.read32(SPI2 + 0x3c).unwrap() & ((1 << 12) | (1 << 11)), (1 << 12) | (1 << 11), "TRANS_DONE|SLV_WR_BUF_DONE");
+
+    // RDBUF|QIO addr+data (0xA2, addr on 4 lanes): DE AD returns as packed nibbles.
+    let cmd = lane_pack(&[(0xa2, 8)]);
+    let addr4 = lane_pack(&[(0, 4), (2, 4)]);
+    let clocks = lane_pack(&[(0, 4), (0, 4), (0, 4), (0, 4)]);
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+        addr: HdLaneSegment { lanes: 4, clocks: 2, bytes: &addr4 },
+        data: HdLaneSegment { lanes: 4, clocks: 4, bytes: &clocks },
+    };
+    let miso = bus.gpspi_slave_hd_lanes_transfer(2, frame).unwrap();
+    assert_eq!(miso, [0xde, 0xad], "packed-nibble read segment");
+    assert_eq!((bus.read32(SPI2 + 0xe4).unwrap() >> 18) & 0xff, 0xa2, "LAST_COMMAND=RDBUF|QIO");
+    assert_ne!(bus.read32(SPI2 + 0x3c).unwrap() & (1 << 10), 0, "SLV_RD_BUF_DONE");
+
+    // DMA segment through the same pump entry: arm GDMA OUT/IN chains as the FD slave-DMA
+    // test does (preset staged at OUT link start, no USR arm in HD mode).
+    bus.write32(SPI2 + 0x30, (1 << 18) | (1 << 28) | (1 << 27)).unwrap(); // seg + DMA_TX|RX_ENA
+    bus.write32(SPI2 + 0x1c, (LEN * 8 - 1) as u32).unwrap(); // MS_DLEN: pump preset gather length
+    bus.write32(SPI2 + 0x34, (1 << 12) | (1 << 9) | (1 << 8)).unwrap(); // TRANS|WR_DMA|RD_DMA inten
+    for i in 0..LEN { bus.write8(TX_BUF + i as u32, preset(i)).unwrap(); }
+    bus.write32(TX_DESC, (LEN | (LEN << 12) | (1 << 30) | (1 << 31)) as u32).unwrap();
+    bus.write32(TX_DESC + 4, TX_BUF).unwrap(); bus.write32(TX_DESC + 8, 0).unwrap();
+    bus.write32(RX_DESC, LEN as u32 | (1 << 31)).unwrap();
+    bus.write32(RX_DESC + 4, RX_BUF).unwrap(); bus.write32(RX_DESC + 8, 0).unwrap();
+    bus.write32(GDMA + 0x48, 0).unwrap(); // IN PERI_SEL: SPI2
+    bus.write32(GDMA + 0x20, (1 << 22) | (RX_DESC & 0xf_ffff)).unwrap(); // IN_LINK START
+    bus.write32(GDMA + 0x60, 1 << 2).unwrap(); // OUT_CONF0: AUTO_WRBACK
+    bus.write32(GDMA + 0xa8, 0).unwrap(); // OUT PERI_SEL: SPI2
+    bus.write32(GDMA + 0x80, (1 << 21) | (TX_DESC & 0xf_ffff)).unwrap(); // OUT_LINK START: pump stages preset
+    assert!(!bus.periph.spi2.slave_dma_prepare_needed(), "preset staged by the pump at link start");
+
+    // WRDMA|QIO-data (0x23): 4 payload bytes as nibble clocks stage, then the pump's
+    // post-frame step scatters them through the GDMA IN chain.
+    let cmd = lane_pack(&[(0x23, 8)]);
+    let addr0 = lane_pack(&[(0, 8)]);
+    let nibbles: Vec<(u32, usize)> = (0..4).flat_map(|i| { let b = payload(i); [(u32::from(b >> 4), 4), (u32::from(b & 0xf), 4)] }).collect();
+    let data = lane_pack(&nibbles);
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+        addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr0 },
+        data: HdLaneSegment { lanes: 4, clocks: 8, bytes: &data },
+    };
+    let miso = bus.gpspi_slave_hd_lanes_transfer(2, frame).unwrap();
+    assert_eq!(miso, [0, 0, 0, 0]);
+    assert_eq!(bus.periph.spi2.int_raw & ((1 << 12) | (1 << 9)), (1 << 12) | (1 << 9), "TRANS_DONE|SLV_WR_DMA_DONE");
+    bus.tick(64); // pump scatter (already stepped post-frame; tick is the drain guarantee)
+    let got: Vec<u8> = (0..4).map(|i| bus.read8(RX_BUF + i as u32).unwrap()).collect();
+    assert_eq!(got, (0..4).map(payload).collect::<Vec<_>>(), "nibble payload in the guest DMA buffer");
+
+    // RDDMA|QIO-data (0x24): LEN master clocks on 4 lanes return the GDMA preset segment.
+    let cmd = lane_pack(&[(0x24, 8)]);
+    let clocks = vec![0u8; LEN];
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+        addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr0 },
+        data: HdLaneSegment { lanes: 4, clocks: (LEN * 2) as u32, bytes: &clocks },
+    };
+    let miso = bus.gpspi_slave_hd_lanes_transfer(2, frame).unwrap();
+    assert_eq!(miso, (0..LEN).map(preset).collect::<Vec<_>>(), "GDMA preset as lane-packed MISO");
+    assert_ne!(bus.periph.spi2.int_raw & (1 << 8), 0, "SLV_RD_DMA_DONE");
+    let s1 = bus.read32(SPI2 + 0xe4).unwrap();
+    assert_eq!(((s1 >> 18) & 0xff, s1 & 0x3_ffff), (0x24, (LEN * 8) as u32), "LAST_COMMAND=RDDMA|QIO, bitlen");
+    assert_eq!(bus.periph.spi2.transfers, 4);
+    // A bad host number is refused without touching the model.
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+        addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr0 },
+        data: HdLaneSegment { lanes: 4, clocks: 8, bytes: &data },
+    };
+    assert!(bus.gpspi_slave_hd_lanes_transfer(9, frame).is_none());
+    assert_eq!(bus.periph.spi2.transfers, 4);
 }

@@ -64,6 +64,10 @@ pub struct ClassicRmt {
     pub rx_count: u64,
     /// Latest routed-pin level per channel fed by the bus seam; `None` = unrouted.
     rx_levels: [Option<bool>; CHANNELS],
+    /// Cached "any RX channel running" for the bus tick's per-round poll;
+    /// recomputed at the end of every write and RX tick (the only mutations
+    /// of `ch[].rx_running`).
+    rx_any: bool,
     #[cfg(test)]
     pub(crate) tick_calls: u64,
 }
@@ -99,6 +103,7 @@ impl ClassicRmt {
             tx_count: 0,
             rx_count: 0,
             rx_levels: [None; CHANNELS],
+            rx_any: false,
             #[cfg(test)] tick_calls: 0,
         }
     }
@@ -122,7 +127,7 @@ impl ClassicRmt {
         self.clock_enabled && self.regs.read(0x20) & (1 << 30) == 0
     }
     pub fn rx_active(&self) -> bool {
-        self.ch.iter().any(|c| c.rx_running)
+        self.rx_any
     }
     /// Feed the current routed-pin level per channel (the bus seam: ClassicGpio
     /// `signal_input(SIGNAL_IN0 + n)` sampled before each tick).
@@ -232,6 +237,7 @@ impl ClassicRmt {
                 c.rx_full = full;
             }
         }
+        self.rx_any = self.ch.iter().any(|c| c.rx_running);
     }
     fn level(&mut self, n: usize, level: bool) {
         if self.ch[n].level != level {
@@ -410,6 +416,14 @@ impl Device for ClassicRmt {
                     c.remaining = 0;
                     c.since_threshold = 0;
                     c.bits.clear();
+                    // The pad sits at the configured idle level before the
+                    // first segment (CONF1 IDLE_LEVEL when IDLE_ENABLE, else
+                    // low). Preset it so a first segment at the opposite
+                    // level records its edge: with the reset level (low) a
+                    // DHT-style start pulse (idle high, first segment low)
+                    // emitted only the rise, and host models that dedup by
+                    // pin state never saw the pulse at all.
+                    c.level = value & IDLE_ENABLE != 0 && value & IDLE_LEVEL != 0;
                 }
                 if !self.ch[n].running && !self.ch[n].rx_running {
                     self.idle(n);
@@ -426,6 +440,7 @@ impl Device for ClassicRmt {
             0x800..=0xffc => self.mem[((off - 0x800) / 4) as usize] = value,
             _ => self.regs.write(off, value),
         }
+        self.rx_any = self.ch.iter().any(|c| c.rx_running);
         WriteEffect::NONE
     }
     fn irq_sources(&self) -> u64 {
@@ -441,7 +456,7 @@ impl Device for ClassicRmt {
             for n in 0..CHANNELS {
                 self.advance(n, ticks);
             }
-            self.tick_rx(ticks);
+            if self.rx_any { self.tick_rx(ticks); }
         }
         self.now += ticks;
     }

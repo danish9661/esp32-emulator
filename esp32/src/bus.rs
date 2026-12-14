@@ -70,6 +70,9 @@ pub struct SocBus {
     pub(crate) pins_active: bool,
     pub ble: esp_soc::ble::vhci::Ble,
     pub(crate) deep_sleep: bool,
+    /// 0 awake, 1 light sleep, 2 deep sleep (sleep.rs SLEEP_LIGHT/SLEEP_DEEP);
+    /// deep_sleep mirrors the==2 case the parking/ULP paths key on.
+    pub(crate) sleep_mode: u8,
     // ULP FSM hook (ulp.rs): fixed-size state, stepped only from tick().
     pub(crate) ulp: crate::ulp::Ulp,
     // One allocation shared by CPU translation and the command adapter (no flat CPU window).
@@ -123,6 +126,7 @@ impl SocBus {
             ena_hold: 0,
             dec_block: None,
             deep_sleep: false,
+            sleep_mode: 0,
             ulp: Default::default(),
             psram: Vec::new(),
         }
@@ -361,12 +365,16 @@ impl SocBus {
             self.board.invalidate_camera_frame_start();
         }
         if (0x3ff4_8800..=0x3ff4_88ff).contains(&a) { self.periph.adc.now_cycles = self.cycles; }
+        // ULP idle-gate cache (ulp.rs): SENS writes carry START_FORCE, the STATE0
+        // write (RTC_CNTL +0x18) carries SLP_TIMER_EN; refreshed after the write.
+        let ulp_arm_write = (0x3ff4_8800..=0x3ff4_88ff).contains(&a) || a == 0x3ff4_8018;
         // UART_INT_ENA_REG(i) = REG_UART_BASE(i) + 0xC, bases 0x3ff4_0000, 0x3ff5_0000, 0x3ff6_e000: IDF v5.5.5
         // components/soc/esp32/register/soc/uart_reg.h:12,285 and reg_base.h:13,29,58; the same in v4.4.7
         // components/soc/esp32/include/soc/uart_reg.h:20,293 and soc.h:38,54,83.
         let ena_port = if a & 0xfff == 0xc { [0x3ff4_000c, 0x3ff5_000c, 0x3ff6_e00c].iter().position(|&r| a == r) } else { None };
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         self.periph.write32(a, v);
+        if ulp_arm_write { self.ulp_refresh_armed(); }
         if (0x3ff5_a000..0x3ff5_a200).contains(&a) {
             // An eFuse burn can change the flash key/config/enablement.
             self.dec_block = None;
@@ -480,10 +488,17 @@ impl SocBus {
         // TX waveform as GPIO pad edges: bit-banged protocols started by an
         // RMT pulse (e.g. DHT22 start via rmtWrite) are invisible to host
         // models unless the level changes reach gpio_output_at stamped.
+        // ClassicRmt stamps accumulate APB ticks (its tick input), while the
+        // board contract stamps bus (CPU) cycles: bus cycles per APB tick is
+        // the live APB divider (tick() above converts cycles/divider APB
+        // ticks), so scale here — unscaled, host-measured pulse widths read
+        // 3x short at 240 MHz CPU / 80 MHz APB and a 1100us DHT start pulse
+        // measured under the model's 500us wake threshold.
+        let apb_divider = self.periph.apb_divider();
         for (cycle, channel, level) in std::mem::take(&mut self.periph.rmt.edges) {
             if let Some((pin, inverted)) = self.periph.gpio.output_pin(crate::rmt::SIGNAL0 + channel) {
                 if self.pins_active {
-                    self.board.gpio_output_at(cycle, &[(pin, level ^ inverted)], self.periph.gpio.gpio.enable, self.periph.gpio.gpio.out);
+                    self.board.gpio_output_at(cycle * apb_divider, &[(pin, level ^ inverted)], self.periph.gpio.gpio.enable, self.periph.gpio.gpio.out);
                 }
             }
         }
@@ -796,7 +811,31 @@ impl Bus for SocBus {
         }
         let irq_changed = self.periph.tick(elapsed);
         self.irq_dirty |= irq_changed;
-        if self.deep_sleep { self.timer_wake(); }
+        // Timer-group watchdog reset stages (esp_periph::TimerGroup::wdt_reset):
+        // the shared model only latches the request (plus the stage action);
+        // the SoC polls it here and turns it into the RTC reset the machine
+        // reboots on. Causes are the classic RTC_CNTL reset-cause numbers
+        // (esp32 rom/rtc.h via esp_periph::rtc_cntl::reset_cause_name):
+        // action 2 (reset CPU) -> TG0WDT_CPU_RESET 11 / TG1WDT_CPU_RESET 17;
+        // action 3 (reset system) -> TG0WDT_SYS_RESET 7 / TG1WDT_SYS_RESET 8.
+        // First cause wins, mirroring RtcCntl::request_reset.
+        if !self.periph.rtc.0.sw_reset {
+            for (group, timer) in self.periph.timg.iter().enumerate() {
+                if timer.timer.wdt_reset {
+                    let cause = match (group, timer.timer.wdt_reset_action) {
+                        (0, 2) => 11,
+                        (1, 2) => 17,
+                        (1, _) => 8,
+                        _ => 7,
+                    };
+                    self.periph.rtc.0.sw_reset = true;
+                    self.periph.rtc.0.reset_cause = cause;
+                    self.irq_dirty = true;
+                    break;
+                }
+            }
+        }
+        if self.sleep_mode != 0 { self.timer_wake(); }
         // ULP FSM hook (ulp.rs): restart timer + slices run here, after the
         // RTC slow clock advanced, awake or in deep sleep alike.
         self.ulp_tick();
@@ -805,9 +844,14 @@ impl Bus for SocBus {
         self.flush_gpio();
 
         if self.periph.wifi.clock_enabled { self.wifi_step(); }
-        if self.periph.emac.clock_enabled { self.eth_step(); }
+        if self.periph.emac_clock_on { self.eth_step(); }
         if self.periph.slc.dma_pending() { self.slc_step(); }
         if self.periph.spi[0].slave_dma_busy() || self.periph.spi[1].slave_dma_busy() { self.spi_slave_dma_step(); }
+        // Keep the machine's post-tick hook running while a light-sleep
+        // wake is pending un-wait (see ClassicRtc::light_woke): otherwise
+        // idle chunks tick with no interrupt activity and
+        // peripheral_event — the only consumer — never runs again.
+        if self.periph.rtc.1.get() { self.irq_dirty = true; }
         u32::from(self.irq_dirty)
     }
 }
@@ -1412,6 +1456,94 @@ mod tests {
         assert_eq!(b.read32(rmt + 0x60).unwrap() & 0x3ff, 1, "STATUS waddr past one word");
         b.write32(rmt + 0xac, 1 << 1).unwrap();
         assert_eq!(b.periph.rmt.irq_sources(), 0);
+    }
+
+    /// Release-from-low (open-drain 1-Wire/DHT style: drive LOW, then pinMode(INPUT))
+    /// must not fabricate a (pin,false) board change at the release cycle: the
+    /// release reaches boards through the output-enable mask instead. A spurious
+    /// fall at the release stamp collapsed host-measured low pulses to 0us and
+    /// no reset/slot ever dispatched (esp32-onewire OW_NOPRESENCE loop).
+    #[test]
+    fn gpio_release_from_low_latch_emits_no_false_change() {
+        #[derive(Default)]
+        #[allow(clippy::type_complexity)]
+        struct Rec(std::sync::Arc<std::sync::Mutex<Vec<(u64, u8, bool, u64)>>>);
+        impl esp_soc::BoardModel for Rec {
+            fn name(&self) -> &'static str { "rec" }
+            fn uses_gpio_edges(&self) -> bool { true }
+            fn gpio_output_at(&mut self, cycle: u64, changes: &[(u8, bool)], enabled: u64, _output: u64) {
+                for &(pin, level) in changes { self.0.lock().unwrap().push((cycle, pin, level, enabled)); }
+            }
+        }
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let rec = Rec::default();
+        b.board = Box::new(Rec(rec.0.clone()));
+        b.attach_board_devices();
+        b.write32(0x3ff4_903c, (2 << 12) | (1 << 9)).unwrap(); // GPIO15 IO_MUX function 2 + IE
+        b.write32(0x3ff4_4024, 1 << 15).unwrap(); // enable output, latch 0 -> drives LOW
+        assert_eq!(rec.0.lock().unwrap().as_slice(), &[(0, 15, false, 1 << 15)]);
+        rec.0.lock().unwrap().clear();
+        b.write32(0x3ff4_4028, 1 << 15).unwrap(); // release (pinMode INPUT)
+        b.tick(2400);
+        assert!(rec.0.lock().unwrap().is_empty(), "release emits no level change; enabled mask carries it");
+        assert_eq!(b.read32(0x3ff4_4020).unwrap() & (1 << 15), 0);
+    }
+
+    /// RMT TX pad edges reach the board exactly once, stamped in bus cycles:
+    /// a 1100us low at 1 MHz RMT tick (divider 80, APB source) measures 264000
+    /// CPU cycles at PLL 240 MHz / APB 80 MHz (3 cycles per APB tick), not the
+    /// raw APB-tick count 88000 (which read 367us to host models and failed
+    /// the DHT22 500us wake threshold), and not twice (the note_driven copy
+    /// carried the stale last-store stamp 0).
+    #[test]
+    fn classic_rmt_tx_edges_are_single_bus_cycle_stamped() {
+        #[derive(Default)]
+        struct Rec(std::sync::Arc<std::sync::Mutex<Vec<(u64, u8, bool)>>>);
+        impl esp_soc::BoardModel for Rec {
+            fn name(&self) -> &'static str { "rec" }
+            fn uses_gpio_edges(&self) -> bool { true }
+            fn gpio_output_at(&mut self, cycle: u64, changes: &[(u8, bool)], _enabled: u64, _output: u64) {
+                for &(pin, level) in changes { self.0.lock().unwrap().push((cycle, pin, level)); }
+            }
+        }
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let rec = Rec::default();
+        b.board = Box::new(Rec(rec.0.clone()));
+        b.attach_board_devices();
+        let rmt = 0x3ff5_6000;
+        b.write32(0x3ff4_8070, 1 << 27).unwrap();
+        b.write32(0x3ff0_003c, 2).unwrap(); // PLL 240 MHz: 3 CPU cycles per APB tick
+        b.write32(0x3ff4_9048, (2 << 12) | (1 << 9)).unwrap();
+        b.write32(0x3ff4_4540, crate::rmt::SIGNAL0 as u32).unwrap();
+        b.write32(0x3ff0_00c0, 1 << 9).unwrap();
+        b.write32(rmt + 0x20, (1 << 24) | 80).unwrap();
+        b.write32(rmt + 0x24, (1 << 17) | (1 << 5) | (1 << 19) | (1 << 18)).unwrap();
+        b.write32(rmt + 0x800, 1100 | (30 << 16) | (1 << 31)).unwrap();
+        b.write32(rmt + 0x804, 0).unwrap();
+        rec.0.lock().unwrap().clear();
+        b.write32(rmt + 0x24, (1 << 17) | (1 << 5) | (1 << 19) | (1 << 18) | 1 | (1 << 4)).unwrap();
+        for _ in 0..2000 { b.tick(300); }
+        let edges = rec.0.lock().unwrap().clone();
+        assert_eq!(&edges[..2], &[(0, 4, false), (264_000, 4, true)], "one fall, one rise 1100us later: {edges:?}");
+    }
+
+    /// A timer-group watchdog reset stage reboots the classic chip: stage 0
+    /// interrupt at 1000 APB ticks, stage 1 reset-system 1000 ticks later sets
+    /// the RTC sw_reset with TG0WDT_SYS_RESET (7). Before the bus-tick poll,
+    /// the shared model's wdt_reset latch was never consumed and the chip ran on.
+    #[test]
+    fn timg_wdt_reset_stage_reboots_with_sys_cause() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff5_f000; // TIMG0
+        b.write32(base + 0x4c, 1 << 16).unwrap(); // WDTCONFIG1 prescaler 1
+        b.write32(base + 0x50, 1000).unwrap(); // WDTHOLD0
+        b.write32(base + 0x54, 1000).unwrap(); // WDTHOLD1
+        b.write32(base + 0x48, (1 << 31) | (1 << 29) | (3 << 27) | (1 << 21)).unwrap(); // EN | STG0 int | STG1 reset-sys | LEVEL_INT_EN
+        b.write32(base + 0x98, 4).unwrap(); // INT_ENA watchdog
+        for _ in 0..20 { b.tick(300); }
+        assert!(b.periph.timg[0].timer.wdt_reset);
+        assert!(b.periph.rtc.0.sw_reset, "bus tick polls the reset stage into an RTC reset");
+        assert_eq!(b.periph.rtc.0.reset_cause, 7, "TG0WDT_SYS_RESET");
     }
 
     /// Flash-cache decryption: with FLASH_CRYPT_CNT odd, a DROM-mapped

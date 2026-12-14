@@ -256,7 +256,7 @@ impl SocBus {
         if matches!(a & !0xfff, 0x6002_4000 | 0x6003_f000) && self.periph.spi2.slave_dma_busy() { self.spi2_slave_dma_step(); }
         // A GDMA write can be the last step before queued DIGI words can move (drivers arm the
         // inlink after starting the ADC): drain into the trigger-8 channel now, as for SPI2.
-        if a & !0xfff == 0x6003_f000 && self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+        if a & !0xfff == 0x6003_f000 && self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.gdma.adc_in_armed() { self.adc_dma_step(); }
         // Interrupt delivery has latency on silicon (the interrupt matrix and the CPU's interrupt controller). The mask ROM's
         // uart_buff_switch enables UART0's interrupt and stores which UART its handler serves in the next instruction; taking
         // the interrupt between the two runs the handler for the previous UART (USB) and faults. So an INT_ENA write lets the
@@ -412,7 +412,7 @@ impl SocBus {
     #[cold]
     #[inline(never)]
     fn adc_dma_step(&mut self) {
-        let Some(ch) = self.periph.gdma.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { return };
+        let Some(ch) = self.periph.gdma.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { self.periph.gdma.gdma.refresh_adc_in_armed(); return };
         let mut bytes = [0u8; 64];
         let mut n = 0usize;
         while n < 16 {
@@ -426,6 +426,7 @@ impl SocBus {
         let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.gdma.inp[ch] = channel;
+        self.periph.gdma.gdma.refresh_adc_in_armed();
     }
 
     #[inline(never)]
@@ -693,7 +694,7 @@ impl SocBus {
         self.periph.tick(cycles as u64);
         // DIGI conversions queued by that tick move into DRAM in the same round; an empty
         // FIFO (the common case) is one length test.
-        if self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+        if self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.gdma.adc_in_armed() { self.adc_dma_step(); }
         if self.periph.spi2.slave_dma_busy() { self.spi2_slave_dma_step(); } // staged slave MOSI drains in this round
         if self.uart_busy { self.pace_uart_input(cycles); }
     }
@@ -1153,6 +1154,8 @@ mod tests {
             c.conf1 = 1 << 12; // CHECK_OWNER
             c.desc = DESC;
             c.running = true;
+            // Direct arming bypasses `Gdma::write`; sync the drain gate's cache.
+            bus.periph.gdma.gdma.refresh_adc_in_armed();
         }
         // Empty FIFO: arming and ticking change nothing.
         let mut idle = SocBus::new(4 << 20, [0; 6]);

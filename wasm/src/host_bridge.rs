@@ -17,6 +17,7 @@
 //! transactions and STOP. Captured writes, txn framing and the NACK flag are shared by
 //! both modes and survive a mode switch.
 use super::{bytes, Emu};
+use esp_periph::gpspi::{HdLaneFrame, HdLaneSegment};
 use esp_periph::i2c::I2cDevice;
 use esp_soc::board::{Board, BoardEdge, BoardModel, SpiPins, VirtualCycle};
 use esp_soc::picture::{Jpeg, JpegError, Picture};
@@ -578,27 +579,37 @@ impl SpiSlave {
         }
     }
 
-    fn exchange(&mut self, tx: &[u8], rx_len: usize, cs_asserted: bool) -> Vec<u8> {
-        if !cs_asserted && self.cs_was_asserted {
-            // CS released between transfers: latch per-kind end-of-frame
-            // effects, then re-arm byte framing for the next assertion.
-            if self.kind == SPI_SLAVE_NRF24 && self.cmd == 0xA0 && !self.payload.is_empty() {
-                let _ = std::mem::take(&mut self.payload);
-                self.status_bits |= 0x20; // TX_DS
-            }
-            if self.kind == SPI_SLAVE_SD {
-                if let Some(sd) = self.sd.as_deref_mut() {
-                    if sd.phase == 2 {
-                        // Aborted write: discard partial block.
-                        sd.wdata.clear();
-                    }
-                    sd.phase = 0;
-                    sd.cmd.clear();
-                    sd.out.clear();
-                }
-            }
-            self.idx = 0;
+    /// CS release: latch per-kind end-of-frame effects, then re-arm byte
+    /// framing for the next assertion. Reached from a deselected exchange
+    /// and from the observed CS rising edge (see `BridgeState::note_gpio_level`):
+    /// manual-CS sketches toggle the pin between logical frames without ever
+    /// clocking a deselected byte, so the pin edge is the only release signal
+    /// production actually produces. Idempotent while no frame is in flight
+    /// (`!cs_was_asserted`): the idle-high a guest programs at setup, or a
+    /// release flushed twice, changes nothing.
+    fn cs_released(&mut self) {
+        if !self.cs_was_asserted { return; }
+        if self.kind == SPI_SLAVE_NRF24 && self.cmd == 0xA0 && !self.payload.is_empty() {
+            let _ = std::mem::take(&mut self.payload);
+            self.status_bits |= 0x20; // TX_DS
         }
+        if self.kind == SPI_SLAVE_SD {
+            if let Some(sd) = self.sd.as_deref_mut() {
+                if sd.phase == 2 {
+                    // Aborted write: discard partial block.
+                    sd.wdata.clear();
+                }
+                sd.phase = 0;
+                sd.cmd.clear();
+                sd.out.clear();
+            }
+        }
+        self.idx = 0;
+        self.cs_was_asserted = false;
+    }
+
+    fn exchange(&mut self, tx: &[u8], rx_len: usize, cs_asserted: bool) -> Vec<u8> {
+        if !cs_asserted { self.cs_released(); }
         self.cs_was_asserted = cs_asserted;
         let total = tx.len().max(rx_len);
         let mut rx = vec![0xFFu8; rx_len];
@@ -657,6 +668,25 @@ impl BridgeState {
     fn edge(&mut self, cycle: u64, pin: u8, level: bool) {
         if self.edges.len() >= MAX_EDGES { self.edges.pop_front(); }
         self.edges.push_back((cycle, pin, level));
+    }
+    /// Record a guest output level in the `gpio_levels` shadow (the DC stamp
+    /// reads it), releasing every slave registered on `pin` when the level
+    /// rises: CS is active-low, so that edge ends the frame. Every chip
+    /// flushes these changes to the board before the next SPI transfer, and
+    /// a release+re-assert pair inside one flush is processed in order, so
+    /// the release resets framing even though the pin is low again by the
+    /// time the next byte clocks. With no slave registered this is the
+    /// shadow update the callbacks already did, plus one empty-map check.
+    fn note_gpio_level(&mut self, pin: u8, level: bool) {
+        if (pin as usize) >= 64 { return; }
+        if self.gpio_levels.len() < 64 { self.gpio_levels.resize(64, false); }
+        let prev = self.gpio_levels[pin as usize];
+        self.gpio_levels[pin as usize] = level;
+        if level && !prev && !self.spi_slaves.is_empty() {
+            for (&(_, cs), slave) in self.spi_slaves.iter_mut() {
+                if cs == pin { slave.cs_released(); }
+            }
+        }
     }
     /// Scripted-queue mode for `key`: replaces the reply bytes and any register file there.
     /// Captured writes and the NACK flag are kept, so `*_take`/`*_nack` stay order-independent.
@@ -830,10 +860,7 @@ impl BoardModel for BridgeBoard {
         let mut s = BridgeState::lock(&self.state);
         for &(pin, level) in changes {
             s.edge(0, pin, level);
-            if (pin as usize) < 64 {
-                if s.gpio_levels.len() < 64 { s.gpio_levels.resize(64, false); }
-                s.gpio_levels[pin as usize] = level;
-            }
+            s.note_gpio_level(pin, level);
         }
         drop(s);
         self.inner.gpio_changes(changes);
@@ -842,10 +869,7 @@ impl BoardModel for BridgeBoard {
         let mut s = BridgeState::lock(&self.state);
         for &(pin, level) in changes {
             s.edge(cycle, pin, level);
-            if (pin as usize) < 64 {
-                if s.gpio_levels.len() < 64 { s.gpio_levels.resize(64, false); }
-                s.gpio_levels[pin as usize] = level;
-            }
+            s.note_gpio_level(pin, level);
         }
         // Bus release (output-enable falls) is not a level change, so the
         // changes list misses it — but open-drain protocols (DHT22,
@@ -857,7 +881,8 @@ impl BoardModel for BridgeBoard {
             for pin in 0..64u8 {
                 if (released >> pin) & 1 == 1 && !s.gpio_levels[pin as usize] {
                     s.edge(cycle, pin, true);
-                    s.gpio_levels[pin as usize] = true;
+                    // A released CS pin releases its slave too.
+                    s.note_gpio_level(pin, true);
                 }
             }
         }
@@ -984,12 +1009,24 @@ pub fn board(inner: Board, state: &Shared) -> Board { Box::new(BridgeBoard::new(
 /// Classic ESP32 bus for the guest-slave seams below. The shared `esp_soc::SocBus`
 /// trait has no slave-host methods, and adding them there is outside this bridge
 /// file's flagged scope; the classic machine is borrowed directly instead (the
-/// S3/C3/C6/C5 I2C-slave and any future SPI/SLC mounts are the named gap: they
-/// need either trait methods or per-chip borrows here).
+/// C3/C6/C5 I2C-slave and any future SPI/SLC mounts are the named gap: they
+/// need either trait methods or per-chip borrows here). The S3 GP-SPI HD lane
+/// seam has its own per-chip borrow (`esp32s3_bus`) of the same shape.
 fn esp32_bus(e: &mut Emu) -> Option<&mut esp32::bus::SocBus> {
     use super::machine::MachineKind;
     match &mut e.m {
         MachineKind::Esp32(m) => Some(&mut m.bus),
+        _ => None,
+    }
+}
+
+/// ESP32-S3 bus for the GP-SPI HD lane seam (`esp32s3_bus` above its classic
+/// sibling): `None` on every other chip, which the HD-lanes export reports
+/// as its -1 refusal, exactly as `esp32_bus` failures read there.
+fn esp32s3_bus(e: &mut Emu) -> Option<&mut esp32s3::bus::SocBus> {
+    use super::machine::MachineKind;
+    match &mut e.m {
+        MachineKind::S3(m) => Some(&mut m.bus),
         _ => None,
     }
 }
@@ -1442,6 +1479,102 @@ pub unsafe extern "C" fn esp32sim_bridge_spi_slave_transfer(e: *mut Emu, host: u
     n as i32
 }
 
+/// Pin-level GP-SPI slave-HD lane transfer (ESP32-S3 only, hosts 2/3): deliver one
+/// HD CS frame to the guest slave as a host pin capture sees it, through the S3 bus
+/// pump `gpspi_slave_hd_lanes_transfer` (which stages GDMA presets before the frame
+/// and scatters staged WRDMA MOSI after it, the ordering the classic export above
+/// mirrors through `spi_slave_dma_step`). Each phase segment is described by
+/// (`*_lanes`, `*_clocks`, `*_ptr`, `*_len`): `lanes` is 1, 2 or 4 data lines,
+/// `clocks` the phase's wire-clock count, and `ptr[0..len]` the segment bits packed
+/// MSB-first clock-major exactly as `esp_periph::gpspi::HdLaneSegment` specifies
+/// (bit `p` of the segment is lane `p % lanes` of clock `p / lanes`, lane 0 carrying
+/// the earliest bit of each clock group), so `len` must equal
+/// `ceil(clocks * lanes / 8)` — the bridge refuses an inconsistent descriptor before
+/// anything reaches the guest. The dummy phase has no segment (it carries no bits;
+/// its length derives from the guest config, as on the logical seam).
+///
+/// Returns the lane-packed MISO bytes written to `miso_ptr[0..miso_cap]`, or a
+/// negative code, mirroring the classic export's conventions with one deliberate
+/// deviation:
+/// - `>= 0`: packed MISO bytes written (0 is a delivered frame with no MISO clocks:
+///   a zero-clock data phase, a control command, or all-zero segments), as on the
+///   classic seam. For a data command the returned segment is exactly
+///   `ceil(data_clocks * data_lanes / 8)` bytes long (which the segment rule above
+///   makes equal to `data_len`).
+/// - `-1`: bad arguments (null `e`; host other than 2/3; a lane count other than
+///   1/2/4; a segment length over 65536 or unequal to `ceil(clocks * lanes / 8)`;
+///   null segment/MISO buffer with nonzero length/capacity; `miso_cap` over
+///   65536), the machine is not an ESP32-S3 (classic/C3/C6/C5/S31/P4 all refuse
+///   here, the same -1 the classic export and `esp32sim_bridge_sco_push` give a
+///   mismatched chip), or the guest refused the frame (not an HD slave, or the
+///   engine latched SLV_CMD_ERR for a command/lane/modifier mismatch).
+/// - `-2`: `miso_cap` is smaller than the packed MISO segment this frame can
+///   return (`data_len`, per the equality rule). Unlike the classic export, which
+///   truncates the reply to `out_cap`, this is refused *before* delivery — the
+///   frame is not consumed and no guest state changes — so the caller can retry
+///   the identical frame with a large enough MISO buffer.
+///
+/// # Safety
+/// `e` must be null or point to a live emulator to which the caller has exclusive
+/// access; each segment `*_ptr` must be readable for `*_len` bytes and `miso_ptr`
+/// writable for `miso_cap` bytes (a null pointer is accepted only with a zero
+/// length/capacity).
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_spi_slave_transfer_hd_lanes(
+    e: *mut Emu,
+    host: u32,
+    cmd_lanes: u32, cmd_clocks: u32, cmd_ptr: *const u8, cmd_len: usize,
+    addr_lanes: u32, addr_clocks: u32, addr_ptr: *const u8, addr_len: usize,
+    data_lanes: u32, data_clocks: u32, data_ptr: *const u8, data_len: usize,
+    miso_ptr: *mut u8, miso_cap: u32,
+) -> i32 {
+    if e.is_null() || !(host == 2 || host == 3) { return -1; }
+    // Segment descriptors: 1/2/4 lanes, and a packed length of exactly
+    // ceil(clocks * lanes / 8) bytes, capped like the classic export's lengths.
+    // u64 math so a wild clock count cannot wrap the check.
+    let segment_ok = |lanes: u32, clocks: u32, len: usize| {
+        (lanes == 1 || lanes == 2 || lanes == 4) && len <= 65_536
+            && (u64::from(clocks) * u64::from(lanes)).div_ceil(8) == len as u64
+    };
+    if !segment_ok(cmd_lanes, cmd_clocks, cmd_len)
+        || !segment_ok(addr_lanes, addr_clocks, addr_len)
+        || !segment_ok(data_lanes, data_clocks, data_len)
+        || miso_cap > 65_536
+        || (cmd_len > 0 && cmd_ptr.is_null())
+        || (addr_len > 0 && addr_ptr.is_null())
+        || (data_len > 0 && data_ptr.is_null())
+        || (miso_cap > 0 && miso_ptr.is_null())
+    { return -1; }
+    // The packed MISO segment a delivered data frame returns is data_len bytes
+    // (see the doc above); refuse an undersized buffer before consuming it.
+    if (miso_cap as usize) < data_len { return -2; }
+    // SAFETY: the caller supplies readable segment buffers of the stated sizes.
+    let cmd = unsafe { bytes(cmd_ptr, cmd_len) };
+    let addr = unsafe { bytes(addr_ptr, addr_len) };
+    let data = unsafe { bytes(data_ptr, data_len) };
+    // SAFETY: the caller supplies a writable MISO buffer of `miso_cap` bytes.
+    // A zero capacity takes an empty slice instead of forming one from a
+    // possibly-null pointer.
+    let mut no_miso: [u8; 0] = [];
+    let miso_out: &mut [u8] = if miso_cap == 0 {
+        &mut no_miso
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(miso_ptr, miso_cap as usize) }
+    };
+    // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
+    let emu = unsafe { &mut *e };
+    let Some(b) = esp32s3_bus(emu) else { return -1 };
+    let frame = HdLaneFrame {
+        cmd: HdLaneSegment { lanes: cmd_lanes as u8, clocks: cmd_clocks, bytes: cmd },
+        addr: HdLaneSegment { lanes: addr_lanes as u8, clocks: addr_clocks, bytes: addr },
+        data: HdLaneSegment { lanes: data_lanes as u8, clocks: data_clocks, bytes: data },
+    };
+    let Some(miso) = b.gpspi_slave_hd_lanes_transfer(host as u8, frame) else { return -1 };
+    let n = miso.len().min(miso_out.len());
+    miso_out[..n].copy_from_slice(&miso[..n]);
+    n as i32
+}
+
 /// SLC host push (classic ESP32): queue one host->guest packet (`ptr[0..len]`,
 /// 1..=16384 bytes, the ClassicSlc frame cap) for the slave's receive (TX) DMA
 /// links, then run the SLC step so owned descriptors fill now. 0 on success,
@@ -1566,6 +1699,25 @@ pub unsafe extern "C" fn esp32sim_bridge_adc_get(e: *mut Emu, pin: u32) -> u64 {
     // SAFETY: exclusive access is the ABI contract.
     let emu = unsafe { &mut *e };
     emu.m.bus().adc_observation(pin as u8).map_or(u64::MAX, |o| ((o.generation & 0xffff_ffff) << 16) | u64::from(o.raw))
+}
+
+/// Drive a capacitive touch pad's host-side touched state (classic
+/// GPIO4/0/2/15/13/12/14/27/33/32, S3 GPIO1..=14): a touched pad measures
+/// ~300 counts against the ~1000 untouched default in the guest's
+/// touchRead path. 0 on success (a real touch pad on this chip), 1 for a
+/// non-touch pin, an out-of-range pin, or a chip with no touch pads.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_touch_set(e: *mut Emu, pin: u32, touched: u32) -> u32 {
+    if pin > 255 { return 1; }
+    // SAFETY: exclusive access is the ABI contract.
+    let emu = unsafe { &mut *e };
+    let bus = emu.m.bus();
+    if !bus.has_touch_pad(pin as u8) { return 1; }
+    bus.set_touch_input(pin as u8, touched != 0);
+    0
 }
 
 /// Push stereo i16le frames to an I2S input port. Returns frames accepted,
@@ -2053,6 +2205,157 @@ mod tests {
         assert_eq!(s.mcp_code, 620);
     }
 
+    // --- Manual-CS per-byte framing through the S3 bridge machine ---
+    // The spi-b/spi-c pattern: the guest transfers one byte per GP-SPI USR
+    // transfer and toggles a software CS GPIO around the whole logical frame.
+    // No deselected transfer is ever clocked into the slave, so byte framing
+    // must re-arm from the observed CS rising edge alone. CS is GPIO10 routed
+    // to the software-output signal (ESP32-S3 gpio_sig_map.h SIG_GPIO_OUT_IDX
+    // 256; io_mux_reg.h function 1), driven via OUT_W1TS/OUT_W1TC, mirroring
+    // esp32s3/tests/pin_transport.rs's software-CS fixture.
+    const SF_SPI2: u32 = 0x6002_4000;
+    const SF_CS: u32 = 10;
+
+    fn sf_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn sf_read(p: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    /// One bridge machine with `kind` registered on (host 2, GPIO10), the CS
+    /// pin configured as a software output idled high. `cfg` is copied by the
+    /// registration call, so the caller's buffer may drop afterwards.
+    fn sf_new_slave(kind: u32, cfg: &[u8]) -> *mut Emu {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        // SAFETY: p live; cfg readable for cfg.len() bytes.
+        let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, SF_CS, kind, cfg.as_ptr(), cfg.len()) };
+        assert_eq!(rc, 0, "slave registration");
+        sf_write(p, 0x6000_9004 + 4 * SF_CS, 1 << 12 | 1 << 9); // IO_MUX: GPIO function + FUN_IE
+        sf_write(p, 0x6000_4554 + 4 * SF_CS, 256); // matrix OUT_SEL: SIG_GPIO_OUT
+        sf_write(p, 0x6000_4024, 1 << SF_CS); // GPIO_ENABLE_W1TS
+        sf_write(p, 0x6000_4008, 1 << SF_CS); // GPIO_OUT_W1TS: CS idle high
+        p
+    }
+
+    fn sf_cs(p: *mut Emu, asserted: bool) {
+        // OUT_W1TC clears the latch (CS low), OUT_W1TS sets it (CS high).
+        sf_write(p, if asserted { 0x6000_400c } else { 0x6000_4008 }, 1 << SF_CS);
+    }
+
+    /// One guest byte: a single 8-bit GP-SPI USR transfer on SPI2, the
+    /// pin_transport.rs `spi()` shape (USER MOSI|MISO, MS_DLEN 7, W0, CMD USR).
+    fn sf_byte(p: *mut Emu, mosi: u8) -> u8 {
+        sf_write(p, SF_SPI2 + 0x10, (1 << 27) | (1 << 28));
+        sf_write(p, SF_SPI2 + 0x1c, 7);
+        sf_write(p, SF_SPI2 + 0x98, u32::from(mosi));
+        sf_write(p, SF_SPI2, 1 << 24);
+        sf_read(p, SF_SPI2 + 0x98) as u8
+    }
+
+    #[test]
+    fn spi_slave_mcp3008_per_byte_manual_cs_windows_rearm_framing() {
+        // cfg: vref 5.0, then ch0..ch7 volts; ch0=1.0, ch2=2.0.
+        let mut cfg = Vec::new();
+        for v in [5.0f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0] { cfg.extend_from_slice(&v.to_le_bytes()); }
+        let p = sf_new_slave(SPI_SLAVE_MCP3008, &cfg);
+        // One logical read per CS window, each byte its own guest transfer
+        // (the Arduino SPI.transfer shape). First byte per the model's decode
+        // (bits 6..4 = channel, bit 3 set = single-ended, as above).
+        let read_ch = |first: u8| -> u16 {
+            sf_cs(p, true);
+            let b0 = sf_byte(p, first);
+            let b1 = sf_byte(p, 0xFF);
+            let b2 = sf_byte(p, 0xFF);
+            sf_cs(p, false);
+            assert_eq!(b0, 0x00);
+            (u16::from(b1) << 2) | (u16::from(b2) >> 6)
+        };
+        assert_eq!(read_ch(0x28), 409, "first window: ch2 2.0V over 5.0V -> round(2/5*1023)");
+        assert_eq!(read_ch(0x28), 409, "second window re-arms at idx 0 (was idx 3..5 -> 0x00)");
+        assert_eq!(read_ch(0x08), 205, "third window decodes its own first byte: ch0 1.0V -> round(1/5*1023)");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn spi_slave_nrf24_per_byte_manual_cs_windows_rearm_framing() {
+        let p = sf_new_slave(SPI_SLAVE_NRF24, &[]);
+        let read_reg = |reg: u8| -> (u8, u8) {
+            sf_cs(p, true);
+            let b0 = sf_byte(p, reg & 0x1F);
+            let b1 = sf_byte(p, 0xFF);
+            sf_cs(p, false);
+            (b0, b1)
+        };
+        assert_eq!(read_reg(0x00), (0x0E, 0x08), "first window: STATUS + CONFIG reset");
+        assert_eq!(read_reg(0x00), (0x0E, 0x08), "second window: STATUS + CONFIG again, not shifted regs[1]/regs[2]");
+        assert_eq!(read_reg(0x05), (0x0E, 0x02), "RF_CH reset");
+        // A write window, then a read window: framing (cmd decode) re-arms too.
+        sf_cs(p, true);
+        let _ = sf_byte(p, 0x20 | 0x05);
+        let _ = sf_byte(p, 42);
+        sf_cs(p, false);
+        assert_eq!(read_reg(0x05), (0x0E, 42), "RF_CH write/readback across windows");
+        // W_TX_PAYLOAD latches TX_DS on the CS rising edge itself.
+        sf_cs(p, true);
+        let _ = sf_byte(p, 0xA0);
+        let _ = sf_byte(p, b'H');
+        sf_cs(p, false);
+        assert_eq!(read_reg(0x07), (0x2E, 0x2E), "STATUS TX_DS latched by the CS release edge");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn spi_slave_gpio_callback_edges_release_only_the_registered_cs() {
+        use esp_soc::board::NoBoard;
+        const CS: u8 = 10;
+        let state = new_state();
+        {
+            let mut s = BridgeState::lock(&state);
+            s.spi.entry(2).or_default();
+            s.spi_slaves.insert((2, CS), SpiSlave::new(SPI_SLAVE_NRF24, &[]));
+        }
+        let mut board = BridgeBoard::new(Box::new(NoBoard), state.clone());
+        let xfer = |tx: &[u8]| -> Vec<u8> {
+            let mut s = BridgeState::lock(&state);
+            s.spi_slaves.get_mut(&(2, CS)).unwrap().exchange(tx, tx.len(), true)
+        };
+        let idx = |state: &Shared| BridgeState::lock(state).spi_slaves[&(2, CS)].idx;
+        board.gpio_changes(&[(CS, false)]);
+        assert_eq!(xfer(&[0x00, 0xFF]), [0x0E, 0x08]);
+        assert_eq!(idx(&state), 2);
+        board.gpio_changes(&[(CS, true)]); // rising edge: CS release
+        assert_eq!(idx(&state), 0, "gpio_changes rising edge re-arms framing");
+        // A rising unrelated pin mid-frame does not touch this slave.
+        assert_eq!(xfer(&[0x00]), [0x0E]);
+        board.gpio_changes(&[(9, true)]);
+        assert_eq!(idx(&state), 1, "unrelated pin rising keeps the frame");
+        assert_eq!(xfer(&[0xFF]), [0x08], "frame completes across the unrelated edge");
+        // The timestamped callback releases the same way.
+        board.gpio_output_at(0, &[(CS, false)], 1 << CS, 0);
+        board.gpio_output_at(0, &[(CS, true)], 1 << CS, 1 << CS);
+        assert_eq!(idx(&state), 0, "gpio_output_at rising edge re-arms framing");
+        assert_eq!(xfer(&[0x00, 0xFF]), [0x0E, 0x08]);
+        // A repeated high report is not a new edge.
+        board.gpio_changes(&[(CS, true)]);
+        assert_eq!(idx(&state), 2, "duplicate level report does not re-release mid-frame");
+    }
+
     #[test]
     fn sco_push_rejects_bad_args_before_touching_the_emulator() {
         let payload = [9, 9, 9];
@@ -2103,6 +2406,39 @@ mod tests {
         assert_eq!(unsafe { esp32sim_bridge_sco_push(s3, 1, payload.as_ptr(), 3) }, -1, "classic only");
         // SAFETY: s3 is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(s3) };
+    }
+
+    #[test]
+    fn bridge_touch_set_reaches_classic_sens_measure() {
+        use emu_core::Bus as _;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32".as_ptr(), 5, 4, 0) };
+        assert!(!p.is_null(), "classic bridge factory");
+        // GPIO34 is ADC-only, not a touch pad; pin 256 is out of range.
+        assert_eq!(unsafe { esp32sim_bridge_touch_set(p, 34, 1) }, 1, "GPIO34 has no touch pad");
+        assert_eq!(unsafe { esp32sim_bridge_touch_set(p, 256, 1) }, 1, "pin beyond u8");
+        assert_eq!(unsafe { esp32sim_bridge_touch_set(p, 4, 1) }, 0, "GPIO4/T0 accepts host touch");
+        const SENS: u32 = 0x3ff4_8800;
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let b = esp32_bus(emu).expect("classic bus");
+            // One-shot FSM start (SENS +0x84 bits 11|12|13): T0 measures touched-low.
+            b.write32(SENS + 0x84, (1 << 11) | (1 << 12) | (1 << 13)).unwrap();
+            assert_eq!(b.read32(SENS + 0x70).unwrap() >> 16, 300, "T0 touched count");
+            assert_eq!(b.read32(SENS + 0x70).unwrap() & 0xffff, 1000, "T1 untouched count");
+        }
+        assert_eq!(unsafe { esp32sim_bridge_touch_set(p, 4, 0) }, 0, "release T0");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let b = esp32_bus(emu).expect("classic bus");
+            b.write32(SENS + 0x84, 0).unwrap();
+            b.write32(SENS + 0x84, (1 << 11) | (1 << 12) | (1 << 13)).unwrap();
+            assert_eq!(b.read32(SENS + 0x70).unwrap() >> 16, 1000, "T0 back to untouched");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
     }
 
     #[test]
@@ -2208,6 +2544,100 @@ mod tests {
     }
 
     #[test]
+    fn s31_bridge_i2c_staging_attaches_preboot_without_reset() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32s31".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "bare S31 bridge machine constructs");
+        let has = |addr: u8| {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(!emu.booted, "still pre-boot: no reset/boot has run");
+            let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+            m.bus.inner.i2c[0].has_device(addr)
+        };
+        assert!(!has(0x42), "no host device before staging");
+        let data = [0xde, 0xad];
+        assert_eq!(unsafe { esp32sim_bridge_i2c_set(p, 0, 0x42, data.as_ptr(), data.len()) }, 0, "queue staging");
+        assert!(has(0x42), "queue-mode host device attaches pre-boot, without a guest reset");
+        let regs = [1u8, 2, 3];
+        assert_eq!(unsafe { esp32sim_bridge_i2c_regfile_set(p, 0, 0x43, 1, regs.as_ptr(), regs.len()) }, 0, "regfile staging");
+        assert!(has(0x43), "regfile host device attaches pre-boot, without a guest reset");
+        assert!(has(0x42), "first device survives the second attach refresh");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn p4_family_attach_devices_reattaches_board_devices() {
+        use crate::machine::MachineKind;
+        // The bridge factory refuses every P4 board name, and `p4_machine` never
+        // wraps the board in `host_bridge::board`, so no P4 machine can carry a
+        // bridge today (both bridge I2C setters early-return on `bridge: None`
+        // before `attach_devices`). The P4 arms therefore mirror the creation
+        // attach (`p4_machine`, the plain P4 bus for a co-sim) and are exercised
+        // here directly: clear the controller, then `attach_devices` must put
+        // the board's devices back, exactly as a guest reset's reboot does.
+        for board in [b"esp32p4".as_slice(), b"esp32p4-rev3".as_slice(), b"waveshare-p4-lcd35".as_slice(), b"esp32p4+c6".as_slice()] {
+            // SAFETY: board slice readable for its length.
+            let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
+            assert!(p.is_null(), "bridge factory refuses P4 board {board:?}");
+        }
+        // Boarded rev >= 3 (plain P4Rev3): FT5x06 touch at 0x38 on I2C1.
+        let p = unsafe { crate::esp32sim_new(b"waveshare-p4-lcd35".as_ptr(), 18, 4, 0) };
+        assert!(!p.is_null(), "boarded P4 machine constructs");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4Rev3(m) = &mut emu.m else { panic!("boarded rev3 factory") };
+            assert!(m.bus.periph.i2c1.has_device(0x38), "creation attach put the touch controller on I2C1");
+            m.bus.periph.i2c1.clear_devices();
+            assert!(!m.bus.periph.i2c1.has_device(0x38), "cleared before re-attach");
+            emu.m.attach_devices();
+            let MachineKind::P4Rev3(m) = &emu.m else { panic!("boarded rev3 factory") };
+            assert!(m.bus.periph.i2c1.has_device(0x38), "attach_devices re-attaches the board's devices");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // Boarded rev >= 3 with its C6 co-processor (P4Rev3C6): the page machine
+        // is the P4 (MachineApi::bus), whose board devices the arm re-attaches.
+        let p = unsafe { crate::esp32sim_new(b"waveshare-p4-lcd35+c6".as_ptr(), 21, 4, 0) };
+        assert!(!p.is_null(), "boarded P4+C6 machine constructs");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4Rev3C6(m) = &mut emu.m else { panic!("boarded rev3+c6 factory") };
+            assert!(m.p4.bus.periph.i2c1.has_device(0x38), "creation attach put the touch controller on I2C1");
+            m.p4.bus.periph.i2c1.clear_devices();
+            emu.m.attach_devices();
+            let MachineKind::P4Rev3C6(m) = &emu.m else { panic!("boarded rev3+c6 factory") };
+            assert!(m.p4.bus.periph.i2c1.has_device(0x38), "attach_devices re-attaches the P4 board's devices");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // Bare variants have a NoBoard: the arms are harmless no-ops (and must
+        // not panic, in particular on the co-sim's borrowed C6 side).
+        for (board, board_len) in [(b"esp32p4".as_slice(), 7usize), (b"esp32p4-rev3".as_slice(), 12), (b"esp32p4+c6".as_slice(), 10)] {
+            // SAFETY: board slice readable for its length; ptr exclusively owned until delete.
+            let p = unsafe { crate::esp32sim_new(board.as_ptr(), board_len, 4, 0) };
+            assert!(!p.is_null(), "bare P4 machine {board:?} constructs");
+            {
+                // SAFETY: p is live and exclusively borrowed for this scope.
+                let emu = unsafe { &mut *p };
+                emu.m.attach_devices();
+                match &emu.m {
+                    MachineKind::P4(m) => assert!(!m.bus.periph.i2c1.has_device(0x38), "bare P4 stays deviceless"),
+                    MachineKind::P4Rev3(m) => assert!(!m.bus.periph.i2c1.has_device(0x38), "bare P4Rev3 stays deviceless"),
+                    MachineKind::P4C6(m) => assert!(!m.p4.bus.periph.i2c1.has_device(0x38), "bare P4C6 stays deviceless"),
+                    _ => panic!("expected a bare P4 variant"),
+                }
+            }
+            // SAFETY: p is live, uniquely owned, and not subsequently used.
+            unsafe { crate::esp32sim_delete(p) };
+        }
+    }
+
+    #[test]
     fn bare_c6_bridge_gpio_get_describes_valid_pins_only() {
         // The bare semantics S31 now mirrors: NoBoard inner, pad-level state described.
         // SAFETY: as above.
@@ -2216,5 +2646,174 @@ mod tests {
         assert_ne!(unsafe { esp32sim_bridge_gpio_get(p, 30) }, -1, "last C6 pin described");
         for pin in [31u32, 255] { assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, pin) }, -1, "pin {pin}"); }
         unsafe { crate::esp32sim_delete(p) };
+    }
+
+    // --- GP-SPI HD lane slave transfer bridge (S3) ---
+    // MMIO through the bridge machine mirrors esp32s3/tests/gpspi_slave_hd.rs:
+    // SPI2 at 0x6002_4000, SLAVE_MODE (0xe0 bit 26), USR_COMMAND|ADDR|DUMMY
+    // (0x10 bits 31/30/29, DOUTDIN=0), 8-bit address + 8 dummy clocks (0x14),
+    // 8-bit command (0x18), DMA_SLV_SEG_TRANS_EN (0x30 bit 18), W0 at +0x98.
+    const HD_SPI2: u32 = 0x6002_4000;
+
+    /// Pack per-clock lane groups MSB-first clock-major (the `HdLaneSegment` shape).
+    fn hd_lane_pack(groups: &[(u32, usize)]) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        for &(v, n) in groups { for i in (0..n).rev() { bits.push((v >> i) & 1 == 1); } }
+        while !bits.len().is_multiple_of(8) { bits.push(false); }
+        bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect()
+    }
+
+    /// One segment descriptor for the export: (lanes, clocks, ptr, len).
+    type HdSeg = (u32, u32, *const u8, usize);
+    fn hd_seg(lanes: u32, clocks: u32, bytes: &[u8]) -> HdSeg { (lanes, clocks, bytes.as_ptr(), bytes.len()) }
+
+    // SAFETY: the caller passes a live `p` and buffers matching every descriptor.
+    unsafe fn hd_lanes_call(p: *mut Emu, host: u32, cmd: HdSeg, addr: HdSeg, data: HdSeg, miso_ptr: *mut u8, miso_cap: u32) -> i32 {
+        // SAFETY: forwarded unchanged from this helper's contract.
+        unsafe {
+            esp32sim_bridge_spi_slave_transfer_hd_lanes(
+                p, host,
+                cmd.0, cmd.1, cmd.2, cmd.3,
+                addr.0, addr.1, addr.2, addr.3,
+                data.0, data.1, data.2, data.3,
+                miso_ptr, miso_cap,
+            )
+        }
+    }
+
+    /// Configure SPI2 as an HD slave with the W0 preset, through the S3 bus
+    /// behind the bridge machine (no boot needed: pre-boot MMIO is live).
+    fn hd_slave_config(p: *mut Emu) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+        m.bus.write32(HD_SPI2 + 0x98, 0x4433_2211).unwrap(); // W0 preset
+        m.bus.write32(HD_SPI2 + 0xe0, 1 << 26).unwrap(); // SLAVE_MODE
+        m.bus.write32(HD_SPI2 + 0x10, (1 << 31) | (1 << 30) | (1 << 29)).unwrap(); // USR_COMMAND|ADDR|DUMMY
+        m.bus.write32(HD_SPI2 + 0x14, (7 << 27) | 7).unwrap(); // 8-bit address, 8 dummy clocks
+        m.bus.write32(HD_SPI2 + 0x18, 7 << 28).unwrap(); // 8-bit command
+        m.bus.write32(HD_SPI2 + 0x30, 1 << 18).unwrap(); // DMA_SLV_SEG_TRANS_EN (PIO window)
+    }
+
+    fn hd_w0(p: *mut Emu) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+        m.bus.read32(HD_SPI2 + 0x98).unwrap()
+    }
+
+    #[test]
+    fn hd_lanes_qio_round_trip_through_the_s3_bridge_machine() {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        // WRBUF|QIO-data (0x21): cmd 1-lane/8 clocks, addr 1-lane/8, data nibbles DE AD on 4 lanes.
+        let cmd = hd_lane_pack(&[(0x21, 8)]);
+        let addr = hd_lane_pack(&[(2, 8)]);
+        let data = hd_lane_pack(&[(0xd, 4), (0xe, 4), (0xa, 4), (0xd, 4)]);
+        let mut miso = [0xaau8; 4];
+        // SAFETY: p live; every buffer readable/writable for its stated length.
+        unsafe {
+            let rc = hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 4);
+            assert_eq!(rc, -1, "guest is not an HD slave yet");
+        }
+        assert_eq!(miso, [0xaa; 4], "a refused frame writes no MISO");
+        hd_slave_config(p);
+        // SAFETY: as above.
+        unsafe {
+            let rc = hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 1);
+            assert_eq!(rc, -2, "MISO buffer smaller than the packed data segment");
+        }
+        assert_eq!(hd_w0(p), 0x4433_2211, "-2 refuses before delivery: guest buffer untouched");
+        assert_eq!(miso[0], 0xaa, "-2 writes no MISO");
+        // SAFETY: as above.
+        unsafe {
+            let rc = hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 4);
+            assert_eq!(rc, 2, "WRBUF returns its zero clocks, lane-packed");
+        }
+        assert_eq!(&miso[..2], &[0, 0], "packed MISO segment");
+        assert_eq!(miso[2], 0xaa, "bytes past the returned segment are untouched");
+        assert_eq!(hd_w0(p), 0xadde_2211, "QIO payload landed at W0 byte addr 2");
+        // RDBUF|QIO addr+data (0xA2): addr on 4 lanes (2 clocks), data clocks return DE AD packed.
+        let cmd = hd_lane_pack(&[(0xa2, 8)]);
+        let addr4 = hd_lane_pack(&[(0, 4), (2, 4)]);
+        let clocks = hd_lane_pack(&[(0, 4), (0, 4), (0, 4), (0, 4)]);
+        miso = [0xaau8; 4];
+        // SAFETY: as above.
+        unsafe {
+            let rc = hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(4, 2, &addr4), hd_seg(4, 4, &clocks), miso.as_mut_ptr(), 4);
+            assert_eq!(rc, 2, "packed-nibble read segment length");
+        }
+        assert_eq!(&miso[..2], &[0xde, 0xad], "packed MISO readback of the QIO write");
+        // An all-zero frame is the model's empty frame: delivered, 0 bytes back.
+        // SAFETY: as above, with zero lengths (null accepted with len 0).
+        unsafe {
+            let empty = hd_seg(1, 0, &[]);
+            let rc = hd_lanes_call(p, 2, empty, empty, empty, std::ptr::null_mut(), 0);
+            assert_eq!(rc, 0, "empty frame returns 0 packed bytes");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn hd_lanes_rejects_bad_args_and_non_s3_machines_without_delivering() {
+        let cmd = hd_lane_pack(&[(0x21, 8)]);
+        let addr = hd_lane_pack(&[(2, 8)]);
+        let data = hd_lane_pack(&[(0xd, 4), (0xe, 4), (0xa, 4), (0xd, 4)]);
+        let mut miso = [0xaau8; 4];
+        let miso_ptr = miso.as_mut_ptr();
+        let frame = |p: *mut Emu| {
+            // SAFETY: live p; buffers above outlive every call in this scope.
+            unsafe { hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso_ptr, 4) }
+        };
+        // Null emulator with otherwise valid arguments: refused before any deref.
+        assert_eq!(frame(std::ptr::null_mut()), -1, "null emulator");
+        assert_eq!(miso, [0xaau8; 4], "nothing written");
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        hd_slave_config(p);
+        // SAFETY: p live; buffers readable/writable for their stated lengths
+        // (the truncated/bad descriptors below still point inside them).
+        unsafe {
+            for host in [0u32, 1, 4, 9] {
+                let rc = hd_lanes_call(p, host, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 4);
+                assert_eq!(rc, -1, "host {host} is not SPI2/3");
+            }
+            // Truncated segment: 4 data clocks on 4 lanes need 2 packed bytes, 1 declared.
+            let short = (4, 4, data.as_ptr(), 1);
+            assert_eq!(hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), short, miso.as_mut_ptr(), 4), -1, "truncated data segment");
+            // Oversized segment: declared length disagrees with clocks*lanes the other way.
+            let long = (1, 8, cmd.as_ptr(), cmd.len() + 1);
+            assert_eq!(hd_lanes_call(p, 2, long, hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 4), -1, "cmd length != ceil(clocks*lanes/8)");
+            // A lane count the HD wire has no meaning for.
+            assert_eq!(hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(3, 4, &data), miso.as_mut_ptr(), 4), -1, "3 data lanes");
+            // Null buffers with nonzero length/capacity, and an over-capacity MISO buffer.
+            assert_eq!(hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), (4, 4, std::ptr::null(), 2), miso.as_mut_ptr(), 4), -1, "null data ptr");
+            assert_eq!(hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), std::ptr::null_mut(), 4), -1, "null miso ptr");
+            assert_eq!(hd_lanes_call(p, 2, hd_seg(1, 8, &cmd), hd_seg(1, 8, &addr), hd_seg(4, 4, &data), miso.as_mut_ptr(), 65_537), -1, "miso cap over 65536");
+        }
+        assert_eq!(hd_w0(p), 0x4433_2211, "every refusal above left the guest buffer untouched");
+        assert_eq!(frame(p), 2, "the same frame still delivers cleanly afterwards");
+        assert_eq!(hd_w0(p), 0xadde_2211, "QIO payload landed");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // Non-S3 machines refuse the same well-formed frame with -1: the classic
+        // ESP32 (whose own slave seam is the logical-byte export above) and the
+        // S31, like `esp32sim_bridge_sco_push` refusing non-classic machines.
+        for (board, len) in [(b"esp32".as_slice(), 5usize), (b"esp32s31".as_slice(), 8)] {
+            // SAFETY: board slice readable for its length; ptr exclusively owned until delete.
+            let q = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), len, 4, 0) };
+            assert!(!q.is_null(), "bridge factory for {board:?}");
+            assert_eq!(frame(q), -1, "HD lanes are S3-only");
+            // SAFETY: q is live, uniquely owned, and not subsequently used.
+            unsafe { crate::esp32sim_delete(q) };
+        }
+        assert_eq!(miso[2..], [0xaau8; 2], "refusals never touched the MISO tail");
     }
 }

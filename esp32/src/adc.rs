@@ -325,9 +325,21 @@ impl ClassicAdc {
             };
             // Hall seam: ADC1 ch0/ch3 take the differential element voltage instead of the pads.
             let hall = if unit == 0 { self.hall_volts(channel) } else { None };
+            // DAC loopback: GPIO25/26 are DAC1/DAC2 outputs *and* ADC2 ch8/ch9
+            // inputs, so a powered DAC drives the pad the converter samples
+            // (dacWrite()->analogRead() on one pin). An explicit host source
+            // on the pad wins over the on-chip DAC drive.
+            let dac_volts = if hall.is_none() && !self.analog.has_input(pins[channel]) {
+                self.dac_outputs().iter()
+                    .find(|(pin, _)| *pin == pins[channel])
+                    .map(|&(_, mv)| mv as f32 / 1000.0)
+            } else { None };
             raw = match hall {
                 Some(v) => self.analog.convert(pins[channel], self.now_cycles, |_| code(v)),
-                None => self.analog.convert(pins[channel], self.now_cycles, code),
+                None => match dac_volts {
+                    Some(v) => self.analog.convert(pins[channel], self.now_cycles, |_| code(v)),
+                    None => self.analog.convert(pins[channel], self.now_cycles, code),
+                },
             } >> (12 - width);
             if control & (1 << (28 + unit)) == 0 {
                 raw ^= (1 << width) - 1;
@@ -469,6 +481,39 @@ mod tests {
         assert_eq!(adc.dac_outputs(), vec![(26, 1656)]);
         adc.rtc_io.write(0x88, 1 << 17);
         assert!(adc.dac_outputs().is_empty());
+    }
+
+    /// DAC1 (GPIO25) is also ADC2 ch8 on silicon: a powered DAC drives the
+    /// pad, so a conversion on that channel samples the DAC voltage when no
+    /// host source drives the pin (the dacWrite()->analogRead() loopback).
+    /// An explicit host raw/voltage source still wins over the DAC.
+    #[test]
+    fn dac_output_feeds_adc_conversion_on_the_same_pad() {
+        let mut adc = ClassicAdc::new();
+        adc.write_sens(0x90, 1 << 29); // ADC2: counts not inverted
+        adc.write_sens(0x38, 3 << 16); // ADC2 ch8 attenuation 3 (0..3.3 V)
+        let dac1 = |adc: &mut ClassicAdc, value: u32| {
+            adc.rtc_io.write(0x84, (value << 19) | (1 << 18) | (1 << 10));
+        };
+        dac1(&mut adc, 0);
+        assert_eq!(sample(&mut adc, 1, 8), 0, "DAC 0 reads back 0");
+        dac1(&mut adc, 128);
+        let mid = sample(&mut adc, 1, 8);
+        assert!(mid > 1400 && mid < 2700, "DAC 128 mid-scale, got {mid}");
+        dac1(&mut adc, 255);
+        assert_eq!(sample(&mut adc, 1, 8), 3926, "DAC 255 = 3.3 V at attenuation 3");
+        // Same voltage from a host source reads identically once the DAC is off.
+        adc.rtc_io.write(0x84, 0);
+        adc.analog.set(25, esp_periph::AnalogSource::Const(1.656));
+        assert_eq!(sample(&mut adc, 1, 8), mid, "DAC millivolts match the host volts");
+        // Explicit host drive wins over a powered DAC on the same pad.
+        assert!(adc.analog.set_raw(25, 123));
+        dac1(&mut adc, 255);
+        assert_eq!(sample(&mut adc, 1, 8), 123, "host raw override beats the DAC");
+        // DAC2/GPIO26 = ADC2 ch9 follows the same rule.
+        adc.rtc_io.write(0x88, (255 << 19) | (1 << 18) | (1 << 10));
+        adc.write_sens(0x38, 3 << 18);
+        assert_eq!(sample(&mut adc, 1, 9), 3926, "DAC2 full-scale on GPIO26");
     }
 
     #[test]

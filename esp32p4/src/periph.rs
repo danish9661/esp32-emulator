@@ -8,7 +8,8 @@
 
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
-use esp_periph::{Efuse, Etm, EtmLayout, EtmTask, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{Efuse, Etm, EtmLayout, EtmTask, FlashEncrypt, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_4BIT, XTS_LAYOUT_SPI_MEM};
 use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
 use esp_periph::usb_otg::{Dwc2, Dwc2Config};
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
@@ -569,11 +570,11 @@ fn pad_function(io_mux: &RegRam, pin: u8) -> u32 { io_mux.read(4 + 4 * pin as u3
 /// RECOVER (4) opens the C5/S31 placeholder blob — NOT the silicon HUK-bound format; no
 /// HUK device is mounted on this bus, so HUK_VLD stays 0 and esp_key_mgr.c's HUK-first
 /// wrapper still cannot complete (same stance as C5/S31). EXPORT (5) and reserved
-/// purposes/modes refuse (RESULT 0, nothing deployed). This crate has no flash-encryption
-/// consumer (no flash_encrypt mount, and the bootloader's FE path at v6.1 only sets
-/// USE_EFUSE_KEY via `esp_flash_encryption_use_efuse_key`), so deployed flash keys surface
-/// only via `flash_key_km()`/`km_owns_flash_key()` for a future FE sync (deferred, named
-/// here). The clock gate is HP_SYS_CLKRST CLK_EN0.KEY_MANAGER_SYS_CLK_EN bit 27
+/// purposes/modes refuse (RESULT 0, nothing deployed). Deployed flash keys
+/// (`flash_key_km()`/`km_owns_flash_key()`) feed flash encryption through
+/// `Peripherals::xts_flash_key` precedence (FORCE_USE_KEY_MANAGER_KEY, then
+/// KM-own, then the direct eFuse key), synced into `flash_enc` in
+/// `pre_access` ahead of every XTS access. The clock gate is HP_SYS_CLKRST CLK_EN0.KEY_MANAGER_SYS_CLK_EN bit 27
 /// (default 1, hp_sys_clkrst_reg.h:566-572), fed by the `write32` hook like `mcpwm_clock`;
 /// while gated, reads return 0 and writes are dropped.
 pub struct KeyManager { ram: RegRam, raw: u32, state: u32, result: u32, slots: [Option<[u8; 32]>; 16], counter: u64, efuse_init_key: Option<[u8; 32]>, rev3: bool, pub clock_enabled: bool }
@@ -827,6 +828,17 @@ pub struct Peripherals {
     pub psram1: SpiMem,
     /// SPI1_MEM_C: the flash controller's command side
     pub spi1: SpiMem,
+    /// Manual flash encryption (XTS-AES carved out of FLASH_SPI0/SPI_MEM_C at
+    /// +0x300 plain / +0x340 control, IDF v5.5.4
+    /// `register/hw_ver1/soc/spi_mem_c_reg.h:2507,2520` on DR_REG_FLASH_SPI0_BASE
+    /// 0x5008C000, `reg_base.h:52`); key/enable synced in `pre_access` per
+    /// `xts_flash_key` precedence (FORCE_USE_KEY_MANAGER_KEY, then KM-own
+    /// deployed key, then the direct eFuse key).
+    /// The range entry in the table below routes +0x300..=0x35f here and the
+    /// rest of FLASH_SPI0 to `spi0` (there is no FLASH_SPI0 APB clock-gate word
+    /// in this crate's model, so the carve-out inherits SPI0's dispatch, the
+    /// C6 pattern; the MMU words at +0x37c/+0x380 stay with the bus).
+    pub flash_enc: FlashEncrypt,
     /// SHA accelerator: the ROM checks the bootloader's appended SHA-256 with it
     pub sha: Sha,
     /// Key manager (0x50089000): register model plus derivation engine, see `KeyManager`
@@ -914,6 +926,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
                                     src::AHB_DMA_IN_CH0, src::AHB_DMA_IN_CH0 + 1, src::AHB_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
     0x5008a "AXI_DMA" (axi_dma) => [src::AXI_DMA_OUT_CH0, src::AXI_DMA_OUT_CH0 + 1, src::AXI_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
                                     src::AXI_DMA_IN_CH0, src::AXI_DMA_IN_CH0 + 1, src::AXI_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
+    0x5008c "XTS_AES" (flash_enc) @ 0x300..=0x35f => [];
     0x5008c "FLASH_SPI0" (spi0) => [];
     0x5008d "FLASH_SPI1" (spi1) => [];
     0x5008e "PSRAM_MSPI0" (psram0) => [];
@@ -971,6 +984,10 @@ impl DeviceSet for Peripherals {
             self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
         }
         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
+        if block == 0x5008c && (0x300..=0x35f).contains(&off) {
+            let key = self.xts_flash_key().unwrap_or_default();
+            self.flash_enc.set_key(key, efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT));
+        }
         // CDETECT and WRTPRT read the card-detect and write-protect signals of the GPIO matrix.
         if block == 0x50083 && (off == 0x50 || off == 0x54) && !write {
             let (cd, wp) = (0..SLOTS).fold((0, 0), |(cd, wp), s| (cd | (self.gpio.in_signal(SIG_SD_CARD_DETECT_N[s]) as u32) << s, wp | (self.gpio.in_signal(SIG_SD_WRITE_PRT[s]) as u32) << s));
@@ -990,13 +1007,77 @@ impl Peripherals {
             timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
-            spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
+            spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM), psram1: psram_controller(),
             sha: Sha::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
             spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], etm: Etm::new(EtmLayout::P4),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
         }
     }
+
+    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [20:18] in
+    /// RD_REPEAT_DATA1 (efuse +0x34) has odd parity (IDF v5.5.4
+    /// `soc/esp32p4/register/hw_ver1/soc/efuse_reg.h:294-297,359-366`; the
+    /// hw_ver3 header carries the same field at [20:18]). Boot-path
+    /// enforcement itself is guest-ROM territory.
+    pub fn flash_encryption_enabled(&self) -> bool {
+        efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    /// SECURE_BOOT_EN: RD_REPEAT_DATA2 (+0x38) bit 20
+    /// (`efuse_reg.h:406-409,460-466`). On the P4 this is the Secure Boot V2
+    /// enable (SOC_SECURE_BOOT_V2_RSA/ECC, `soc_caps.h:702-704`); there is no
+    /// V1 enable field, so `secure_boot_v1_enabled` is permanently false.
+    pub fn secure_boot_v2_enabled(&self) -> bool {
+        efuse_secure_boot_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+    }
+
+    pub fn secure_boot_v1_enabled(&self) -> bool { false }
+
+    /// Effective hardware XTS key for flash encryption, in silicon
+    /// selection order (mirroring the C5 `xts_flash_key`): a
+    /// Key-Manager-deployed key wins when FORCE_USE_KEY_MANAGER_KEY's flash
+    /// subfield is burned (the key then *must* come from the KM, so an
+    /// absent deployment yields `None`, never the direct key), or when the
+    /// KM STATIC use-efuse flash bit is 0 (`km_owns_flash_key`, cleared by
+    /// esp_key_mgr after a deploy) and a flash key is deployed; otherwise
+    /// the direct eFuse key: the KEY block whose purpose is
+    /// XTS_AES_128_KEY (4) or the XTS_AES_256_KEY_1/_2 pair (2/3) (IDF
+    /// v5.5.4 `efuse/esp32p4/include/esp_efuse_chip.h:73-75`; KEY_PURPOSE
+    /// fields are 4-bit at the shifts `EFUSE_SEC_LAYOUT_4BIT` decodes
+    /// (`efuse_reg.h:391-437`), extended on rev >= 3 by the KEY_PURPOSE_n_H
+    /// 5th bits (hw_ver3 `efuse_reg.h:627-661` in RD_REPEAT_DATA3, slot 5
+    /// at `:689-695` in RD_REPEAT_DATA4) — purposes 16+ exist only there
+    /// (`esp_efuse_chip.h:89-94`), so the direct-key decode is rev3-aware
+    /// (see the body); storage-reversed,
+    /// see `esp_periph::efuse_xts_key`. The KM-deployed forms follow the
+    /// wafer-selected layout in `KeyManager::flash_key_km` (hw_ver1
+    /// purposes 2||3 / 4; hw_ver3 purposes 3||4 / 5).
+    pub fn xts_flash_key(&self) -> Option<Vec<u8>> {
+        if self.efuse_force_use_km_flash() { return self.keymgr.flash_key_km(); }
+        if self.keymgr.km_owns_flash_key() {
+            if let Some(k) = self.keymgr.flash_key_km() { return Some(k); }
+        }
+        // Rev >= 3 (wafer-selected, mirroring the KeyManager layout choice
+        // in `Peripherals::new`): 5-bit purposes via the hw_ver3 `_H` bits,
+        // so a combined purpose >= 16 (e.g. 18 = ECDSA_KEY_P384_H, low4 2)
+        // never aliases onto a direct XTS purpose. Rev < 3 keeps the
+        // legacy 4-bit decode byte-identically (no `_H` fields exist).
+        if self.keymgr.rev3 {
+            esp_periph::flash_encrypt::efuse_xts_key_rev3(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+        } else {
+            efuse_xts_key(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+        }
+    }
+
+    /// EFUSE_FORCE_USE_KEY_MANAGER_KEY flash subfield: RD_REPEAT_DATA1
+    /// (+0x34 in the shared map) field [12:9], subfield bit1 (xts) =
+    /// overall bit10 (IDF v5.5.4 hw_ver1 `efuse_reg.h:322-329`, register
+    /// at `:294-297`; hw_ver3 carries the same low field at `:332-342` —
+    /// its `_H` extension bit at RD_REPEAT_DATA2 bit23, `:501-511`, is
+    /// subfield bit4 (psram), not xts, so bit10 is the xts force on both
+    /// layouts).
+    pub fn efuse_force_use_km_flash(&self) -> bool { self.efuse.ram.read(0x34) & (1 << 10) != 0 }
 
     /// Block names for `--log-periph`, from IDF v5.5.3 register/hw_ver1/soc/reg_base.h.
     pub fn block_name(block: u32) -> &'static str {
@@ -1891,5 +1972,314 @@ mod etm_tests {
         assert_eq!(p.etm.warned >> 3 & 1, 0);
         p.write32(ETM + 0x08, 1 << 3);
         assert_eq!(p.etm.take_tasks(53).1, 0);
+    }
+}
+
+#[cfg(test)]
+mod flash_encryption_tests {
+    use super::*;
+
+    /// Mounted-path proof: guest burns KEY0 (XTS_AES_128_KEY purpose),
+    /// SPI_BOOT_CRYPT_CNT and SECURE_BOOT_EN through the eFuse PGM window
+    /// at DR_REG_EFUSE_BASE 0x5012D000 (IDF v5.5.4
+    /// `soc/esp32p4/register/hw_ver1/soc/reg_base.h:12,159`; PGM_DATA0
+    /// +0x0, CMD +0x1d4 in `efuse_reg.h:18,2834-2856`, KEY0 at +0x9c,
+    /// `:1269`), then drives the XTS-AES registers carved out of
+    /// FLASH_SPI0 at 0x5008C000+0x300 (`spi_mem_c_reg.h:2507,2520-2618`;
+    /// block_max 64, linesize [1:0], `soc_caps.h:709-713`). The key/enable
+    /// reach the device only via the `pre_access` eFuse sync. Ciphertext
+    /// is the espsecure AES-XTS vector for keyfile 0x00..0x1f at 0x1000
+    /// (pinned in `esp-periph/src/flash_encrypt.rs`).
+    #[test]
+    fn xts_flash_encryption_mounts_and_secure_boot_en_reads_back() {
+        const EFUSE: u32 = 0x5012_d000;
+        const FLASH_SPI0: u32 = 0x5008_c000; // XTS plain at +0x300
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        assert!(!p.flash_encryption_enabled() && !p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
+        assert_eq!(p.xts_flash_key(), None);
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
+        p.write32(EFUSE + 8, (1 << 18) | (4 << 24)); // CNT=001, KEY_PURPOSE_0=XTS_AES_128_KEY
+        p.write32(EFUSE + 12, 1 << 20); // SECURE_BOOT_EN
+        // Zero the remaining window words: the block-0 burn ORs all six, and
+        // stale KEY0 storage in PGM_DATA4 would set RD_REPEAT_DATA3 bit27 —
+        // _H0 on this rev3 wafer — aliasing purpose 4 to combined 20.
+        for off in [0u32, 4, 16, 20] { p.write32(EFUSE + off, 0); }
+        p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0
+        assert!(p.flash_encryption_enabled() && p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
+        assert_ne!(p.read32(EFUSE + 0x38) & (1 << 20), 0, "SECURE_BOOT_EN guest readback");
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
+        p.write32(FLASH_SPI0 + 0x340, 1); // LINESIZE: 32 bytes
+        p.write32(FLASH_SPI0 + 0x344, 0); // DESTINATION: flash
+        p.write32(FLASH_SPI0 + 0x348, 0x1000);
+        let plain: Vec<u8> = (0..32).collect();
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(FLASH_SPI0 + 0x300 + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(FLASH_SPI0 + 0x34c, 1); // TRIGGER
+        assert_eq!(p.read32(FLASH_SPI0 + 0x358), 2, "STATE RELEASE");
+        p.write32(FLASH_SPI0 + 0x350, 1); // RELEASE
+        assert_eq!(p.read32(FLASH_SPI0 + 0x358), 3, "STATE USE");
+        let mut cipher = [0u8; 32];
+        for (i, slot) in cipher.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            slot.copy_from_slice(&p.read32(FLASH_SPI0 + 0x300 + 4 * i as u32).to_le_bytes());
+        }
+        assert_eq!(cipher.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            "2755cc2435194803de92960f67cda56154da1a9b073f34201ae66a6aba34a2f3", "espsecure AES-XTS vector via the mount");
+        let key = p.xts_flash_key().unwrap();
+        esp_periph::xts_aes_crypt(&key, 0x1000, &mut cipher, false);
+        assert_eq!(cipher.to_vec(), plain, "decrypt(encrypt(x)) == x");
+        // The rest of FLASH_SPI0 still reaches the flash controller (shared
+        // SpiMem DATE readback is the dispatch proof; +0x3fc is outside the
+        // XTS range).
+        assert_eq!(p.read32(FLASH_SPI0 + 0x3fc), 0x2101040, "SPI_MEM DATE at +0x3fc via spi0");
+        // Even CNT parity refuses TRIGGER.
+        p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears PGM window
+        p.write32(EFUSE + 8, 1 << 19);
+        p.write32(EFUSE + 0x1d4, 2);
+        assert!(!p.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
+        p.write32(FLASH_SPI0 + 0x354, 1); // DESTROY
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(FLASH_SPI0 + 0x300 + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(FLASH_SPI0 + 0x34c, 1);
+        assert_eq!(p.read32(FLASH_SPI0 + 0x358), 0, "STATE stays IDLE on even parity");
+        assert_eq!(p.read32(FLASH_SPI0 + 0x300), u32::from_le_bytes([0, 1, 2, 3]), "plaintext window unchanged");
+    }
+
+    // KM-derived FE key (mirrors the esp32s31 bus test pattern): the same
+    // IDF HAL gen-script KATs as the keymgr tests above deploy K1_128, and
+    // the pinned ciphertext is the IDF v6.1 XTS-AES-128 vector
+    // (test_data_xts_aes_128, plain 1..=32 at 0x160000 under K1_128).
+    const EFUSE: u32 = 0x5012_d000;
+    const FLASH_SPI0: u32 = 0x5008_c000;
+    const KM: u32 = 0x5008_9000;
+    const KM_K1_128: &str = "35e46d5e695a2333f83091b9eb9617255987f7afcb9ad8c9ba7d9c2227478003";
+    const KM_FE_KAT_CIPHER: &str = "baa3a48f77acb596c29c76c30f0ec5f1a8444e05790ea41f720aa5a9d87ce8f5";
+
+    fn hx(s: &str) -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect() }
+
+    /// Burns KEY0 as a direct XTS_AES_128_KEY (storage reversed, keyfile
+    /// 0x00..0x1f) with odd SPI_BOOT_CRYPT_CNT, plus FORCE xts (DATA1
+    /// bit10) when `force`, through the eFuse PGM window (the sequence the
+    /// mounted-path test above uses).
+    fn burn_direct(p: &mut Peripherals, force: bool) {
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
+        let mut data1 = (1 << 18) | (4 << 24);  // CNT=001, KEY_PURPOSE_0=XTS_AES_128_KEY
+        if force { data1 |= 1 << 10; }          // FORCE_USE_KEY_MANAGER_KEY xts subfield
+        p.write32(EFUSE + 8, data1);
+        // Zero stale window words so the block-0 burn cannot OR KEY0
+        // storage into RD_REPEAT_DATA3 (_H0 on rev3 wafers) — see the
+        // mounted-path test above.
+        for off in [0u32, 4, 12, 16, 20] { p.write32(EFUSE + off, 0); }
+        p.write32(EFUSE + 0x1d4, 2);            // PGM_CMD block 0
+    }
+
+    /// esp_key_mgr.c AES-deploy sequence with the SW init key (the
+    /// `km_deploy_aes` shape from the keymgr tests): CONF, STATIC sw-init
+    /// bit, START -> LOAD, init/assist/public mems, CONTINUE -> GAIN
+    /// (RESULT asserted), CONTINUE -> IDLE.
+    fn km_deploy_xts128(p: &mut Peripherals, purpose: u32, sw_bit: u32) {
+        fn wr(p: &mut Peripherals, off: u32, data: &[u8]) {
+            for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
+                p.write32(KM + off + 4 * i as u32, u32::from_le_bytes(*w));
+            }
+        }
+        p.write32(KM + 0x20, 1 | purpose << 3); // KGEN_MODE=AES, KEY_PURPOSE
+        let statik = p.read32(KM + 0x18);
+        p.write32(KM + 0x18, statik | sw_bit);
+        p.write32(KM + 0x24, 1);                // START
+        assert_eq!(p.read32(KM + 0x28), 1, "LOAD after START");
+        wr(p, 0x180, &hx("ee8995da3c8a4383a94b255b047ef157b8e806458776ee1b4e2e55a71f25e194"));
+        wr(p, 0x100, &hx("8f963347e1a557e92a51a9be4884254e6f501c45dbb6faeb35d227913f6757d9cb55e42b1816e7ce6cf2587117762a8605e737457134caaf6007dff4d2ee3d4b"));
+        wr(p, 0x140, &hx("37cf5b9e08263631d7513c330d5d03ad486ebe82cea9c8d5981124cc83f8f953"));
+        p.write32(KM + 0x24, 2);                // CONTINUE at LOAD
+        assert_eq!(p.read32(KM + 0x2c), 1, "deploy RESULT");
+        p.write32(KM + 0x24, 2);                // CONTINUE at GAIN
+        assert_eq!(p.read32(KM + 0x28), 0, "IDLE after completion");
+    }
+
+    /// One manual XTS operation (32-byte line): DESTROY, configure, write
+    /// the plaintext window, TRIGGER. `None` when TRIGGER is refused
+    /// (STATE never reaches RELEASE).
+    fn xts_drive(p: &mut Peripherals, addr: u32, plain: &[u8]) -> Option<Vec<u8>> {
+        p.write32(FLASH_SPI0 + 0x354, 1); // DESTROY
+        p.write32(FLASH_SPI0 + 0x340, 1); // LINESIZE: 32 bytes
+        p.write32(FLASH_SPI0 + 0x344, 0); // DESTINATION: flash
+        p.write32(FLASH_SPI0 + 0x348, addr);
+        for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(FLASH_SPI0 + 0x300 + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(FLASH_SPI0 + 0x34c, 1); // TRIGGER
+        if p.read32(FLASH_SPI0 + 0x358) != 2 { return None; }
+        p.write32(FLASH_SPI0 + 0x350, 1); // RELEASE
+        assert_eq!(p.read32(FLASH_SPI0 + 0x358), 3, "STATE USE");
+        Some((0..plain.len()).map(|i| (p.read32(FLASH_SPI0 + 0x300 + 4 * (i as u32 / 4)) >> (8 * (i as u32 % 4))) as u8).collect())
+    }
+
+    /// Forced KM path (hw_ver1, wafer (1,0)): with FORCE burned the direct
+    /// key must not be selected pre-deploy (TRIGGER refused, window kept);
+    /// after the AES KAT deploy the FE ciphertext is the pinned vector
+    /// under the deployed key, not the direct key.
+    #[test]
+    fn km_deployed_key_feeds_flash_encryption_when_forced() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        burn_direct(&mut p, true);
+        assert!(p.flash_encryption_enabled() && p.efuse_force_use_km_flash());
+        assert_eq!(p.xts_flash_key(), None, "forced KM key absent: no direct fallback");
+        let plain: Vec<u8> = (1..=32).collect();
+        assert_eq!(xts_drive(&mut p, 0x160000, &plain), None, "forced KM path: direct key not used pre-deploy");
+        assert_eq!(p.read32(FLASH_SPI0 + 0x300), u32::from_le_bytes([1, 2, 3, 4]), "plaintext window unchanged");
+        km_deploy_xts128(&mut p, 4, 1 << 9); // hw_ver1 XTS-128 purpose 4, USE_SW_INIT_KEY bit9
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), hx(KM_K1_128), "deployed key is the KAT k1");
+        assert_eq!(p.xts_flash_key().unwrap(), hx(KM_K1_128), "forced selection returns the KM key");
+        let cipher = xts_drive(&mut p, 0x160000, &plain).expect("TRIGGER accepted under the deployed key");
+        assert_eq!(cipher.iter().map(|b| format!("{b:02x}")).collect::<String>(), KM_FE_KAT_CIPHER,
+            "IDF v6.1 XTS-AES-128 KAT ciphertext via the KM key");
+        let mut direct_cipher = plain.clone();
+        esp_periph::xts_aes_crypt(&(0..32u8).collect::<Vec<_>>(), 0x160000, &mut direct_cipher, true);
+        assert_ne!(cipher, direct_cipher, "ciphertext is not under the direct key");
+        let mut round = cipher.clone();
+        esp_periph::xts_aes_crypt(&hx(KM_K1_128), 0x160000, &mut round, false);
+        assert_eq!(round, plain, "decrypt under the deployed key round-trips");
+    }
+
+    /// Precedence without FORCE (hw_ver1): KM-own (STATIC bit1=0) beats
+    /// the direct key after deploy; setting the use-efuse bit reselects
+    /// the direct key; clearing it reselects KM. With FORCE burned, the
+    /// use-efuse bit cannot reselect the direct key.
+    #[test]
+    fn km_preference_both_ways_and_force_overrides_use_efuse() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        burn_direct(&mut p, false);
+        assert!(!p.efuse_force_use_km_flash());
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>(), "direct key before KM deploy");
+        km_deploy_xts128(&mut p, 4, 1 << 9);
+        assert_eq!(p.xts_flash_key().unwrap(), hx(KM_K1_128), "KM-own selected by default (STATIC bit1=0)");
+        let plain: Vec<u8> = (1..=32).collect();
+        assert_eq!(xts_drive(&mut p, 0x160000, &plain).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            KM_FE_KAT_CIPHER, "KM-own key drives the FE mount");
+        let statik = p.read32(KM + 0x18);
+        p.write32(KM + 0x18, statik | 2);       // USE_EFUSE_KEY_XTS
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>(), "use-efuse bit selects the direct key");
+        let statik = p.read32(KM + 0x18);
+        p.write32(KM + 0x18, statik & !2);
+        assert_eq!(p.xts_flash_key().unwrap(), hx(KM_K1_128), "clearing use-efuse reselects the KM key");
+
+        let mut p2 = Peripherals::new([0; 6], (1, 0));
+        burn_direct(&mut p2, true);
+        km_deploy_xts128(&mut p2, 4, 1 << 9);
+        let statik = p2.read32(KM + 0x18);
+        p2.write32(KM + 0x18, statik | 2);      // USE_EFUSE_KEY_XTS under FORCE
+        assert_eq!(p2.xts_flash_key().unwrap(), hx(KM_K1_128), "FORCE selects KM regardless of the use-efuse bit");
+    }
+
+    /// Rev3 layout (wafer (3,1) -> hw_ver3 KeyManager): FLASH-128 is
+    /// purpose 5 with USE_SW_INIT_KEY bit10; the forced-KM refusal and
+    /// deployed-key ciphertext hold under the rev3 slot map.
+    #[test]
+    fn km_deployed_key_feeds_flash_encryption_rev3_when_forced() {
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        assert!(p.keymgr.rev3, "wafer (3,1) selects the hw_ver3 layout");
+        burn_direct(&mut p, true);
+        assert!(p.efuse_force_use_km_flash(), "FORCE xts is DATA1 bit10 on hw_ver3 too");
+        assert_eq!(p.xts_flash_key(), None, "forced KM key absent on rev3: no direct fallback");
+        let plain: Vec<u8> = (1..=32).collect();
+        assert_eq!(xts_drive(&mut p, 0x160000, &plain), None, "rev3 forced path refuses pre-deploy");
+        km_deploy_xts128(&mut p, 5, 1 << 10); // hw_ver3 FLASH-128 purpose 5, USE_SW_INIT_KEY bit10
+        assert_eq!(p.keymgr.flash_key_km().unwrap(), hx(KM_K1_128), "rev3 deployed key is the KAT k1");
+        assert_eq!(p.xts_flash_key().unwrap(), hx(KM_K1_128));
+        assert_eq!(xts_drive(&mut p, 0x160000, &plain).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            KM_FE_KAT_CIPHER, "IDF v6.1 XTS-AES-128 KAT ciphertext via the rev3 KM key");
+    }
+
+    /// Burns one KEY block (storage reversed) through the PGM window.
+    fn burn_key(p: &mut Peripherals, blk_num: u32, keyfile: &[u8]) {
+        let storage: Vec<u8> = keyfile.iter().rev().copied().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.write32(EFUSE + 0x1d4, (blk_num << 2) | 2);
+    }
+
+    /// Burns RD_REPEAT_DATA1/2/3 (PGM_DATA2/3/4) via block 0, zeroing the
+    /// other window words first so no stale key word ORs into WR_DIS/DATA4.
+    fn burn_data_words(p: &mut Peripherals, data1: u32, data2: u32, data3: u32) {
+        for off in [0u32, 4, 20] { p.write32(EFUSE + off, 0); }
+        p.write32(EFUSE + 8, data1);
+        p.write32(EFUSE + 12, data2);
+        p.write32(EFUSE + 16, data3);
+        p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0
+    }
+
+    /// Rev3 `_H` extension (wafer (3,1)): KEY0 burned as combined purpose
+    /// 18 (low4=2 + _H0, ECDSA_KEY_P384_H per esp_efuse_chip.h:91) must not
+    /// alias to XTS_AES_256_KEY_1 — with KEY1=3 alone there is no direct
+    /// key (pre-fix decode returned the 64-byte pair), and once KEY2 is
+    /// burned as purpose 4 the FE sync selects KEY2, never the trap pair.
+    #[test]
+    fn rev3_h_bit_purpose18_does_not_alias_to_xts256() {
+        let mut p = Peripherals::new([0; 6], (3, 1));
+        assert!(p.keymgr.rev3, "wafer (3,1) selects rev3");
+        let (a, b, c): (Vec<u8>, Vec<u8>, Vec<u8>) = ((0..32).collect(), (32..64).collect(), (64..96).collect());
+        burn_key(&mut p, 4, &a); // KEY0
+        burn_key(&mut p, 5, &b); // KEY1
+        // DATA1: CNT=001, KP0 low=2, KP1 low=3. DATA3: _H0 (bit27).
+        burn_data_words(&mut p, (1 << 18) | (2 << 24) | (3 << 28), 0, 1 << 27);
+        assert_eq!(p.read32(EFUSE + 0x3c), 1 << 27, "_H0 burned in RD_REPEAT_DATA3");
+        assert_eq!(esp_periph::flash_encrypt::efuse_key_purpose_rev3(&p.efuse, &EFUSE_SEC_LAYOUT_4BIT, 0), 18,
+            "combined purpose 18 = low2 | _H<<4");
+        assert_eq!(esp_periph::flash_encrypt::efuse_key_purpose_rev3(&p.efuse, &EFUSE_SEC_LAYOUT_4BIT, 1), 3);
+        assert!(p.flash_encryption_enabled());
+        assert_eq!(p.xts_flash_key(), None, "purpose 18 + 3: no XTS pair under rev3 decode");
+        let plain: Vec<u8> = (1..=32).collect();
+        assert_eq!(xts_drive(&mut p, 0x160000, &plain), None, "FE sync refuses: trap key not used");
+        assert_eq!(p.read32(FLASH_SPI0 + 0x300), u32::from_le_bytes([1, 2, 3, 4]), "plaintext window unchanged");
+        // Burn KEY2 as genuine XTS_AES_128 (KP2 low=4, DATA2[3:0], _H2=0):
+        // FE sync must select KEY2 storage, not the KEY0+KEY1 trap pair.
+        burn_key(&mut p, 6, &c);
+        burn_data_words(&mut p, (1 << 18) | (2 << 24) | (3 << 28), 4, 1 << 27);
+        assert_eq!(esp_periph::flash_encrypt::efuse_key_purpose_rev3(&p.efuse, &EFUSE_SEC_LAYOUT_4BIT, 2), 4);
+        assert_eq!(p.xts_flash_key().unwrap(), c, "FE sync selects the purpose-4 slot");
+        let cipher = xts_drive(&mut p, 0x160000, &plain).expect("TRIGGER accepted under KEY2");
+        let mut round = cipher.clone();
+        esp_periph::xts_aes_crypt(&c, 0x160000, &mut round, false);
+        assert_eq!(round, plain, "ciphertext is under KEY2");
+        let mut trap = plain.clone();
+        let mut pair = a.clone();
+        pair.extend_from_slice(&b);
+        esp_periph::xts_aes_crypt(&pair, 0x160000, &mut trap, true);
+        assert_ne!(cipher, trap, "ciphertext is not under the aliased trap pair");
+    }
+
+    /// hw_ver1 (wafer (1,0)): the same physical image (DATA3 _H0 bit set)
+    /// is treated per the pre-existing rules — the 4-bit decode ignores
+    /// the _H word, purposes read 2/3, and the pair is selected exactly
+    /// as before this change.
+    #[test]
+    fn rev1_wafer_path_ignores_h_bits_legacy_pair_selected() {
+        let mut p = Peripherals::new([0; 6], (1, 0));
+        assert!(!p.keymgr.rev3, "wafer (1,0) selects hw_ver1");
+        let (a, b): (Vec<u8>, Vec<u8>) = ((0..32).collect(), (32..64).collect());
+        burn_key(&mut p, 4, &a);
+        burn_key(&mut p, 5, &b);
+        burn_data_words(&mut p, (1 << 18) | (2 << 24) | (3 << 28), 0, 1 << 27);
+        assert_eq!(esp_periph::efuse_key_purpose(&p.efuse, &EFUSE_SEC_LAYOUT_4BIT, 0), 2,
+            "legacy decode unchanged on the 4-bit path");
+        let mut pair = a.clone();
+        pair.extend_from_slice(&b);
+        assert_eq!(p.xts_flash_key().unwrap(), pair, "hw_ver1 selects the 2+3 pair per existing rules");
+        let plain: Vec<u8> = (1..=32).collect();
+        let cipher = xts_drive(&mut p, 0x160000, &plain).expect("TRIGGER accepted under the pair");
+        let mut round = cipher;
+        esp_periph::xts_aes_crypt(&pair, 0x160000, &mut round, false);
+        assert_eq!(round, plain, "decrypt under the pair round-trips");
     }
 }

@@ -354,8 +354,23 @@ impl ClassicGpio {
         for (pin, was) in old.into_iter().enumerate() {
             let now = self.driven(pin);
             if now != was {
-                self.gpio.changes.push((pin as u8, now.unwrap_or(false)));
-                self.change_cycles.push(self.now);
+                // Release (now=None) is not a LOW level change: the pad falls
+                // back to its input/pull resolution and boards learn of the
+                // release from the output-enable mask in gpio_output_at
+                // (esp_soc::board contract), which synthesizes the rising
+                // edge open-drain protocols read. Pushing (pin,false) here
+                // fabricated a zero-width-low pulse at every release from a
+                // low latch (1-Wire slots read lowUs=0, resets never fired).
+                // RMT-routed pins (signals 87..=94) are likewise excluded:
+                // their pad edges are delivered stamped by flush_rmt, and a
+                // second copy here carries only the stale last-store stamp.
+                let rmt_routed = matches!(self.gpio.func_out_sel[pin] & 0x1ff, 87..=94);
+                if let Some(level) = now {
+                    if !rmt_routed {
+                        self.gpio.changes.push((pin as u8, level));
+                        self.change_cycles.push(self.now);
+                    }
+                }
                 changed = true;
             }
         }
@@ -671,13 +686,20 @@ impl Device for ClassicUart {
 }
 
 // RTC_CNTL uses the classic register layout; the shared device owns watchdog state.
-pub struct ClassicRtc(pub RtcCntl);
+/// One-shot: a light-sleep wake fired (sleep.rs wake). The RTC wakeup
+/// hardware un-gates the cores from waiti independent of any CPU
+/// interrupt enable (the guest polls INT_RAW after waiti), so the Soc
+/// peripheral_event clears core `waiting` when this is set and a core
+/// is actually waiting. Kept here so the guest INT_CLR handler can
+/// retire it with the SLP_WAKEUP raw bit. Cell because
+/// peripheral_event receives the bus by reference.
+pub struct ClassicRtc(pub RtcCntl, pub std::cell::Cell<bool>);
 impl ClassicRtc {
     fn new() -> Self {
         let mut rtc = RtcCntl::with_wdt_base(0x8c);
         // IDF v5.5.4 rtc_cntl_reg.h:505-523: WAKEUP_ENA resets to 12.
         rtc.ram.write(0x34, 12 << 11);
-        Self(rtc)
+        Self(rtc, std::cell::Cell::new(false))
     }
     /// Synchronous RTC FAST CRC. IDF v5.5.4 esp_rom/esp32/include/esp32/rom/rtc.h:172-181
     /// defines word address and LEN+1 words. The hardware CRC parameters are undocumented:
@@ -748,6 +770,7 @@ impl Device for ClassicRtc {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
         if off == 0x48 {
             self.0.ram.write(0x44, self.0.ram.read(0x44) & !v);
+            if v & 1 != 0 { self.1.set(false); } // SLP_WAKEUP raw retired (see light_woke)
         } else if off == 0x38 {
             // WAKEUP_CAUSE[10:0] is read-only; EXT0 wake sets it in the bus.
             self.0.ram.write(0x34, (v & (0xfff << 11)) | (self.0.ram.read(0x34) & 0x7ff));
@@ -1240,10 +1263,15 @@ impl Device for ClassicEfuse {
 /// packets (no invented FIFO). HINF (0x3ff4b000) and SLCHOST (0x3ff55000) are mounted as
 /// aliases of this device (delta +0x1000/+0x2000 into `read`/`write`), so guest MMIO and host
 /// CMD52 access share one storage, as on silicon. SLCHOST status bits cover TOHOST, token
-/// edges, RX_SOF/EOF/START, TX_START, RX_UDF, TX_OVF and RX_NEW_PACKET; everything else in
-/// the block is shared storage. Deferred, named: SLCHOST prefetch FIFO words
-/// (PF_DATA/PF_VALID, read 0), RD_RETRY, APBWIN semantics, CIS tuples sourced from the guest's
-/// CIS_CONF registers, function-2 FIFO data, and infinite CMD53 block transfers.
+/// edges, RX_SOF/EOF/START, TX_START, RX_UDF, TX_OVF, RX_NEW_PACKET and RX_PF_VALID; the
+/// SLC0 prefetch peek (PF_VALID in TOKEN_RDATA, PF_DATA) mirrors the sending queue state
+/// without consuming it (CMD53/`fifo_pull` is the consuming path). Everything else in the
+/// block is shared storage. Deferred, named: PF_EOF nibble encoding and SLC1 PF (no ll or
+/// driver use in IDF v5.5.4 sources either), RD_RETRY latch trigger, APBWIN triggered
+/// window, serving guest CIS_CONF tuples at the function-0 CIS area (the CIS_CONF
+/// storage and its reset values are sourced; the tuple byte order/length is not),
+/// function-2 FIFO data (the protocol FIFO is function 1), and infinite CMD53 block
+/// transfers (block count 0).
 /// All other SLC registers are plain storage. IDF v5.5.4 soc/esp32/register/soc/sdio_slc_reg.h:
 /// CONF0 +0x0 (SLC0 TX/RX_RST bits 0/1 :192-203, SLC1 bits 16/17 :96-107), INT_RAW/ST/ENA/CLR
 /// +0x4..+0x20 (:205,369,533,697), links +0x3c..+0x48 (:1577-1679), INTVEC_TOHOST +0x4c
@@ -1342,9 +1370,23 @@ impl ClassicSlc {
     const HINT_RX_UDF: u32 = 1 << 16;
     const HINT_TX_OVF: u32 = 1 << 17;
     const HINT_RX_NEW_PACKET: u32 = 1 << 23;
+    // RX_PF_VALID (sdio_slc_host_reg.h:152-157 SLC0, :310-315 SLC1) and RD_RETRY
+    // (:116-121 SLC0, :274-279 SLC1) interrupt bits; only RX_PF_VALID is latched (send
+    // completion), RD_RETRY's trigger is unsourced (see `host_word`).
+    const HINT_RX_PF_VALID: u32 = 1 << 18;
+    // RD_RETRY interrupt bit (sdio_slc_host_reg.h:116-121 SLC0, :274-279 SLC1): layout,
+    // INT_CLR (:1382-1387) and INT_ENA (:1698-1703) are sourced and already work through
+    // the generic host_raw path, but nothing latches it — the retry trigger/count
+    // interaction is unsourced (see the item-2 test), so it stays deferred.
+    #[cfg(test)]
+    const HINT_RD_RETRY: u32 = 1 << 24;
     fn new() -> Self {
         let mut hinf_ram = RegRam::new();
         hinf_ram.write(0x1c, 1 << 17); // CFG_DATA7 SDIO_IOREADY0 resets to 1 (sdio_hinf_reg.h:124-129)
+        // CIS_CONF0..7 (HINF +0x20..+0x3c) reset to all-ones (sdio_hinf_reg.h:149-155
+        // CONF0, :205-211 CONF7): sourced guest storage; serving these words as CIS
+        // tuples at the function-0 CIS area stays deferred (see `cccr_read`).
+        for off in (0x20..0x40).step_by(4) { hinf_ram.write(off, u32::MAX); }
         Self {
             ram: RegRam::new(), running: [false; 4], int_raw: [0; 2], token: [0; 4], cur: [0; 4], last: [0; 4], kick: [false; 4], len: 0,
             host_out: Vec::new(), host_in: Vec::new(),
@@ -1561,7 +1603,11 @@ impl ClassicSlc {
     /// the guest driver writes 0x232 via `sdio_slave_ll_init_version`), 0x02 IO_ENABLE,
     /// 0x03 IO_READY, 0x04 INT_ENABLE, 0x05 INT_PENDING, 0x07 bus interface, 0x08 capability,
     /// 0x09-0x0B CIS pointer, 0x10/0x11 func0 block size, 0x13 high-speed, 0x110/0x210 func1/2
-    /// block sizes. Unlisted addresses read 0.
+    /// block sizes. Unlisted addresses read 0 — including the CIS area at SDIO_CIS_ADDR:
+    /// serving the guest's HINF CIS_CONF words (sdio_hinf_reg.h:149-211) there stays
+    /// deferred because no ll/driver code in IDF v5.5.4 defines the tuple byte
+    /// order/length mapping (the shared core's hardcoded tuples come from a C6 capture,
+    /// not from classic guest programming), so inventing a layout would be guessing.
     fn cccr_read(&self, addr: u32) -> u8 {
         match addr {
             0x00 => (self.cfg_data1 >> 12) as u8,
@@ -1608,16 +1654,55 @@ impl ClassicSlc {
             | ((self.ioe & 4 != 0 && self.cfg_data1 & (1 << 5) != 0) as u8) << 2
     }
 
+    /// The next sending-queue word at the CMD53 read cursor (`fifo_rd_off` into the oldest
+    /// `host_out` packet), zero-padded past a short tail; `None` when the queue is empty.
+    /// SLC0 prefetch peek only: PF_DATA (0x48, sdio_slc_host_reg.h:93-99) and the PF_VALID
+    /// bit 12 of TOKEN_RDATA (0x44, :80-85; struct slc0_token_rdata, sdio_slc_host_struct.h:
+    /// 63-73) expose this queue state like TOKEN_RDATA/PKT_LEN do, but reading PF does not
+    /// advance the cursor — no ll/driver consumption semantics exist in IDF v5.5.4 (no PF
+    /// helper in sdio_slave_ll.h or sdio_slave.c), and CMD53 `fifo_pull` is the consuming
+    /// path. PF_EOF bits 31:28 of TOKEN_RDATA (:68-73) read 0: the nibble encoding has no
+    /// sourced definition. SLC1 PF (0x4c, :101-107; its TOKEN_RDATA at 0xC4, :1265-1283)
+    /// reads 0: the single queue has no per-SLC split.
+    fn pf_word(&self) -> Option<u32> {
+        for (i, pkt) in self.host_out.iter().enumerate() {
+            let at = if i == 0 { self.fifo_rd_off } else { 0 };
+            if at < pkt.len() {
+                let take = (pkt.len() - at).min(4);
+                let mut w = 0u32;
+                for (j, &b) in pkt[at..at + take].iter().enumerate() { w |= (b as u32) << (8 * j); }
+                return Some(w);
+            }
+        }
+        None
+    }
+
     /// An SLCHOST register as both sides read it (sdio_slc_host_reg.h offsets; guest MMIO at
     /// 0x3ff55000 and host CMD52 function 1 share this). TOKEN_RDATA (0x44) = SLC0 token1<<16 |
-    /// token0; INT_RAW/ST (_0 0x50/0x58, _1 0x54/0x5c); PKT_LEN (0x60) = the guest's SLC0 length
-    /// (LEN_CHECK 31:20 reads 0, undocumented on the shared core too); CONF_W7's low byte is
-    /// the host's auto-clearing SLAVE_INT, masked on read; INT_CLR reads 0. Everything else
-    /// is shared storage (`host_ram`); PF_DATA (0x48/0x4c) reads 0 (prefetch deferred).
+    /// token0 | PF_VALID<<12 (prefetch peek, `pf_word`); INT_RAW/ST (_0 0x50/0x58, _1
+    /// 0x54/0x5c); PKT_LEN (0x60) = the guest's SLC0 length (LEN_CHECK 31:20 reads 0,
+    /// undocumented on the shared core too); CONF_W7's low byte is the host's auto-clearing
+    /// SLAVE_INT, masked on read; INT_CLR reads 0. Everything else is shared storage
+    /// (`host_ram`); PF_DATA SLC0 (0x48) is the `pf_word` peek, SLC1 PF (0x4c) reads 0.
+    /// RD_RETRY (bit 24 of INT_RAW/ST) never latches: only its layout/clear/enable are
+    /// sourced (sdio_slc_host_reg.h:116-121, :1382-1387, :1698-1703; struct rd_retry
+    /// fields, sdio_slc_host_struct.h:102/466). The thresholds are guest-side SLC storage
+    /// (sdio_slc_reg.h RX_DSCR_CONF +0x98: SLC0_RD_RETRY_THRESHOLD bits 15:5 :2146-2151,
+    /// SLC1 bits 31:21 :2110-2115; TX_DSCR_CONF +0xD8 WR_RETRY_THRESHOLD bits 10:0
+    /// :2310-2315), and no ll/driver code in IDF v5.5.4 reads or latches on them (the
+    /// shared core's stall-and-retry reading of underflow is likewise labelled guessed),
+    /// so the trigger stays deferred instead of inventing a count. APBWIN likewise:
+    /// WDATA (0x100, R/W :2663-2669), CONF (0x104: addr[27:0] :2684-2689, WR bit 28
+    /// :2678-2683, START bit 29 :2672-2677; struct apbwin_*, sdio_slc_host_struct.h:
+    /// 711-721) and RDATA (0x108, RO :2691-2697, reads 0 here) layouts are sourced, but
+    /// no APBWIN helper exists in sdio_slave_ll.h or the driver and no completion
+    /// signalling is documented, so START performs no access — WDATA/CONF are shared
+    /// storage only and the triggered window stays deferred.
     fn host_word(&self, off: u32) -> u32 {
         match off {
-            0x44 => (self.token[1] & 0xfff) << 16 | (self.token[0] & 0xfff),
-            0x48 | 0x4c => 0,
+            0x44 => (self.token[1] & 0xfff) << 16 | (self.token[0] & 0xfff) | (self.pf_word().is_some() as u32) << 12,
+            0x48 => self.pf_word().unwrap_or(0),
+            0x4c => 0,
             0x50 => self.host_raw[0],
             0x54 => self.host_raw[1],
             0x58 => self.host_raw[0] & self.host_ena[0],
@@ -1627,6 +1712,9 @@ impl ClassicSlc {
             0xd4 | 0xd8 => 0,
             0xdc => self.host_ena[0],
             0xe0 => self.host_ena[1],
+            // APBWIN_RDATA is RO (sdio_slc_host_reg.h:2691-2697) and reads 0: the APBWIN
+            // trigger semantics are unsourced (below), so no access ever fills it.
+            0x108 => 0,
             _ => self.host_ram.read(off),
         }
     }
@@ -1638,7 +1726,7 @@ impl ClassicSlc {
             0xd8 => self.host_raw[1] &= !v,
             0xdc => self.host_ena[0] = v,
             0xe0 => self.host_ena[1] = v,
-            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 => {} // host-read-only
+            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 | 0x108 => {} // host-read-only
             _ => self.host_ram.write(off, v),
         }
     }
@@ -1653,7 +1741,7 @@ impl ClassicSlc {
             0xd4 => self.host_raw[0] &= !bits,
             0xd8 => self.host_raw[1] &= !bits,
             0x8c if sh == 0 => self.int_raw[0] |= b as u32,
-            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 => {}
+            0x44 | 0x48 | 0x4c | 0x50 | 0x54 | 0x58 | 0x5c | 0x60 | 0x108 => {}
             0xdc => self.host_ena[0] = (self.host_ena[0] & !(0xff << sh)) | bits,
             0xe0 => self.host_ena[1] = (self.host_ena[1] & !(0xff << sh)) | bits,
             _ => { let w = self.host_ram.read(off); self.host_ram.write(off, (w & !(0xff << sh)) | bits); }
@@ -1849,7 +1937,11 @@ impl crate::bus::SocBus {
                 }
                 self.periph.slc.host_out.push(std::mem::take(&mut frame));
                 // Host-visible DMA progress (SLCHOST INT_RAW RX_SOF/RX_EOF/RX_START).
-                self.periph.slc.host_raw[slc] |= ClassicSlc::HINT_RX_SOF | ClassicSlc::HINT_RX_EOF | ClassicSlc::HINT_RX_START;
+                // SLC0 send completion also makes the prefetch word valid (RX_PF_VALID
+                // bit 18, sdio_slc_host_reg.h:152-157); latched like the other host bits,
+                // cleared via INT_CLR (0xd4).
+                self.periph.slc.host_raw[slc] |= ClassicSlc::HINT_RX_SOF | ClassicSlc::HINT_RX_EOF | ClassicSlc::HINT_RX_START
+                    | if slc == 0 { ClassicSlc::HINT_RX_PF_VALID } else { 0 };
                 let wrback = self.periph.slc.auto_wrback(slc);
                 for &(desc, w) in &segs { if wrback { self.dma_write_word(desc, w & !ClassicSlc::DESC_OWNER); } }
                 segs.clear();
@@ -1962,6 +2054,16 @@ pub struct Peripherals {
     pub spi_exec: bool,
     /// Either MCPWM group has its clock (DPORT PERIP_CLK_EN), so `tick` looks at them.
     mcpwm_on: bool,
+    /// Cached DPORT EMAC clock gate for the bus tick (the EMAC is boxed):
+    /// mirrors `emac.clock_enabled`, refreshed at its sole assignment (the
+    /// DPORT 0xcc/0xd0 write handler) and seeded true like `ClassicEmac::new`.
+    pub(crate) emac_clock_on: bool,
+    /// Cached `cpu_scale_half`/`apb_divider` results (both re-read RTC_CNTL
+    /// CLK_CONF +0x70 and DPORT CPUPERIOD_SEL +0x3c register RAM on every
+    /// tick/deadline query): refreshed at those writes, at construction, and
+    /// after a reboot restores the RTC RAM (`refresh_clock_caches`).
+    cpu_scale_cached: u64,
+    apb_divider_cached: u64,
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
@@ -2115,7 +2217,8 @@ impl Peripherals {
             timg: [ClassicTimer::new(0), ClassicTimer::new(1)],
             i2c: [esp_periph::i2c::I2c::new_classic(), esp_periph::i2c::I2c::new_classic()],
             misc: Misc::new(),
-            spi_exec: false, mcpwm_on: false,
+            spi_exec: false, mcpwm_on: false, emac_clock_on: true,
+            cpu_scale_cached: 12, apb_divider_cached: 6,
             clock: Self::new_clock(),
             apb_phase: 0,
             aes: ClassicAes::new(),
@@ -2130,6 +2233,7 @@ impl Peripherals {
             emac: Box::new(crate::eth::ClassicEmac::new()),
         };
         for uart in &mut p.uart { uart.write(0x20, 1 << 27); }
+        p.refresh_clock_caches();
         p.sync_crypto();
         p
     }
@@ -2296,9 +2400,14 @@ impl Peripherals {
             // DPORT_WIFI_CLK_EMAC_EN bit14 (dport_reg.h:1061) / DPORT_EMAC_RST bit7.
             self.emac.clock_enabled = self.dport.ram.read(0xcc) & (1 << 14) != 0
                 && self.dport.ram.read(0xd0) & (1 << 7) == 0;
+            self.emac_clock_on = self.emac.clock_enabled;
             self.refresh_optional(0x69);
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff56) { self.sync_rmt_outputs(); }
+        // RTC_CNTL CLK_CONF (0x3ff4_8070) selects the APB/CPU source and DPORT
+        // CPUPERIOD_SEL (0x3ff0_003c) the PLL divider: both clock caches read
+        // only these two words, so a write elsewhere cannot stale them.
+        if matches!(addr, 0x3ff4_8070 | 0x3ff0_003c) { self.refresh_clock_caches(); }
     }
     /// GPIO input edges reach the pulse counter; its interrupt is cached like any optional device's.
     #[cold]
@@ -2356,17 +2465,24 @@ impl Peripherals {
     /// uses LACT prescaler 20 there (40 on 80 MHz PLL APB).
     /// rtc_clk.c:391-404 also sets APB=CPU for RC_FAST. RC_FAST/APLL
     /// frequency remains approximated as XTAL (40 MHz); only PLL uses 80 MHz APB.
-    fn apb_divider(&self) -> u64 {
-        if (self.rtc.0.ram.read(0x70) >> 27) & 3 != 1 { 6 } else { 3 }
+    pub(crate) fn apb_divider(&self) -> u64 {
+        self.apb_divider_cached
+    }
+    /// Recompute the clock caches from the two source words (`refresh_clock_caches`
+    /// callers: CLK_CONF/CPUPERIOD_SEL writes, construction, reboot RTC-RAM restore).
+    pub(crate) fn refresh_clock_caches(&mut self) {
+        let src = (self.rtc.0.ram.read(0x70) >> 27) & 3;
+        self.apb_divider_cached = if src != 1 { 6 } else { 3 };
+        self.cpu_scale_cached = if src == 1 {
+            match self.dport.ram.read(0x3c) & 3 { 0 => 6, 1 => 3, 2 => 2, _ => 12 }
+        } else { 12 };
     }
     /// Half reference ticks per CPU clock. IDF v5.5.4 clk_tree_ll.h:543-626,
     /// dport_reg.h:154-174 and rtc_cntl_reg.h:863-881: XTAL=40 MHz;
     /// PLL CPUPERIOD_SEL 0/1/2 selects 80/160/240 MHz. Unsupported clock
     /// sources/reserved PLL selections use XTAL; APLL/RC/dividers are not modeled.
     pub(crate) fn cpu_scale_half(&self) -> u64 {
-        if (self.rtc.0.ram.read(0x70) >> 27) & 3 == 1 {
-            match self.dport.ram.read(0x3c) & 3 { 0 => 6, 1 => 3, 2 => 2, _ => 12 }
-        } else { 12 }
+        self.cpu_scale_cached
     }
     pub fn source_status(&self, core: usize) -> [u32; 3] {
         let all = Dispatch::source_status(self);
@@ -3258,6 +3374,183 @@ mod tests {
         let raw = b.read32(host + 0x50).unwrap();
         assert_ne!(raw & (1 << 15), 0, "TX_START after receive fill (raw {raw:#x})");
         assert_eq!(SlcHostPeer::read_guest(&mut b, rb0, 4), b"pong");
+    }
+
+    #[test]
+    fn sdio_peer_slchost_pf_prefetch_peek_follows_sending_queue() {
+        // Item 1: SLC0 PF_VALID (TOKEN_RDATA bit 12) + PF_DATA (0x48) peek the next
+        // sending-queue word at the CMD53 cursor without consuming it; RX_PF_VALID
+        // (INT_RAW bit 18) latches on send completion. PF_EOF reads 0 (encoding
+        // unsourced) and SLC1 PF (0x4c) reads 0 (single queue, no per-SLC split).
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        // Empty queue: invalid, zero data, no interrupt latched.
+        assert_eq!(b.read32(host + 0x44).unwrap() & (1 << 12), 0, "PF_VALID=0 with an empty queue");
+        assert_eq!(b.read32(host + 0x48).unwrap(), 0, "PF_DATA=0 with an empty queue");
+        assert_eq!(b.read32(host + 0x50).unwrap() & (1 << 18), 0, "RX_PF_VALID not latched");
+        // Guest writes to the RO prefetch registers are ignored.
+        b.write32(host + 0x48, u32::MAX).unwrap();
+        b.write32(host + 0x44, u32::MAX).unwrap();
+        assert_eq!(b.read32(host + 0x48).unwrap(), 0, "PF_DATA is RO");
+        // Guest sends "hello sdio!" (11 bytes) on the RX (send) link.
+        b.write32(base, 1 << 6).unwrap();
+        let (d0, buf0) = (0x3ffb_0000u32, 0x3ffb_1000);
+        SlcHostPeer::write_guest(&mut b, buf0, b"hello sdio!");
+        SlcHostPeer::desc(&mut b, d0, buf0, 0, 64, 11, true, true);
+        b.write32(base + 0x3c, (1 << 29) | (d0 & 0xf_ffff)).unwrap();
+        b.tick(64);
+        let hell = u32::from_le_bytes(*b"hell");
+        assert_ne!(b.read32(host + 0x44).unwrap() & (1 << 12), 0, "PF_VALID=1 after send");
+        assert_eq!(b.read32(host + 0x44).unwrap() >> 28, 0, "PF_EOF nibble reads 0 (encoding deferred)");
+        assert_eq!(b.read32(host + 0x48).unwrap(), hell, "PF_DATA is the next queue word");
+        assert_eq!(b.read32(host + 0x48).unwrap(), hell, "PF read is a peek: repeat read unchanged");
+        assert_eq!(b.read32(host + 0x4c).unwrap(), 0, "SLC1 PF reads 0");
+        assert_ne!(b.read32(host + 0x50).unwrap() & (1 << 18), 0, "RX_PF_VALID latched on send");
+        // The host sees the same word over CMD52 function 1 (bytes 0x48..0x4b).
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x48), Some(b'h'));
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x4b), Some(b'l'));
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x45), Some(0x10), "TOKEN_RDATA byte 1 carries PF_VALID (bit 12)");
+        // INT_ST follows FUNC1_INT_ENA bit 18 like the other host bits.
+        b.write32(host + 0xdc, 1 << 18).unwrap();
+        assert_ne!(b.read32(host + 0x58).unwrap() & (1 << 18), 0, "RX_PF_VALID in INT_ST when enabled");
+        b.write32(host + 0xd4, 1 << 18).unwrap(); // INT_CLR
+        assert_eq!(b.read32(host + 0x50).unwrap() & (1 << 18), 0, "INT_CLR clears RX_PF_VALID");
+        assert_ne!(b.read32(host + 0x44).unwrap() & (1 << 12), 0, "queue still valid after the latch clears");
+        // CMD53 consumption advances the peek: 5 bytes read, PF shows the next word.
+        let arg = sdio_cmd53_arg(false, 1, false, true, ClassicSlc::SDIO_FIFO_END - 11, 11);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut head = [0u8; 5];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut head), 5);
+        assert_eq!(&head, b"hello");
+        assert_eq!(b.read32(host + 0x48).unwrap(), u32::from_le_bytes(*b" sdi"), "PF follows the CMD53 cursor");
+        let mut rest = [0u8; 6];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut rest), 6);
+        assert_eq!(&rest, b" sdio!");
+        assert_eq!(b.read32(host + 0x44).unwrap() & (1 << 12), 0, "PF_VALID=0 once the packet is consumed");
+        assert_eq!(b.read32(host + 0x48).unwrap(), 0);
+        // Short tail: a 2-byte packet zero-pads the PF word.
+        let (d1, buf1) = (0x3ffb_0010u32, 0x3ffb_1100);
+        SlcHostPeer::write_guest(&mut b, buf1, b"ab");
+        SlcHostPeer::desc(&mut b, d1, buf1, 0, 64, 2, true, true);
+        b.write32(base + 0x3c, (1 << 29) | (d1 & 0xf_ffff)).unwrap();
+        b.tick(64);
+        assert_eq!(b.read32(host + 0x48).unwrap(), u32::from_le_bytes([b'a', b'b', 0, 0]), "short packet zero-pads PF_DATA");
+        assert_ne!(b.read32(host + 0x44).unwrap() & (1 << 12), 0, "PF_VALID for the short packet");
+    }
+
+    #[test]
+    fn sdio_peer_slchost_rd_retry_deferred_trigger_and_threshold_storage() {
+        // Item 2 (BLOCKED trigger): RD_RETRY's layout/clear/enable are sourced and work
+        // through the generic host_raw path, but no IDF v5.5.4 ll/driver code defines
+        // what latches it (thresholds are guest-side SLC registers, sdio_slc_reg.h
+        // +0x98/+0xd8 below). Pinned current behaviour: a CMD53 FIFO underflow latches
+        // RX_UDF only — never RD_RETRY — even with the RD_RETRY enable bit set, and
+        // INT_CLR of bit 24 is a harmless no-op. The threshold words themselves are
+        // plain guest storage either side can write/read.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let base = 0x3ff5_8000u32;
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        // Guest threshold storage: RX_DSCR_CONF (SLC+0x98) carries SLC0_RD_RETRY_
+        // THRESHOLD bits 15:5 and SLC1 bits 31:21; TX_DSCR_CONF (+0xd8) WR bits 10:0.
+        let rx_conf = (0x55u32 << 5) | (0x2a << 21);
+        b.write32(base + 0x98, rx_conf).unwrap();
+        b.write32(base + 0xd8, 0x123).unwrap();
+        assert_eq!(b.read32(base + 0x98).unwrap(), rx_conf, "RD_RETRY threshold fields are guest storage");
+        assert_eq!(b.read32(base + 0xd8).unwrap(), 0x123, "WR_RETRY_THRESHOLD is guest storage");
+        // Enable RD_RETRY + RX_UDF host interrupts, then underflow the sending FIFO.
+        assert_eq!(sdio_cmd52_write(&mut b, 0, 0x04, 0x03).map(|r| r as u8), Some(0x03), "CCCR IEN master+fn1");
+        b.write32(host + 0xdc, ClassicSlc::HINT_RD_RETRY | ClassicSlc::HINT_RX_UDF).unwrap();
+        let arg = sdio_cmd53_arg(false, 1, false, true, ClassicSlc::SDIO_FIFO_END - 4, 4);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut z = [0xffu8; 4];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut z), 4);
+        assert_eq!(z, [0; 4], "underflow zero-fill (existing semantics)");
+        let raw = b.read32(host + 0x50).unwrap();
+        assert_ne!(raw & ClassicSlc::HINT_RX_UDF, 0, "RX_UDF latched on underflow");
+        assert_eq!(raw & ClassicSlc::HINT_RD_RETRY, 0, "RD_RETRY never latches: trigger unsourced/deferred");
+        assert_eq!(b.read32(host + 0x58).unwrap() & ClassicSlc::HINT_RD_RETRY, 0, "not in INT_ST either");
+        assert!(b.periph.slc.sdio_host_interrupt(), "RX_UDF still asserts DAT1 through FUNC1_INT_ENA");
+        // Clear semantics already sourced/generic: INT_CLR bit 24 clears (nothing) and
+        // leaves the other latched bits untouched.
+        b.write32(host + 0xd4, ClassicSlc::HINT_RD_RETRY).unwrap();
+        assert_ne!(b.read32(host + 0x50).unwrap() & ClassicSlc::HINT_RX_UDF, 0, "RD_RETRY clear does not disturb RX_UDF");
+    }
+
+    #[test]
+    fn sdio_peer_slchost_apbwin_registers_storage_only_trigger_deferred() {
+        // Item 3 (BLOCKED trigger): APBWIN WDATA/CONF/RDATA layouts are sourced
+        // (sdio_slc_host_reg.h:2663-2697) but no ll/driver/host code in IDF v5.5.4
+        // defines the triggered access (address base, width, START self-clear,
+        // completion), so WDATA/CONF stay shared storage, RDATA is RO reading 0,
+        // and START performs no access. Pinned: an overflowing CONF write does
+        // not disturb a guest register, from either side.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let host = 0x3ff5_5000u32;
+        sdio_handshake(&mut b);
+        b.write32(host + 0x6c, 0x1122_3344).unwrap(); // CONF_W0 witness word
+        // Guest stages a "write 0xdeadbeef to CONF_W0" APBWIN window and starts it.
+        b.write32(host + 0x100, 0xdead_beef).unwrap();
+        b.write32(host + 0x104, (1 << 29) | (1 << 28) | 0x6c).unwrap();
+        assert_eq!(b.read32(host + 0x6c).unwrap(), 0x1122_3344, "APBWIN START performed no access (deferred)");
+        assert_eq!(b.read32(host + 0x108).unwrap(), 0, "APBWIN_RDATA reads 0");
+        // WDATA/CONF are one storage shared with the host (CMD52 function-1 bytes).
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x104), Some(0x6c), "host reads APBWIN_ADDR byte");
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x107), Some(0x30), "host reads START|WR bits");
+        assert_eq!(sdio_cmd52_read(&mut b, 1, 0x100), Some(0xef), "host reads APBWIN_WDATA byte");
+        // RDATA ignores writes from both sides (RO, sdio_slc_host_reg.h:2692).
+        b.write32(host + 0x108, u32::MAX).unwrap();
+        assert_eq!(sdio_cmd52_write(&mut b, 1, 0x108, 0xff).map(|r| r as u8), Some(0xff));
+        let arg = sdio_cmd53_arg(true, 1, false, true, 0x108, 4);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        assert_eq!(b.periph.slc.sdio_cmd53_write(&[0xaa; 4]), 4);
+        assert_eq!(b.read32(host + 0x108).unwrap(), 0, "APBWIN_RDATA stays 0 through CMD52/CMD53 writes");
+    }
+
+    #[test]
+    fn sdio_peer_slchost_cis_conf_reset_storage_tuples_deferred() {
+        // Item 4 (BLOCKED serving): HINF CIS_CONF0..7 (+0x20..+0x3c) reset values are
+        // sourced all-ones (sdio_hinf_reg.h:149-155, :205-211) and the words are guest
+        // storage, but no ll/driver code defines how they map to CIS tuples at the
+        // function-0 CIS area, so the host still reads 0 there while the CCCR CIS
+        // pointer keeps reporting SDIO_CIS_ADDR. Function-2 FIFO data and infinite
+        // CMD53 block transfers likewise stay deferred (protocol FIFO is function 1);
+        // both are pinned below.
+        use crate::bus::SocBus;
+        use xtensa_lx7::bus::Bus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        let hinf = 0x3ff4_b000u32;
+        sdio_handshake(&mut b);
+        for off in (0x20..0x40).step_by(4) {
+            assert_eq!(b.read32(hinf + off).unwrap(), u32::MAX, "CIS_CONF at +{off:#x} resets all-ones");
+        }
+        // Guest programs a tuple-shaped word; storage reads it back...
+        b.write32(hinf + 0x20, u32::from_le_bytes([0x01, 0x03, 0xd9, 0x01])).unwrap();
+        assert_eq!(b.read32(hinf + 0x20).unwrap(), u32::from_le_bytes([0x01, 0x03, 0xd9, 0x01]));
+        // ...but the host CIS area still reads 0 (serving deferred), pointer intact.
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x09), Some(0x00), "CIS pointer byte 0");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, 0x0a), Some(0x10), "CIS pointer byte 1 (0x1000)");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, ClassicSlc::SDIO_CIS_ADDR), Some(0), "CIS tuple byte 0 not served");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, ClassicSlc::SDIO_CIS_ADDR + 1), Some(0), "CIS tuple byte 1 not served");
+        // Function 2 has no FIFO model: CMD52/CMD53 register reads return 0.
+        assert_eq!(sdio_cmd52_read(&mut b, 2, 0x00), Some(0), "func2 register reads 0");
+        let arg = sdio_cmd53_arg(false, 2, false, true, 0, 4);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut fb = [0xffu8; 4];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut fb), 4);
+        assert_eq!(fb, [0; 4], "func2 CMD53 reads zero-fill (no FIFO data model)");
+        // Infinite block transfers (block count 0) are RANGE-refused, not modelled.
+        let arg = sdio_cmd53_arg(false, 1, true, true, ClassicSlc::SDIO_FIFO_END - 4, 0);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_CMD | ClassicSlc::R5_RANGE), "block count 0 = infinite: deferred");
+        assert!(!b.periph.slc.sdio_cmd53_active());
     }
 
     #[test]

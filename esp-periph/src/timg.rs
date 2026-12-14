@@ -14,11 +14,17 @@ pub struct TimerGroup {
     pub t: [Timer; 2],
     pub int_raw: u32, pub int_ena: u32,
     /// A watchdog reset stage (action 2 gated by the CPU-reset-en bits, or 3) expired. Like
-    /// `RtcCntl::sw_reset` and the S31 Mwdt's `reset`, this is the model's request; the SoCs
-    /// sharing this model do not poll it yet, so a reset stage stops the counter (until fed)
-    /// instead of rebooting the chip. The interrupt stage needs no such path.
+    /// `RtcCntl::sw_reset` and the S31 Mwdt's `reset`, this is the model's request; SoCs poll
+    /// it in their bus tick to reboot (classic ESP32 does; the interrupt stage needs no path).
     pub wdt_reset: bool,
+    /// The WDTCONFIG0 stage action that requested the reset (2 = reset CPU, 3 = reset
+    /// system), so the polling SoC can pick the matching reset cause. 0 while none fired.
+    pub wdt_reset_action: u32,
     wdt_int_bit: u32, wdt_cfg0: u32, wdt_cfg1: u32, wdt_hold: [u32; 4], wdt_wkey: u32,
+    /// Cached `(timers mask | wdt bit)` for `irq_sources`, computed once at
+    /// construction (both inputs are constructor-fixed): the dispatcher's
+    /// before/after source compare reaches here every tick.
+    irq_mask: u32,
     wdt_stage: usize, wdt_elapsed: u64, wdt_frac: u64,
 }
 #[derive(Default, Clone, Copy)]
@@ -141,22 +147,45 @@ impl TimerGroup {
     /// bit 1 does not exist, so a single-timer group here is built with bit 2.
     pub fn with_timers_per_group(bit: u32, timers_per_group: u8) -> Self {
         let t = Timer { config: 0x6000_2000, ..Timer::default() };
-        TimerGroup { ram: RegRam::new(), timers_per_group: if timers_per_group == 1 { 1 } else { 2 }, t: [t; 2], int_raw: 0, int_ena: 0, wdt_reset: false,
-                     wdt_int_bit: if bit == 1 { 1 } else { 2 }, wdt_cfg0: 0x4c000, wdt_cfg1: 1 << 16,
+        let timers = if timers_per_group == 1 { 1 } else { 2 };
+        let wdt_bit = if bit == 1 { 1 } else { 2 };
+        TimerGroup { ram: RegRam::new(), timers_per_group: timers, t: [t; 2], int_raw: 0, int_ena: 0, wdt_reset: false, wdt_reset_action: 0,
+                     wdt_int_bit: wdt_bit, irq_mask: ((1 << timers) - 1) | (1 << wdt_bit), wdt_cfg0: 0x4c000, wdt_cfg1: 1 << 16,
                      wdt_hold: [26_000_000, 134_217_727, 1_048_575, 1_048_575], wdt_wkey: 0,
                      wdt_stage: 0, wdt_elapsed: 0, wdt_frac: 0 }
     }
     fn wdt_counter_reset(&mut self) { self.wdt_stage = 0; self.wdt_elapsed = 0; self.wdt_frac = 0; }
     /// WDTFEED: restart the stage ladder (the raw bits stay until INT_CLR, as the handler's
     /// feed-then-clear sequence in `wdt_hal_handle_intr` expects).
-    fn wdt_feed(&mut self) { self.wdt_counter_reset(); self.wdt_reset = false; }
+    fn wdt_feed(&mut self) { self.wdt_counter_reset(); self.wdt_reset = false; self.wdt_reset_action = 0; }
+    #[inline(always)]
     fn wdt_prescale(&self) -> u64 { ((self.wdt_cfg1 >> 16) & 0xffff).max(1) as u64 }
+    #[inline(always)]
     pub fn tick_wdt(&mut self, apb_ticks: u64) {
         if self.wdt_cfg0 >> 31 == 0 || self.wdt_reset || self.wdt_stage >= 4 { return; }
         let prescale = self.wdt_prescale();
         self.wdt_frac = self.wdt_frac.saturating_add(apb_ticks);
-        let steps = self.wdt_frac / prescale;
-        self.wdt_frac %= prescale;
+        // Prescale 1 (the reset/feed value of WDTCONFIG1) needs no divide pair: the
+        // quotient is the whole accumulator and the remainder modulo 1 is 0. The
+        // general path pays a u64 divide+modulo on every APB tick (~150M calls in
+        // the C3 hello across both groups; tick_wdt was 6.0% of sampled host time
+        // in the base binary and 9.8% in the current-tip binary).
+        let steps = if prescale == 1 {
+            let steps = self.wdt_frac;
+            self.wdt_frac = 0;
+            steps
+        } else if self.wdt_frac < prescale {
+            // Below one prescaled step a tick round owes the watchdog nothing: the
+            // divide would yield 0 and keep the remainder, so compare instead. (The
+            // hello's armed prescaler is > 1, and a 64-cycle round delivers 32 APB
+            // ticks, so most rounds land here; the divide line still showed in the
+            // post-fast-path profile.)
+            0
+        } else {
+            let steps = self.wdt_frac / prescale;
+            self.wdt_frac %= prescale;
+            steps
+        };
         self.wdt_elapsed = self.wdt_elapsed.saturating_add(steps);
         // Each stage's hold is the duration it lasts (the S31 Mwdt's ladder), so a stage
         // interrupt the handler feeds restarts at stage 0 while an unhandled one walks on.
@@ -166,8 +195,8 @@ impl TimerGroup {
             self.wdt_stage += 1;
             match (self.wdt_cfg0 >> (29 - 2 * stage as u32)) & 3 {
                 1 => self.int_raw |= 1 << self.wdt_int_bit,
-                2 => if self.wdt_cfg0 & (3 << 12) != 0 { self.wdt_reset = true; }   // APPCPU/PROCPU_RESET_EN
-                3 => self.wdt_reset = true,
+                2 if self.wdt_cfg0 & (3 << 12) != 0 => { self.wdt_reset = true; self.wdt_reset_action = 2; }   // APPCPU/PROCPU_RESET_EN
+                3 => { self.wdt_reset = true; self.wdt_reset_action = 3; }
                 _ => {}
             }
             if self.wdt_reset { break; }
@@ -175,14 +204,23 @@ impl TimerGroup {
     }
     pub fn wdt_config0(&self) -> u32 { self.wdt_cfg0 }
     /// APB ticks to the current stage boundary, for `next_deadline` and the classic adapter.
+    #[inline(always)]
     pub fn wdt_deadline(&self) -> Option<u64> {
         if self.wdt_cfg0 >> 31 == 0 || self.wdt_reset || self.wdt_stage >= 4 { return None; }
         let remain = (self.wdt_hold[self.wdt_stage] as u64).saturating_sub(self.wdt_elapsed);
         Some(remain.saturating_mul(self.wdt_prescale()).saturating_sub(self.wdt_frac))
     }
+    #[inline(always)]
     pub fn tick(&mut self, apb_ticks: u64) {
-        for i in 0..self.timers_per_group as usize {
-            self.t[i].step(apb_ticks, (1 << 54) - 1, || self.int_raw |= 1 << i);
+        // Const-indexed steps (the dynamic range/slice forms de-inlined this
+        // into per-tick outlined calls in the dispatcher): 1-timer groups skip T1.
+        let int_raw = &mut self.int_raw;
+        match self.timers_per_group {
+            1 => self.t[0].step(apb_ticks, (1 << 54) - 1, || *int_raw |= 1),
+            _ => {
+                self.t[0].step(apb_ticks, (1 << 54) - 1, || *int_raw |= 1);
+                self.t[1].step(apb_ticks, (1 << 54) - 1, || *int_raw |= 1 << 1);
+            }
         }
         self.tick_wdt(apb_ticks);
     }
@@ -227,14 +265,17 @@ impl Default for TimerGroup { fn default() -> Self { Self::new() } }
 impl Device for TimerGroup {
     fn read(&mut self, off: u32) -> u32 { TimerGroup::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { TimerGroup::write(self, off, v); WriteEffect::NONE }
-    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & (((1u32 << self.timers_per_group) - 1) | (1 << self.wdt_int_bit))) as u64 }
+    fn irq_sources(&self) -> u64 { (self.int_raw & self.int_ena & self.irq_mask) as u64 }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Apb) }
+    #[inline(always)]
     fn tick(&mut self, apb_ticks: u64) { TimerGroup::tick(self, apb_ticks) }
     /// APB ticks until the earliest armed alarm or watchdog stage boundary.
     fn has_deadline(&self) -> bool { true }
+    #[inline(always)]
     fn next_deadline(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for t in self.t.iter().take(self.timers_per_group as usize) {
+        for (i, t) in self.t.iter().enumerate() {
+            if i >= self.timers_per_group as usize { break; }
             let Some((steps, div)) = t.alarm_gap() else { continue };
             let apb = (steps * div).saturating_sub(t.prescale_acc);
             best = Some(best.map_or(apb, |b| b.min(apb)));

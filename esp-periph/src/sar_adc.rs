@@ -114,11 +114,20 @@ pub struct SarAdc {
     fifo_len: u8,
     digi_done: bool,
     digi_overflow: bool,
+    /// Cached `digi_on()` for the dispatcher's per-round clock check; refreshed at
+    /// every write to CTRL/CTRL2 and at the meas-limit TIMER_EN self-clear (the only
+    /// writers of those registers), so the idle ADC costs one field load per check.
+    digi_on_cached: bool,
+    /// Cached INT_ENA register for `irq_sources`: the matrix refresh reaches here
+    /// every round (~75M calls in the C3/C6 hello), and a RegRam read per call
+    /// cost more than the compare itself. Only the generic write arm reaches
+    /// INT_ENA (0x40, or 0x5c on the S3); refreshed there.
+    int_ena_cached: u32,
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
         Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, ram: RegRam::new(), raw: 0,
-               patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false }
+               patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, digi_on_cached: false, int_ena_cached: 0 }
     }
     /// The S3 APB SARADC: separate pattern tables and data-status registers per unit and
     /// no ONETIME_SAMPLE register (one-shot runs through RTC SENS on that chip).
@@ -245,6 +254,7 @@ impl SarAdc {
         if ctrl2 & 1 != 0 && max_meas != 0 && self.meas >= max_meas {
             // MEAS_NUM_LIMIT (reg.h:95-100): conversions stop, done raises.
             self.ram.write(0x04, ctrl2 & !(1 << 24));
+            self.digi_on_cached = self.digi_on();
             self.digi_done = true;
             self.acc = 0;
         }
@@ -255,7 +265,7 @@ impl SarAdc {
 impl Device for SarAdc {
     /// APB ticks only while DIGI runs, so an idle ADC costs the dispatcher's clock
     /// check and nothing else (no deadline: conversions land on ordinary flushes).
-    fn clock(&self) -> Option<ClockDomain> { if self.digi_on() { Some(ClockDomain::Apb) } else { None } }
+    fn clock(&self) -> Option<ClockDomain> { if self.digi_on_cached { Some(ClockDomain::Apb) } else { None } }
     fn tick(&mut self, ticks: u64) {
         if !self.digi_on() { return; }
         self.acc = self.acc.saturating_add(ticks);
@@ -269,7 +279,7 @@ impl Device for SarAdc {
         }
         if self.acc >= interval { self.acc = 0; self.digi_overflow = true; } // shed backlog, never spin
     }
-    fn irq_sources(&self) -> u64 { u64::from(self.raw & self.ram.read(self.int_ena_off()) != 0) }
+    fn irq_sources(&self) -> u64 { u64::from(self.raw & self.int_ena_cached != 0) }
     fn read(&mut self, off: u32) -> u32 {
         if off == self.int_raw_off() { self.raw }
         else if off == self.int_st_off() { self.raw & self.ram.read(self.int_ena_off()) }
@@ -308,12 +318,14 @@ impl Device for SarAdc {
                     self.fifo_clear(); self.digi_done = false; self.digi_overflow = false;
                 }
                 if was && !self.digi_on() { self.digi_stop(); }
+                self.digi_on_cached = self.digi_on();
             }
             // DIGI CTRL2 (0x04): TIMER_EN falling is a stop (clears done/overflow).
             0x04 => {
                 let was = self.digi_on();
                 self.ram.write(0x04, value);
                 if was && !self.digi_on() { self.digi_stop(); }
+                self.digi_on_cached = self.digi_on();
             }
             // DMA_CONF: APB_ADC_RESET_FSM (esp32c3 reg.h:504-508) drops queued words.
             x if x == self.dma_conf_off() => {
@@ -326,6 +338,8 @@ impl Device for SarAdc {
                 if value & 0xc000_0000 != 0 { self.digi_done = false; }
             }
             x if x == self.data_off(0) || x == self.data_off(1) || x == self.int_raw_off() || x == self.int_st_off() => {}
+            // INT_ENA: the only arm that reaches it; keep the irq_sources cache in step.
+            x if x == self.int_ena_off() => { self.ram.write(off, value); self.int_ena_cached = value; }
             _ => self.ram.write(off, value),
         }
         WriteEffect::NONE

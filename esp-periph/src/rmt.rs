@@ -86,7 +86,7 @@ impl Rmt {
     pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), rx: Default::default(), rx_levels: [None; 4], mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0, rx_count: 0 } }
     pub fn is_running(&self) -> bool { self.running != 0 }
     /// Any RX channel enabled (its bit shares the TX `running` mask at bit 4+n).
-    pub fn rx_active(&self) -> bool { self.rx.iter().any(|c| c.running) }
+    pub fn rx_active(&self) -> bool { self.running & 0xf0 != 0 }
     /// Feed the current routed-pin level per RX channel (index 0 = hardware channel 4).
     /// SoC buses call this before `tick`; model tests may use `tick_with_rx_levels`.
     pub fn set_rx_levels(&mut self, levels: [Option<bool>; 4]) { self.rx_levels = levels; }
@@ -171,7 +171,9 @@ impl Rmt {
     }
     fn tick_all<const DMA: bool>(&mut self, cycles: u64) {
         self.tick_tx::<DMA>(cycles);
-        self.tick_rx(cycles);
+        // Zero-cost while no RX channel runs (the mask's RX bits, set/cleared with
+        // `rx[].running` on start/stop/finish): the bus tick reaches here every round.
+        if self.running & 0xf0 != 0 { self.tick_rx(cycles); }
     }
     /// Sample RX pins: the level held over this call is one snapshot, so at most one
     /// edge per channel is seen and whole RMT ticks are added in bulk — O(channels)

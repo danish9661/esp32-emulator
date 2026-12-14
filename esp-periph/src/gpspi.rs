@@ -18,6 +18,49 @@ macro_rules! fill_spi_w {
     }};
 }
 
+/// One phase segment of a pin-level HD lane frame (see `GpSpi::slave_host_transfer_hd_lanes`):
+/// `clocks` wire clocks on `lanes` data lines (1, 2 or 4), packed MSB-first clock-major into
+/// `bytes`: packed bit `p` (bit 0 = the MSB of `bytes[0]`) is lane `p % lanes` of clock
+/// `p / lanes`, lane 0 (IO0) carrying the earliest (most significant) bit of each clock group —
+/// a QIO data clock is one nibble with IO0 in its MSB, a DIO clock one bit pair with IO0 first.
+/// `bytes` must hold at least `ceil(clocks * lanes / 8)` entries; bits past `clocks * lanes` in
+/// the final byte are segment-local padding and are ignored.
+#[derive(Clone, Copy)]
+pub struct HdLaneSegment<'a> { pub lanes: u8, pub clocks: u32, pub bytes: &'a [u8] }
+
+/// A pin-level GP-SPI slave-HD CS frame as a host pin capture sees it: the command, address and
+/// data phases, each tagged with its own lane count (the line mode in the command byte fixes
+/// the address/data counts; the command phase is always 1-line). The dummy phase carries no
+/// bits on either side (`spi_ll_get_slave_hd_dummy_bits`, IDF v5.5.4
+/// hal/esp32s3/include/hal/spi_ll.h:1638-1641), so it has no segment: its length is derived
+/// from the guest config exactly as on the logical seam.
+#[derive(Clone, Copy)]
+pub struct HdLaneFrame<'a> { pub cmd: HdLaneSegment<'a>, pub addr: HdLaneSegment<'a>, pub data: HdLaneSegment<'a> }
+
+/// MSB-first bit field at `off` in `bytes` (callers bounds-check against the supplied frame,
+/// so a guest-programmed bitlen can only ever read inside it).
+fn hd_field(bytes: &[u8], off: usize, bits: usize) -> u32 {
+    let mut v = 0u32;
+    for i in 0..bits { v = (v << 1) | u32::from((bytes[(off + i) / 8] >> (7 - (off + i) % 8)) & 1); }
+    v
+}
+/// The first `nbytes` MSB-first bytes at `off` in `bytes`.
+fn hd_take_bytes(bytes: &[u8], off: usize, nbytes: usize) -> Vec<u8> {
+    (0..nbytes).map(|i| hd_field(bytes, off + 8 * i, 8) as u8).collect()
+}
+/// Pack logical MSB-first bytes into a lane segment of `clocks` clocks on `data_lines` lines:
+/// bit `p` of the segment is logical bit `p` (lane `p % data_lines`, clock-major as in
+/// `HdLaneSegment`), zero past the logical bytes. The result is exactly
+/// `ceil(clocks * data_lines / 8)` bytes.
+fn hd_pack_lanes(logical: &[u8], data_lines: u8, clocks: u32) -> Vec<u8> {
+    let total_bits = clocks as usize * usize::from(data_lines);
+    let mut out = vec![0u8; total_bits.div_ceil(8)];
+    for p in 0..total_bits.min(logical.len() * 8) {
+        if (logical[p / 8] >> (7 - p % 8)) & 1 == 1 { out[p / 8] |= 1 << (7 - p % 8); }
+    }
+    out
+}
+
 /// One complete transfer waiting for the board attached to a GP-SPI host.
 pub struct GpSpiTransfer {
     pub tx: Vec<u8>,
@@ -41,6 +84,12 @@ pub struct GpSpi { pub regs: RegRam, pub w: [u32; 16], pub int_raw: u32, pub int
                    slave_dma_preset: Vec<u8>, slave_dma_prepared: bool,
                    /// MOSI of a slave-DMA frame awaiting the bus GDMA IN scatter.
                    slave_dma_rx: Option<Vec<u8>>,
+                   /// Cached `slave_dma_active()` + DMA_TX_ENA for the buses' per-tick
+                   /// `slave_dma_busy` gate: refreshed at the end of `write` (every
+                   /// register write) and after a host frame consumes the USR arm —
+                   /// the only mutations of their inputs (DMA_CONF/SLAVE_MODE/USER
+                   /// registers and `slave_armed`).
+                   slave_dma_active_cached: bool, dma_tx_ena_cached: bool,
                    /// MISO bytes of a finished transfer with DMA_RX_ENA, `rx_len` of them (absent input
                    /// reads as ones, as in W0..W15): the bus scatters them through GDMA.
                    pub dma_rx: Option<Vec<u8>>,
@@ -52,7 +101,7 @@ pub struct GpSpi { pub regs: RegRam, pub w: [u32; 16], pub int_raw: u32, pub int
 impl Default for GpSpi { fn default() -> Self { Self::new() } }
 
 impl GpSpi {
-    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, slave_armed: false, slave_dma_preset: Vec::new(), slave_dma_prepared: false, slave_dma_rx: None, dma_rx: None, dma_rx_divert: false, int_raw_writable: false } }
+    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, slave_armed: false, slave_dma_preset: Vec::new(), slave_dma_prepared: false, slave_dma_rx: None, slave_dma_active_cached: false, dma_tx_ena_cached: false, dma_rx: None, dma_rx_divert: false, int_raw_writable: false } }
     /// The same block as GP-SPI `host` (2 or 3), for its log lines.
     pub fn with_host(host: u8) -> Self { GpSpi { host, ..Self::new() } }
     /// The bus collects DMA-received MISO (`dma_rx`) instead of W0..W15 (see `dma_rx_divert`).
@@ -95,6 +144,7 @@ impl GpSpi {
             0x98..=0xd4 => self.w[((off - 0x98) / 4) as usize] = v,
             _ => self.regs.write(off, v),
         }
+        self.refresh_slave_dma_cache();
     }
     fn transfer(&mut self) {
         let user = self.regs.read(0x10); let user1 = self.regs.read(0x14); let user2 = self.regs.read(0x18);
@@ -274,12 +324,21 @@ impl GpSpi {
         let dma = self.regs.read(0x30);
         self.slave_mode() && (self.slave_armed || self.slave_hd_mode()) && dma & ((1 << 28) | (1 << 27)) != 0
     }
+    /// Refresh the cached slave-DMA gate bits from the live registers/arm state.
+    fn refresh_slave_dma_cache(&mut self) {
+        self.slave_dma_active_cached = self.slave_dma_active();
+        self.dma_tx_ena_cached = self.regs.read(0x30) & (1 << 28) != 0;
+    }
     /// The bus must stage the OUT preset for this armed frame (DMA_TX_ENA, not yet staged).
     pub fn slave_dma_prepare_needed(&self) -> bool {
         self.slave_dma_active() && self.regs.read(0x30) & (1 << 28) != 0 && !self.slave_dma_prepared
     }
     /// Bus work pending: an OUT preset to stage or staged MOSI to scatter.
-    pub fn slave_dma_busy(&self) -> bool { self.slave_dma_rx.is_some() || self.slave_dma_prepare_needed() }
+    /// The cached gate bits keep the per-tick poll to field loads; they are
+    /// refreshed on every register write and arm consumption (see the fields).
+    pub fn slave_dma_busy(&self) -> bool {
+        self.slave_dma_rx.is_some() || (self.slave_dma_active_cached && self.dma_tx_ena_cached && !self.slave_dma_prepared)
+    }
     /// Bus hook: hand the gathered OUT preset to the model (seam choice: the shared model
     /// has no guest-memory DMA seam — GDMA channels and the OutMemory/InCh memory traits
     /// live in each chip bus — so staging/scattering happens at the bus level through the
@@ -291,6 +350,73 @@ impl GpSpi {
     pub fn take_slave_dma_rx(&mut self) -> Option<Vec<u8>> { self.slave_dma_rx.take() }
     /// Bus hook: put MOSI back when no GDMA IN channel runs yet (link not started).
     pub fn stage_slave_dma_rx(&mut self, bytes: Vec<u8>) { self.slave_dma_rx = Some(bytes); }
+
+    /// `spi_ll_get_slave_hd_command` (spi_ll.h:1608-1631) modifier validation shared by the
+    /// logical and lanes HD seams: (base, addr_lines, data_lines), or `None` with SLV_CMD_ERR
+    /// latched on an unknown id/modifier or a modifier on SEG_END/EN_QPI.
+    fn hd_cmd_lanes(&mut self, cmd: u8) -> Option<(u8, u8, u8)> {
+        let (base, line_mod) = (cmd & 0xf, cmd & 0xf0);
+        let (addr_lines, data_lines) = match line_mod { 0x00 => (1, 1), 0x10 => (1, 2), 0x50 => (2, 2), 0x20 => (1, 4), 0xa0 => (4, 4), _ => (0, 0) };
+        if data_lines == 0 || (matches!(base, 5 | 6) && line_mod != 0) || !(1..=0x0a).contains(&base) { self.int_raw |= 1 << 16; return None; }
+        Some((base, addr_lines, data_lines))
+    }
+    /// Control commands 5-10 completion (shared HD core: SLAVE1 latch + INT_RAW + transfers).
+    fn hd_control(&mut self, cmd: u8, base: u8) {
+        let mut bits = 1 << 12; // TRANS_DONE
+        bits |= match base { 5 => 1 << 13, 6 => 1 << 3, 7 => 1 << 4, 8 => 1 << 5, 9 => 1 << 6, _ => 1 << 7 };
+        self.slave1_latch(u32::from(cmd), None, None);
+        self.int_raw |= bits; self.transfers += 1;
+        if self.log { eprintln!("[spi{}] slave HD control cmd {:#04x}", self.host, cmd); }
+    }
+    /// Data commands 1-4 on decoded logical payload (shared HD core): WRBUF/WRDMA return zero
+    /// clocks, RDBUF/RDDMA return the logical MISO bytes the seams then pack as they see fit.
+    fn hd_data_frame(&mut self, cmd: u8, base: u8, addr_lines: u8, data_lines: u8, addr: u32, payload: &[u8]) -> Vec<u8> {
+        let user = self.regs.read(0x10);
+        let out_base = if user & (1 << 24) != 0 { 8 } else { 0 }; // USR_MISO_HIGHPART
+        let in_base = if user & (1 << 25) != 0 { 8 } else { 0 };  // USR_MOSI_HIGHPART
+        let mut bits = 1 << 12; // TRANS_DONE
+        let addr_err = addr >= 64; // SLV_BUF_ADDR_ERR past the 64-byte shared buffer
+        let miso = match base {
+            1 => { // WRBUF: master writes the shared buffer, zero clocks back (classic CMD_DEFINE shape)
+                let mut stored = 0;
+                if addr_err { bits |= 1 << 15; } else {
+                    let mut win = self.slave_window(in_base);
+                    let at = addr as usize; // window-relative (the HD init clears *_HIGHPART)
+                    if at < win.len() { let n = payload.len().min(win.len() - at); win[at..at + n].copy_from_slice(&payload[..n]); stored = n; self.put_slave_window(in_base, &win); }
+                }
+                if stored > 0 { bits |= 1 << 11; } // SLV_WR_BUF_DONE
+                self.slave1_latch(u32::from(cmd), Some(addr), Some((stored * 8) as u32));
+                vec![0; payload.len()]
+            }
+            2 => { // RDBUF: master clocks out the shared buffer at the byte address
+                let win = self.slave_window(out_base);
+                let mut out = Vec::new();
+                if addr_err { bits |= 1 << 15; } else {
+                    let at = addr as usize; // window-relative, as above
+                    if at < win.len() { out = win[at..(at + payload.len()).min(win.len())].to_vec(); }
+                }
+                if !out.is_empty() { bits |= 1 << 10; } // SLV_RD_BUF_DONE
+                self.slave1_latch(u32::from(cmd), Some(addr), Some((out.len() * 8) as u32));
+                out
+            }
+            3 => { // WRDMA: payload streams to the guest through the bus GDMA IN scatter
+                if !payload.is_empty() { self.slave_dma_rx = Some(payload.to_vec()); bits |= 1 << 9; } // SLV_WR_DMA_DONE
+                self.slave1_latch(u32::from(cmd), Some(addr), Some((payload.len() * 8) as u32));
+                vec![0; payload.len()]
+            }
+            _ => { // RDDMA: preset the bus staged from GDMA OUT (else the W window), clock-count length
+                let mut out = if self.slave_dma_prepared { std::mem::take(&mut self.slave_dma_preset) } else { self.slave_window(out_base) };
+                self.slave_dma_prepared = false;
+                out.resize(payload.len(), 0xff); out.truncate(payload.len());
+                if !out.is_empty() { bits |= 1 << 8; } // SLV_RD_DMA_DONE
+                self.slave1_latch(u32::from(cmd), Some(addr), Some((out.len() * 8) as u32));
+                out
+            }
+        };
+        self.int_raw |= bits; self.transfers += 1;
+        if self.log { eprintln!("[spi{}] slave HD frame cmd {:#04x} addr {} ({} addr lanes) data {} ({} data lanes)", self.host, cmd, addr, addr_lines, payload.len(), data_lines); }
+        miso
+    }
 
     /// Host seam for one guest-slave HD CS frame (separate entry; `slave_host_transfer`
     /// dispatches here when `slave_hd_mode()` holds, the FD API otherwise unchanged). The
@@ -307,10 +433,10 @@ impl GpSpi {
     /// widening is transparent in the byte layout -- the address field is still
     /// `addr_bits` logical bits, the dummy phase is still USER1 1-line cycles
     /// (`spi_ll_get_slave_hd_dummy_bits`, spi_ll.h:1638-1641), the data phase moves
-    /// logical bytes, and SLAVE1 DATA_BITLEN counts logical bits. A pin-level
-    /// per-lane capture (IO0..3 interleaving, fewer wire clocks) is not expressible
-    /// on this MOSI-only `&[u8]` seam and would need a lanes-aware host API; the
-    /// decoded lane counts are used for validation and logging.
+    /// logical bytes, and SLAVE1 DATA_BITLEN counts logical bits. Pin-level per-lane
+    /// captures (IO0..3 interleaving, fewer wire clocks) are not expressible on this
+    /// MOSI-only `&[u8]` seam; they enter through `slave_host_transfer_hd_lanes`, which
+    /// shares this decoder's core below, so latches and interrupts are identical.
     /// Frame layout per the guest's phase config, decoded as one MSB-first bit stream
     /// (the master shifts the address field out MSB-first, `spi_ll_set_address`:
     /// `addr << (32 - addrlen)`, IDF v5.5.4 hal/esp32s3/include/hal/spi_ll.h:1010-1028):
@@ -353,79 +479,66 @@ impl GpSpi {
         if !self.slave_hd_mode() { return None; }
         if mosi.is_empty() { return Some(Vec::new()); }
         let user = self.regs.read(0x10); let user1 = self.regs.read(0x14);
-        // MSB-first bit field at `off` (bounds are checked by the callers below, so a
-        // guest-controlled bitlen can only ever read inside the supplied frame).
-        let field = |off: usize, bits: usize| {
-            let mut v = 0u32;
-            for i in 0..bits { v = (v << 1) | u32::from((mosi[(off + i) / 8] >> (7 - (off + i) % 8)) & 1); }
-            v
-        };
         let total_bits = mosi.len() * 8;
         let cmd_bits = (((self.regs.read(0x18) >> 28) & 0xf) + 1) as usize; // USER2 USR_COMMAND_BITLEN+1
         if total_bits < cmd_bits { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: truncated command
-        let cmd = (field(0, cmd_bits) & 0xff) as u8;
-        let (base, line_mod) = (cmd & 0xf, cmd & 0xf0);
-        // spi_ll_get_slave_hd_command (spi_ll.h:1608-1631): modifier -> (addr, data) lanes.
-        let (addr_lines, data_lines) = match line_mod { 0x00 => (1, 1), 0x10 => (1, 2), 0x50 => (2, 2), 0x20 => (1, 4), 0xa0 => (4, 4), _ => (0, 0) };
-        let mod_ok = data_lines != 0 && !(matches!(base, 5 | 6) && line_mod != 0);
-        if !mod_ok || !(1..=0x0a).contains(&base) { self.int_raw |= 1 << 16; return None; }
-        let out_base = if user & (1 << 24) != 0 { 8 } else { 0 }; // USR_MISO_HIGHPART
-        let in_base = if user & (1 << 25) != 0 { 8 } else { 0 };  // USR_MOSI_HIGHPART
-        let mut bits = 1 << 12; // TRANS_DONE
-        if !(1..=4).contains(&base) { // control command: no address/dummy/data phase
-            bits |= match base { 5 => 1 << 13, 6 => 1 << 3, 7 => 1 << 4, 8 => 1 << 5, 9 => 1 << 6, _ => 1 << 7 };
-            self.slave1_latch(u32::from(cmd), None, None);
-            self.int_raw |= bits; self.transfers += 1;
-            if self.log { eprintln!("[spi{}] slave HD control cmd {:#04x}", self.host, cmd); }
-            return Some(Vec::new());
-        }
+        let cmd = (hd_field(mosi, 0, cmd_bits) & 0xff) as u8;
+        let (base, addr_lines, data_lines) = self.hd_cmd_lanes(cmd)?;
+        if !(1..=4).contains(&base) { self.hd_control(cmd, base); return Some(Vec::new()); } // control: no addr/dummy/data phase
         let addr_bits = if user & (1 << 30) != 0 { ((user1 >> 27) & 0x1f) + 1 } else { 0 } as usize; // USR_ADDR
         let dummy_bits = if user & (1 << 29) != 0 { (user1 & 0xff) + 1 } else { 0 } as usize; // USR_DUMMY
         if total_bits < cmd_bits + addr_bits { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: truncated address
-        let addr = field(cmd_bits, addr_bits);
+        let addr = hd_field(mosi, cmd_bits, addr_bits);
         let data_at = cmd_bits + addr_bits + dummy_bits;
-        let payload: Vec<u8> = (0..total_bits.saturating_sub(data_at) / 8).map(|i| field(data_at + 8 * i, 8) as u8).collect();
-        let addr_err = addr >= 64; // SLV_BUF_ADDR_ERR past the 64-byte shared buffer
-        let miso = match base {
-            1 => { // WRBUF: master writes the shared buffer, zero clocks back (classic CMD_DEFINE shape)
-                let mut stored = 0;
-                if addr_err { bits |= 1 << 15; } else {
-                    let mut win = self.slave_window(in_base);
-                    let at = addr as usize; // window-relative (the HD init clears *_HIGHPART)
-                    if at < win.len() { let n = payload.len().min(win.len() - at); win[at..at + n].copy_from_slice(&payload[..n]); stored = n; self.put_slave_window(in_base, &win); }
-                }
-                if stored > 0 { bits |= 1 << 11; } // SLV_WR_BUF_DONE
-                self.slave1_latch(u32::from(cmd), Some(addr), Some((stored * 8) as u32));
-                vec![0; payload.len()]
-            }
-            2 => { // RDBUF: master clocks out the shared buffer at the byte address
-                let win = self.slave_window(out_base);
-                let mut out = Vec::new();
-                if addr_err { bits |= 1 << 15; } else {
-                    let at = addr as usize; // window-relative, as above
-                    if at < win.len() { out = win[at..(at + payload.len()).min(win.len())].to_vec(); }
-                }
-                if !out.is_empty() { bits |= 1 << 10; } // SLV_RD_BUF_DONE
-                self.slave1_latch(u32::from(cmd), Some(addr), Some((out.len() * 8) as u32));
-                out
-            }
-            3 => { // WRDMA: payload streams to the guest through the bus GDMA IN scatter
-                if !payload.is_empty() { self.slave_dma_rx = Some(payload.clone()); bits |= 1 << 9; } // SLV_WR_DMA_DONE
-                self.slave1_latch(u32::from(cmd), Some(addr), Some((payload.len() * 8) as u32));
-                vec![0; payload.len()]
-            }
-            _ => { // RDDMA: preset the bus staged from GDMA OUT (else the W window), clock-count length
-                let mut out = if self.slave_dma_prepared { std::mem::take(&mut self.slave_dma_preset) } else { self.slave_window(out_base) };
-                self.slave_dma_prepared = false;
-                out.resize(payload.len(), 0xff); out.truncate(payload.len());
-                if !out.is_empty() { bits |= 1 << 8; } // SLV_RD_DMA_DONE
-                self.slave1_latch(u32::from(cmd), Some(addr), Some((out.len() * 8) as u32));
-                out
-            }
-        };
-        self.int_raw |= bits; self.transfers += 1;
-        if self.log { eprintln!("[spi{}] slave HD frame cmd {:#04x} addr {} ({} addr lanes) data {} ({} data lanes)", self.host, cmd, addr, addr_lines, payload.len(), data_lines); }
-        Some(miso)
+        let payload = hd_take_bytes(mosi, data_at, total_bits.saturating_sub(data_at) / 8);
+        Some(self.hd_data_frame(cmd, base, addr_lines, data_lines, addr, &payload))
+    }
+
+    /// Pin-level host seam for one guest-slave HD CS frame: the lanes-aware sibling of
+    /// `slave_host_transfer_hd` for hosts that capture the IO0..IO3 pins per wire clock
+    /// (the shape an S3-class bus pump feeds it; see `esp32s3` `gpspi_slave_hd_lanes_transfer`).
+    /// Each phase (`HdLaneFrame.cmd/addr/data`) states its lane count and wire-clock count with
+    /// bits packed MSB-first clock-major (see `HdLaneSegment`); the decoder validates those
+    /// counts against the guest config and the command's line modifier
+    /// (`spi_ll_get_slave_hd_command`, IDF v5.5.4 hal/esp32s3/include/hal/spi_ll.h:1608-1631:
+    /// 0x00:(1,1) 0x10:(1,2) 0x50:(2,2) 0x20:(1,4) 0xA0:(4,4) addr/data lanes), reassembles the
+    /// logical MSB-first address/payload bits the logical seam decodes (segment-local padding
+    /// past a phase's last clock is dropped, never shifted into the next phase), and runs the
+    /// same shared core (`hd_data_frame`/`hd_control`), so SLAVE1 latches, INT_RAW bits and
+    /// DMA staging are identical to the logical seam for the equivalent frame. The dummy phase
+    /// is derived from USER1 as on the logical seam and has no segment (it carries no bits).
+    /// Returns the MISO segment for the master's data clocks, packed on the command's data
+    /// lanes (`ceil(data.clocks * data_lines / 8)` bytes, zero bits past the logical return —
+    /// e.g. a short RDBUF window): zero clocks for WRBUF/WRDMA, empty for control commands
+    /// (whose addr/data segments are ignored, as trailing logical bytes are). An empty command
+    /// segment mirrors the logical seam's empty frame (`Some(vec![])`). SLV_CMD_ERR (16) +
+    /// `None` on: command segment not 1-line, any segment shorter in clocks or packed bytes
+    /// than the guest phase config needs, an addr/data lane count mismatching the modifier
+    /// (a present segment, clocks > 0), or the logical seam's command/modifier errors. The
+    /// wasm host-visible form is `esp32sim_bridge_spi_slave_transfer_hd_lanes` (S3 only; see
+    /// the S3 bus method doc).
+    pub fn slave_host_transfer_hd_lanes(&mut self, frame: HdLaneFrame) -> Option<Vec<u8>> {
+        if !self.slave_hd_mode() { return None; }
+        if frame.cmd.clocks == 0 && frame.cmd.bytes.is_empty() { return Some(Vec::new()); }
+        let user = self.regs.read(0x10); let user1 = self.regs.read(0x14);
+        let cmd_bits = (((self.regs.read(0x18) >> 28) & 0xf) + 1) as usize; // USER2 USR_COMMAND_BITLEN+1
+        let cmd_seg_bits = frame.cmd.clocks as usize * usize::from(frame.cmd.lanes);
+        if frame.cmd.lanes != 1 || cmd_seg_bits < cmd_bits || frame.cmd.bytes.len() * 8 < cmd_seg_bits { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: bad/truncated command segment
+        let cmd = (hd_field(frame.cmd.bytes, 0, cmd_bits) & 0xff) as u8;
+        let (base, addr_lines, data_lines) = self.hd_cmd_lanes(cmd)?;
+        if !(1..=4).contains(&base) { self.hd_control(cmd, base); return Some(Vec::new()); }
+        let addr_bits = if user & (1 << 30) != 0 { ((user1 >> 27) & 0x1f) + 1 } else { 0 } as usize; // USR_ADDR
+        let addr_lines_us = usize::from(addr_lines);
+        let addr_clocks = addr_bits.div_ceil(addr_lines_us);
+        if frame.addr.clocks > 0 && frame.addr.lanes != addr_lines { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: addr lanes != modifier
+        if (frame.addr.clocks as usize) < addr_clocks || frame.addr.bytes.len() * 8 < addr_clocks * addr_lines_us { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: truncated address segment
+        let addr = hd_field(frame.addr.bytes, 0, addr_bits);
+        let data_lines_us = usize::from(data_lines);
+        let data_seg_bits = frame.data.clocks as usize * data_lines_us;
+        if frame.data.clocks > 0 && (frame.data.lanes != data_lines || frame.data.bytes.len() * 8 < data_seg_bits) { self.int_raw |= 1 << 16; return None; } // SLV_CMD_ERR: data lanes/bytes != modifier/clocks
+        let payload = hd_take_bytes(frame.data.bytes, 0, data_seg_bits / 8);
+        let miso = self.hd_data_frame(cmd, base, addr_lines, data_lines, addr, &payload);
+        Some(hd_pack_lanes(&miso, data_lines, frame.data.clocks))
     }
 
     /// Host seam for one guest-slave CS frame, mirroring classic `ClassicGpSpi::slave_host_transfer`
@@ -458,6 +571,7 @@ impl GpSpi {
         if !self.slave_armed { return None; }
         let dma_frame = self.slave_dma_active(); // captures the arm before it is consumed below
         self.slave_armed = false;
+        self.refresh_slave_dma_cache();
         let user = self.regs.read(0x10);
         let out_base = if user & (1 << 24) != 0 { 8 } else { 0 }; // USR_MISO_HIGHPART
         let in_base = if user & (1 << 25) != 0 { 8 } else { 0 };  // USR_MOSI_HIGHPART
@@ -921,6 +1035,195 @@ mod tests {
         }
         assert_ne!(spi.int_raw & (1 << 16), 0, "SLV_CMD_ERR");
         assert_eq!(spi.transfers, done, "error frames move nothing");
+    }
+    /// Pack per-clock lane groups MSB-first clock-major (the `HdLaneSegment` wire shape):
+    /// `(value, lanes)` per clock, lane0 in the group's highest bit, final byte zero-padded.
+    fn hd_lane_pack(groups: &[(u32, usize)]) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        for &(v, n) in groups { for i in (0..n).rev() { bits.push((v >> i) & 1 == 1); } }
+        while !bits.len().is_multiple_of(8) { bits.push(false); }
+        bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| (a << 1) | u8::from(b))).collect()
+    }
+    /// Extract lane `lane` of clock `clock` from a packed segment stream (MSB-first).
+    fn hd_lane_bit(packed: &[u8], clock: usize, lanes: usize, lane: usize) -> u32 {
+        let p = clock * lanes + lane;
+        u32::from((packed[p / 8] >> (7 - p % 8)) & 1)
+    }
+    #[test]
+    fn slave_hd_lanes_qio_write_matches_logical_seam_and_read_returns_packed_nibbles() {
+        // Logical-seam reference: WRBUF|QIO-data (0x20 -> cmd 0x21) addr 2, payload DE AD.
+        let mut reference = hd_spi();
+        assert_eq!(reference.slave_host_transfer_hd(&[0x21, 2, 0, 0xde, 0xad]).unwrap(), [0, 0]);
+        // Lanes frame: cmd 1-lane, addr 1-lane, data 4-lane as packed nibble clocks D E A D.
+        let cmd = hd_lane_pack(&[(0x21, 8)]);
+        let addr = hd_lane_pack(&[(2, 8)]);
+        let addr4 = hd_lane_pack(&[(0, 4), (2, 4)]); // the same addr on 4 lanes (0xA0 below)
+        let data = hd_lane_pack(&[(0xd, 4), (0xe, 4), (0xa, 4), (0xd, 4)]);
+        assert_eq!(data, [0xde, 0xad], "packed nibbles byte-pack the logical payload");
+        let mut spi = hd_spi();
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr },
+            data: HdLaneSegment { lanes: 4, clocks: 4, bytes: &data },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame).unwrap(), [0, 0], "WRBUF zero clocks back, lane-packed");
+        assert_eq!(spi.w, reference.w, "identical guest buffer contents as the logical seam");
+        assert_eq!(spi.read(0xe4), reference.read(0xe4), "identical SLAVE1 latches");
+        assert_eq!(spi.int_raw, reference.int_raw, "identical interrupts");
+        assert_eq!(spi.transfers, 1);
+        spi.write(0x38, spi.read(0x3c));
+        // RDBUF|QIO addr+data (0xA0 -> 0xA2, addr on 4 lanes): DE AD returns as packed nibbles.
+        let cmd = hd_lane_pack(&[(0xa2, 8)]);
+        let data = hd_lane_pack(&[(0, 4), (0, 4), (0, 4), (0, 4)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 4, clocks: 2, bytes: &addr4 },
+            data: HdLaneSegment { lanes: 4, clocks: 4, bytes: &data },
+        };
+        let ret = spi.slave_host_transfer_hd_lanes(frame).unwrap();
+        assert_eq!(ret, [0xde, 0xad], "lane-packed read segment");
+        // Clock 0 lanes IO0..IO3 = 1,1,0,1 (0xD); clock 1 = 1,1,1,0 (0xE); clock 2 = 1,0,1,0 (0xA).
+        for (clock, lanes4) in [(0usize, [1, 1, 0, 1]), (1, [1, 1, 1, 0]), (2, [1, 0, 1, 0]), (3, [1, 1, 0, 1])] {
+            for (lane, &want) in lanes4.iter().enumerate() { assert_eq!(hd_lane_bit(&ret, clock, 4, lane), want, "clock {clock} lane {lane}"); }
+        }
+        assert_ne!(spi.int_raw & (1 << 10), 0, "SLV_RD_BUF_DONE");
+        spi.write(0x38, spi.read(0x3c));
+        // WRDMA|QIO-data (0x23): nibble payload stages logical bytes for the GDMA IN scatter.
+        let cmd = hd_lane_pack(&[(0x23, 8)]);
+        let addr5 = hd_lane_pack(&[(5, 8)]);
+        let data = hd_lane_pack(&[(0, 4), (1, 4), (0, 4), (2, 4), (0, 4), (3, 4)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr5 },
+            data: HdLaneSegment { lanes: 4, clocks: 6, bytes: &data },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame).unwrap(), [0, 0, 0]);
+        assert_eq!(spi.take_slave_dma_rx().as_deref(), Some(&[1, 2, 3][..]), "payload staged for GDMA IN");
+        assert_eq!(((spi.read(0xe4) >> 18) & 0xff, (spi.read(0xe4) >> 26) & 0x3f, spi.read(0xe4) & 0x3_ffff), (0x23, 5, 24));
+    }
+    #[test]
+    fn slave_hd_lanes_dio_addr_segment_padding_and_read_interleave() {
+        let mut spi = hd_spi_bits(8, 12, 8); // cmd8 + addr12 (+dummy) on the guest config
+        // WRBUF|DIO addr+data (0x50): cmd 0x51, 12-bit addr 2 on 2 lanes = 6 clocks whose
+        // packed segment pads to a whole byte locally (never shifting the data segment).
+        let cmd = hd_lane_pack(&[(0x51, 8)]);
+        let addr = hd_lane_pack(&[(0, 2), (0, 2), (0, 2), (0, 2), (0, 2), (2, 2)]);
+        assert_eq!(addr, [0x00, 0x20], "12 addr bits in 6 DIO clocks, segment-local padding");
+        let data = hd_lane_pack(&[(3, 2), (1, 2), (3, 2), (2, 2), (2, 2), (2, 2), (3, 2), (1, 2)]); // DE AD as bit pairs
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 2, clocks: 6, bytes: &addr },
+            data: HdLaneSegment { lanes: 2, clocks: 8, bytes: &data },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame).unwrap(), [0, 0]);
+        assert_eq!(spi.read(0x98), 0xadde_2211, "payload spliced at byte addr 2");
+        assert_eq!(((spi.read(0xe4) >> 18) & 0xff, (spi.read(0xe4) >> 26) & 0x3f, spi.read(0xe4) & 0x3_ffff), (0x51, 2, 16));
+        spi.write(0x38, spi.read(0x3c));
+        // RDBUF|DIO (0x52): DE AD returns interleaved as DIO clocks; verify lanes per clock.
+        let cmd = hd_lane_pack(&[(0x52, 8)]);
+        let data0 = hd_lane_pack(&[(0, 2), (0, 2), (0, 2), (0, 2), (0, 2), (0, 2), (0, 2), (0, 2)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 2, clocks: 6, bytes: &addr },
+            data: HdLaneSegment { lanes: 2, clocks: 8, bytes: &data0 },
+        };
+        let ret = spi.slave_host_transfer_hd_lanes(frame).unwrap();
+        assert_eq!(ret, [0xde, 0xad], "lane-packed read segment");
+        for (clock, pair) in [(0usize, [1, 1]), (1, [0, 1]), (2, [1, 1]), (3, [1, 0]), (4, [1, 0]), (5, [1, 0]), (6, [1, 1]), (7, [0, 1])] {
+            for (lane, &want) in pair.iter().enumerate() { assert_eq!(hd_lane_bit(&ret, clock, 2, lane), want, "clock {clock} lane {lane}"); }
+        }
+        assert_ne!(spi.int_raw & (1 << 10), 0, "SLV_RD_BUF_DONE");
+        spi.write(0x38, spi.read(0x3c));
+        // DIO data-only (0x10 -> WRBUF 0x11, addr still 1-lane): 0x7E lands at byte addr 0.
+        let mut spi2 = hd_spi();
+        let cmd = hd_lane_pack(&[(0x11, 8)]);
+        let addr0 = hd_lane_pack(&[(0, 8)]);
+        let data = hd_lane_pack(&[(1, 2), (3, 2), (3, 2), (2, 2)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr0 },
+            data: HdLaneSegment { lanes: 2, clocks: 4, bytes: &data },
+        };
+        assert_eq!(spi2.slave_host_transfer_hd_lanes(frame).unwrap(), [0]);
+        assert_eq!(spi2.read(0x98), 0x4433_227e, "DIO payload at byte addr 0");
+        assert_eq!((spi2.read(0xe4) >> 18) & 0xff, 0x11);
+    }
+    #[test]
+    fn slave_hd_lanes_mismatch_truncation_and_modifier_rejection() {
+        let mut spi = hd_spi();
+        let w0 = spi.read(0x98);
+        let empty = HdLaneSegment { lanes: 1, clocks: 0, bytes: &[] };
+        // Mixed/unknown modifiers reject exactly as on the logical seam (SEG_END/EN_QPI with a
+        // modifier, unknown modifier): SLV_CMD_ERR, nothing moves.
+        for bad in [0x15u8, 0x26, 0x31, 0x71] {
+            let cmd = hd_lane_pack(&[(0x01, 8)]); // replaced per iteration below
+            let cmd = { let mut c = cmd; c[0] = bad; c };
+            let frame = HdLaneFrame { cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd }, addr: empty, data: empty };
+            assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "cmd {bad:#04x} must be rejected");
+        }
+        // Command segment on 2 lanes, and a 4-clock command segment for an 8-bit field.
+        let cmd = hd_lane_pack(&[(0xa1, 8)]);
+        let frame = HdLaneFrame { cmd: HdLaneSegment { lanes: 2, clocks: 4, bytes: &cmd }, addr: empty, data: empty };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "command phase is 1-line");
+        let cmd4 = hd_lane_pack(&[(0xa, 4)]);
+        let frame = HdLaneFrame { cmd: HdLaneSegment { lanes: 1, clocks: 4, bytes: &cmd4 }, addr: empty, data: empty };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "truncated command segment");
+        // QIO (0xA1) with a 1-lane address segment, a short address segment, DIO data lanes
+        // where the modifier says 4, and packed bytes short of the stated clocks: all CMD_ERR.
+        let cmd = hd_lane_pack(&[(0xa1, 8)]);
+        let addr1 = hd_lane_pack(&[(2, 8)]);
+        let data4 = hd_lane_pack(&[(0xd, 4), (0xe, 4)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr1 },
+            data: HdLaneSegment { lanes: 4, clocks: 2, bytes: &data4 },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "addr lanes != modifier (4)");
+        let addr_short = hd_lane_pack(&[(0, 4)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 4, clocks: 1, bytes: &addr_short },
+            data: HdLaneSegment { lanes: 4, clocks: 2, bytes: &data4 },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "truncated address segment");
+        let addr4 = hd_lane_pack(&[(0, 4), (2, 4)]);
+        let data2lanes = hd_lane_pack(&[(3, 2), (1, 2), (3, 2), (2, 2)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 4, clocks: 2, bytes: &addr4 },
+            data: HdLaneSegment { lanes: 2, clocks: 4, bytes: &data2lanes },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "data lanes != modifier (4)");
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 4, clocks: 2, bytes: &addr4 },
+            data: HdLaneSegment { lanes: 4, clocks: 4, bytes: &data4[..1] },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "data bytes short of stated clocks");
+        assert_ne!(spi.int_raw & (1 << 16), 0, "SLV_CMD_ERR");
+        assert_eq!(spi.transfers, 0, "error frames move nothing");
+        assert_eq!(spi.read(0x98), w0, "nothing landed");
+        // A valid frame still lands afterwards (no latch damage from the rejections)...
+        let cmd = hd_lane_pack(&[(0x21, 8)]); // WRBUF, QIO data-only modifier 0x20
+        let addr0 = hd_lane_pack(&[(0, 8)]);
+        let data = hd_lane_pack(&[(7, 4), (0xe, 4)]);
+        let frame = HdLaneFrame {
+            cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd },
+            addr: HdLaneSegment { lanes: 1, clocks: 8, bytes: &addr0 },
+            data: HdLaneSegment { lanes: 4, clocks: 2, bytes: &data },
+        };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame).unwrap(), [0]);
+        assert_eq!(spi.read(0x98), 0x4433_227e, "valid QIO-data payload lands after rejections");
+        assert_eq!(spi.transfers, 1);
+        // Empty command segment mirrors the logical seam; a non-HD guest refuses outright.
+        let mut spi = hd_spi();
+        let frame = HdLaneFrame { cmd: empty, addr: empty, data: empty };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), Some(Vec::new()));
+        assert_eq!(spi.transfers, 0);
+        spi.write(0x10, (1 << 31) | (1 << 30) | (1 << 29) | 1); // DOUTDIN=1: FD init shape
+        let cmd = hd_lane_pack(&[(0x21, 8)]);
+        let frame = HdLaneFrame { cmd: HdLaneSegment { lanes: 1, clocks: 8, bytes: &cmd }, addr: empty, data: empty };
+        assert_eq!(spi.slave_host_transfer_hd_lanes(frame), None, "lanes entry refuses a non-HD guest");
     }
 }
 

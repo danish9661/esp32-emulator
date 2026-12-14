@@ -44,6 +44,10 @@ impl AnalogInputs {
         self.pins.remove(&pin); self.raw.insert(pin, raw); true
     }
     pub fn observation(&self, pin: u8) -> AdcObservation { self.observed.get(&pin).copied().unwrap_or_default() }
+    /// Whether a host source (raw count or voltage waveform) is driving `pin`.
+    /// On-chip drives (classic DAC outputs share their pads with ADC2
+    /// channels) yield to an explicit host source but feed the pad otherwise.
+    pub fn has_input(&self, pin: u8) -> bool { self.raw.contains_key(&pin) || self.pins.contains_key(&pin) }
     /// Record that the chip's peripheral clock reads `bus_cycles - offset`. Conversions keep
     /// sampling at peripheral time; attached streams translate it to host bus cycles.
     pub fn set_stream_clock_offset(&mut self, offset: u64) {

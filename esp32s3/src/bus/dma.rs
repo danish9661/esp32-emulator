@@ -259,6 +259,27 @@ impl SocBus {
         if self.periph.spi3.slave_dma_busy() { self.gpspi_slave_dma_one(3); }
     }
 
+    /// Pin-level GP-SPI slave-HD lane frame through the bus pump (the S3 entry a host pin
+    /// capture feeds; the model entry is `GpSpi::slave_host_transfer_hd_lanes` in esp-periph).
+    /// Pump ordering mirrors the classic wasm slave bridge: `gpspi_slave_dma_step` first
+    /// stages the GDMA OUT preset for an armed HD DMA guest, the model decodes the lane-packed
+    /// frame (only when the guest HD gate `slave_hd_mode` — SLAVE_MODE + DOUTDIN=0 +
+    /// USR_COMMAND — holds; the FD path is untouched), then the pump scatters staged MOSI
+    /// (WRDMA) through the GDMA IN chain. Returns the lane-packed MISO segment, or `None` for
+    /// a host other than 2/3 or a model rejection (SLV_CMD_ERR latched in the model).
+    /// Wasm bridge export: `esp32sim_bridge_spi_slave_transfer_hd_lanes`
+    /// (`wasm/src/host_bridge.rs`) calls this method (S3 hosts 2/3; the classic
+    /// `esp32sim_bridge_spi_slave_transfer` remains classic-only for the same
+    /// per-chip-borrow reason).
+    pub fn gpspi_slave_hd_lanes_transfer(&mut self, host: u8, frame: esp_periph::gpspi::HdLaneFrame) -> Option<Vec<u8>> {
+        if !(host == 2 || host == 3) { return None; }
+        self.gpspi_slave_dma_step(); // stage any GDMA OUT preset before the frame clocks
+        let miso = self.periph.gpspi_mut(host).slave_host_transfer_hd_lanes(frame)?;
+        self.gpspi_slave_dma_step(); // drain staged WRDMA MOSI through GDMA IN, if running
+        self.irq_dirty = true;
+        Some(miso)
+    }
+
     #[cold]
     #[inline(never)]
     fn gpspi_slave_dma_one(&mut self, host: u8) {
@@ -850,7 +871,7 @@ impl SocBus {
     #[cold]
     #[inline(never)]
     pub(super) fn adc_dma_step(&mut self) {
-        let Some(ch) = self.periph.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { return };
+        let Some(ch) = self.periph.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { self.periph.gdma.refresh_adc_in_armed(); return };
         let mut bytes = [0u8; 64];
         let mut n = 0usize;
         while n < 16 {
@@ -864,6 +885,7 @@ impl SocBus {
         let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.inp[ch] = channel;
+        self.periph.gdma.refresh_adc_in_armed();
     }
 
     /// Feed SHA from its GDMA out channel (peripheral 7). Main's shape, so the step stays

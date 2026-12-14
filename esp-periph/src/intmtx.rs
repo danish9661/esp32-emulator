@@ -14,6 +14,15 @@ pub struct Lines {
 impl Lines {
     /// Route asserted peripheral sources, latching only rising edges on edge-triggered lines.
     pub fn update(&mut self, map: &[u32], status: &[u32]) {
+        // Zero-cost idle path: with no source asserted the routed lines are 0, no edge
+        // latches, and only `prev`/`level` clear — the C3 hello refreshes the matrix on
+        // every 64-cycle round (~75M calls), almost all of them with an all-zero status
+        // (Lines::update was 16% of sampled host time, 81/500 in both base and current).
+        if status.iter().all(|&s| s == 0) {
+            self.prev = 0;
+            self.level = 0;
+            return;
+        }
         let mut lines = 0;
         for (source, &line) in map.iter().enumerate() {
             if status[source / 32] & (1 << (source % 32)) != 0 && line != 0 {

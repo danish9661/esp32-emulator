@@ -643,7 +643,7 @@ impl SocBus {
         // A GDMA write (block 0x6003_f000) can be the last step before queued DIGI words can
         // move (drivers arm the inlink after starting the ADC): drain into the trigger-8
         // channel now, as on the C3.
-        if a >> 12 == 0x6003f && self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+        if a >> 12 == 0x6003f && self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.adc_in_armed() { self.adc_dma_step(); }
         // Resolved output changes can raise edge or level input interrupts.
         if spi {
             self.irq_dirty |= before != sources(&self.periph);
@@ -1070,7 +1070,7 @@ impl SocBus {
         self.gpspi_slave_dma_step(); // drains staged slave-DMA MOSI into the GDMA IN chain
         // DIGI conversions queued by the device tick above move into DRAM in the same round
         // (empty FIFO: one length test), as on the C3/C6.
-        if self.periph.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+        if self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.adc_in_armed() { self.adc_dma_step(); }
         self.dma_i2s_step(cycles as u64);
         self.dma_cam_step(cycles as u64);
         self.dma_lcd_step(cycles as u64);
