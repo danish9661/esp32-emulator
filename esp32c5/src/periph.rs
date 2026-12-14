@@ -1106,18 +1106,24 @@ impl Device for SpiMemC5 {
 /// The analog I2C master (regi2c): two hosts, each a CTRL word — [7:0] slave block, [15:8]
 /// register, [23:16] data, [24] write, [25] busy — through which the ROM, IDF and the PHY blob
 /// reach the PLL, bias, ADC and RF trim registers. Written values read back per (block,
-/// register), like the S3 model. Two things the blobs poll for must come back set:
-/// `ANA_CONF0.BBPLL_CAL_DONE`, and the RF block's (0x63) status bits — its registers read as
-/// 0xff until written, which is what the PHY's calibration loops wait for.
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+/// register), like the S3 model. Three things the blobs poll for must come back set:
+/// `ANA_CONF0.BBPLL_CAL_DONE`; the RF block's (0x63) status bits — its registers read as
+/// 0xff until written, which is what the PHY's calibration loops wait for; and the RF PLL
+/// charge-pump calibration done: libphy's `rfpll_chgp_cal` pulses block 0x62 register 15
+/// bit 5 (after clearing bits 6/5) through the ROM write-mask helper and polls register 14
+/// bit 7 for done (100 x 20 us, then `chgp_cal no done`). The start write completes
+/// synchronously here (the ModemBb pattern): register 14 reads back with bit 7 set, its
+/// result bits 4:0 as stored (0, the value the timeout path used).
+pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c, chgp_done: bool }
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
-    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default() } }
+    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default(), chgp_done: false } }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
         // the RF block (0x63): register 0 is the sigma-delta modulator status the PHY's
         // `wait_i2c_sdm_stable` polls for 0x5b; the other status registers read all-ones
-        self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 })
+        let v = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
+        if self.chgp_done && c & 0xffff == 0x0e62 { v | (0x80 << 16) } else { v }
     }
 }
 impl Device for AnaMst {
@@ -1129,9 +1135,47 @@ impl Device for AnaMst {
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
+        if off == 0x00 || off == 0x04 {
+            self.ana.write(0, v);
+            // block 0x62 register 15 bit 5 is the chgp_cal start (see the struct docs)
+            if v & (1 << 24) != 0 && v & 0xffff == 0x0f62 { self.chgp_done = v & (0x20 << 16) != 0; }
+        }
         self.ram.write(off, v);
         WriteEffect::NONE
+    }
+}
+
+#[cfg(test)]
+mod ana_mst_chgp_cal_tests {
+    use super::*;
+
+    /// The ROM's regi2c helpers (`esp_rom_hp_regi2c_esp32c5.c` in IDF 5.5.4) drive this
+    /// block with CTRL words: a read is a bare `(reg << 8) | block` write, the byte comes
+    /// back in [23:16]; a masked write is read-modify-write with bit 24 set. Replay
+    /// `rfpll_chgp_cal`'s sequence (as disassembled on the C6, docs/evidence/c6-radio-cca;
+    /// the S31 model implements the same done bit from IDF v6.1 headers): block 0x62,
+    /// register 15 bits 6/5 <- 0, bit 5 <- 1 (start), then poll register 14 bit 7.
+    /// Before the start write the done bit reads 0; after it, 1 — synchronously, with
+    /// the result bits 4:0 reading as stored (0), as on the old timeout path.
+    #[test]
+    fn chgp_cal_done_follows_the_register15_start_write() {
+        let mut a = AnaMst::new();
+        let rd = |a: &mut AnaMst, key: u32| { a.write(0, key); (a.read(0) >> 16) as u8 };
+        let wr_mask = |a: &mut AnaMst, key: u32, bit: u32, val: bool| {
+            let cur = rd(a, key);
+            let byte = if val { cur | (1 << bit) } else { cur & !(1 << bit) };
+            a.write(0, (1 << 24) | ((byte as u32) << 16) | key);
+        };
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);
+        wr_mask(&mut a, 0x0f62, 6, false);
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // cleared, not started yet
+        wr_mask(&mut a, 0x0f62, 5, true);          // start
+        let status = rd(&mut a, 0x0e62);
+        assert_eq!(status & 0x80, 0x80);           // done, first poll
+        assert_eq!(status & 0x1f, 0);              // result field, as stored
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // a later clear disarms it again
     }
 }
 
@@ -1276,6 +1320,12 @@ pub struct Peripherals {
     pub gpio: Gpio,
     pub io_mux: RegRam,
     pub i2c: esp_periph::i2c::I2c,
+    /// LP_I2C (0x600B1800, DR_REG_LP_I2C_BASE, reg_base.h; SOC_LP_I2C_NUM 1, soc_caps.h:288,
+    /// beside the single HP I2C, SOC_HP_I2C_NUM 1, :269): board bus 1. Its register map
+    /// carries the HP I2C offsets (lp_i2c_reg.h CTR 0x4/SR 0x8/FIFO_ST 0x14/DATA 0x1c/
+    /// INT_RAW 0x20, as i2c_reg.h), so the shared model mounts unchanged. No HP interrupt
+    /// source (it raises into the LP domain); no pin sync (fixed LP pads).
+    pub lp_i2c: esp_periph::i2c::I2c,
     pub efuse: Efuse,
     pub spi0: SpiMemC5,
     pub spi1: SpiMemC5,
@@ -1419,6 +1469,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xb0 "LP_TIMER" alias (lpsys) @ 0xc00..=0xfff => [];
     0xb1 "LP_AON" alias (lpsys) delta 0x400 @ 0x000..=0x3ff => [];
     0xb1 "LP_UART" (lp_uart) delta -0x400 @ 0x400..=0x49f => [];
+    0xb1 "LP_I2C" optional (lp_i2c) delta -0x800 @ 0x800..=0x9ff => [];
     0xb1 "LP_WDT" alias (lpsys) delta -0x400 @ 0xc00..=0xfff => [];
     0xb2 "LPPERI_RNG" (rng) @ 0x808..=0x80b => [];
     0xb2 "LPPERI" (lpperi) delta -0x800 @ 0x800..=0xbff => [];
@@ -1466,7 +1517,7 @@ impl Peripherals {
             // :6142) — `LedcLayout::C5` decodes OUT_SEL at the C5's 9 bits so 256 is not
             // LEDC channel 0. 29 pins (soc_caps.h:209,228). See C5-DELTA.md.
             // One timer per group, WDT on INT bit 2 (soc_caps.h:509; timer_group_reg.h:483-489).
-            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
+            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
             efuse: efuse_c5(mac, 0, 1, 1, 0, 3),
             // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
             // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
@@ -1607,11 +1658,16 @@ impl Peripherals {
             // (I2CEXT0_SDA 47, SCL 46; the C6's are 46/45).
             self.i2c.set_pins(self.i2c_pin(47).zip(self.i2c_pin(46)));
         }
-        if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C5); }
+        // PCR offsets are the C5's own (pcr_reg.h: LEDC_CONF +0x48, PWM_CONF
+        // +0xa4, ETM_CONF +0xa0), not the C6 clone's +0x34/+0x9c/+0x98: with
+        // the C6 offsets the guest's LEDC clock-enable writes never reached
+        // the model, external_clock_hz stayed 0 and pwm_output never
+        // snapshot a guest-programmed C5 channel (bridge_pwm buzzer cell).
+        if addr == PERIPH_BASE + 0x96048 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C5); }
         // MCPWM0 output signals start at PWM0_OUT0A 80 on the C5 (gpio_sig_map.h:143; the
         // C6's base is 87), decoded at the C5's 9-bit OUT_SEL width.
-        if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(80, 9); }
-        if addr == PERIPH_BASE + 0x96098 && v & 2 != 0 { self.etm.reset(); self.etm_drain_counters(); }
+        if addr == PERIPH_BASE + 0x960a4 && v & 2 != 0 { self.mcpwm = Mcpwm::new(80, 9); }
+        if addr == PERIPH_BASE + 0x960a0 && v & 2 != 0 { self.etm.reset(); self.etm_drain_counters(); }
         let fx = mmio::write32(self, addr, v);
         if (0x6001_3000..=0x6001_3014).contains(&addr) { self.etm_drain_counters(); }
         // One test covers every effect, as the SPI test alone did before RX existed.
@@ -1623,14 +1679,18 @@ impl Peripherals {
         // I2S TX_CONF (0x6000C000 + 0x24, reg_base.h:25, i2s_reg.h:301): the shared
         // model's write effect covers RX_CONF only, so a TX start refreshes here.
         if addr == 0x6000_c024 { self.refresh_work(); }
-        if addr == PERIPH_BASE + 0x96034 || addr == PERIPH_BASE + 0x96038 {
-            let conf = self.pcr.read(0x34); let clock = self.pcr.read(0x38);
-            self.ledc.external_clock_hz = if conf & 3 != 1 || clock & (1 << 22) == 0 { 0 } else { match (clock >> 20) & 3 { 1 => 80_000_000, 2 => 17_500_000, 3 => 40_000_000, _ => 0 } };
+        if addr == PERIPH_BASE + 0x96048 || addr == PERIPH_BASE + 0x9604c {
+            let conf = self.pcr.read(0x48); let clock = self.pcr.read(0x4c);
+            // PCR_LEDC_SCLK_SEL (pcr_reg.h:552-562): 0=XTAL_CLK (48 MHz on
+            // the C5), 1=RC_FAST_CLK, 2=PLL_F80M_CLK.
+            self.ledc.external_clock_hz = if conf & 3 != 1 || clock & (1 << 22) == 0 { 0 } else { match (clock >> 20) & 3 { 0 => 48_000_000, 1 => 17_500_000, 2 => 80_000_000, _ => 0 } };
             self.refresh_optional(0x07);
         }
-        if addr == PERIPH_BASE + 0x9609c || addr == PERIPH_BASE + 0x960a0 {
-            let conf = self.pcr.read(0x9c); let clock = self.pcr.read(0xa0);
-            let source = match (clock >> 20) & 3 { 1 => 160_000_000, 2 => 40_000_000, 3 => 17_500_000, _ => 0 };
+        if addr == PERIPH_BASE + 0x960a4 || addr == PERIPH_BASE + 0x960a8 {
+            let conf = self.pcr.read(0xa4); let clock = self.pcr.read(0xa8);
+            // PCR_PWM_CLKM_SEL (pcr_reg.h:1221+): 0=XTAL_CLK, 1=RC_FAST_CLK,
+            // 2=PLL_F160M_CLK.
+            let source = match (clock >> 20) & 3 { 0 => 48_000_000, 1 => 17_500_000, 2 => 160_000_000, _ => 0 };
             self.mcpwm.source_hz = source / (((clock >> 12) & 0xff) + 1) as u64;
             self.mcpwm.clock_enabled = conf & 3 == 1 && clock & (1 << 22) != 0 && source != 0;
             self.refresh_optional(0x14);

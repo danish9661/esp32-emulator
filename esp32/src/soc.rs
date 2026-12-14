@@ -365,6 +365,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.gpio.gpio.input
     }
     fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { crate::adc::valid_pin(pin) && self.periph.adc.analog.set_raw(pin, raw) }
+    fn temp_set(&mut self, millidegrees: i32) -> bool { self.periph.adc.set_temperature_celsius(millidegrees as f32 / 1000.0) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> { crate::adc::valid_pin(pin).then(|| self.periph.adc.analog.observation(pin)) }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) { self.periph.adc.analog.set(pin, src); }
     fn set_touch_input(&mut self, pin: u8, touched: bool) { self.periph.adc.set_touch_input(pin, touched); }

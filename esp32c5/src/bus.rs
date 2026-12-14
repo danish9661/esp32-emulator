@@ -225,8 +225,14 @@ impl SocBus {
         }
         self.uart_pins = self.board.uses_uart_pins();
         self.board_edges = self.board.uses_gpio_edges();
+        // The C5 has one HP I2C (SOC_HP_I2C_NUM 1, soc_caps.h:269); bus 1 is the LP I2C
+        // (SOC_LP_I2C_NUM 1, :288), whose registers carry the HP map.
         for (bus, address, device) in self.board.i2c_devices() {
-            if bus == 0 { self.periph.i2c.attach(address, device); }
+            match bus {
+                0 => self.periph.i2c.attach(address, device),
+                1 => self.periph.lp_i2c.attach(address, device),
+                _ => {}
+            }
         }
         for (pin, level) in self.board.input_levels() {
             self.irq_dirty |= self.periph.gpio.set_input(pin, level);
@@ -1155,6 +1161,33 @@ impl SocBus {
         if before != self.periph.pcnt.irq() { self.irq_dirty = true; }
     }
 
+    /// DIGI continuous words into the GDMA IN channel of trigger 8
+    /// (SOC_GDMA_TRIG_PERIPH_ADC0 = 8, IDF v5.5.4 esp32c5 gdma_channel.h:16),
+    /// mirroring the C6 bus hook (the C5 clone had no drain at all, so its
+    /// DIGI FIFO never moved): one service opportunity drains the ADC's
+    /// fixed 16-word FIFO and scatters it framed by EOF_NUM (the guest
+    /// builds descriptors with suc_eof=0). Without a running trigger-8
+    /// channel the words stay queued for a later arm.
+    #[cold]
+    #[inline(never)]
+    fn adc_dma_step(&mut self) {
+        let Some(ch) = self.periph.gdma.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { self.periph.gdma.gdma.refresh_adc_in_armed(); return };
+        let mut bytes = [0u8; 64];
+        let mut n = 0usize;
+        while n < 16 {
+            let Some(word) = self.periph.adc.digi_next() else { break };
+            bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            n += 1;
+        }
+        if n == 0 { return; }
+        let mut channel = self.periph.gdma.gdma.inp[ch];
+        let mut irq_changed = false;
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
+        self.irq_dirty |= irq_changed;
+        self.periph.gdma.gdma.inp[ch] = channel;
+        self.periph.gdma.gdma.refresh_adc_in_armed();
+    }
+
     fn devices(&mut self, cycles: u32) {
         if self.periph.work_pending { self.pending_work(cycles); }
         // Board time advances before peripheral callbacks; inputs are delivered after them.
@@ -1173,6 +1206,9 @@ impl SocBus {
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
         self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
+        // DIGI conversions queued by this tick move into SRAM in the same round (empty FIFO:
+        // one length test), as on the C6.
+        if self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.gdma.adc_in_armed() { self.adc_dma_step(); }
         // Comparator zero-det filter period counts on this same budget (once per round;
         // the device's two set entries would double-deliver a Device::tick).
         self.irq_dirty |= self.periph.ana_cmpr_step(cycles as u64);
@@ -1300,6 +1336,43 @@ mod parlio_dma_tests {
         fn name(&self) -> &'static str { "parlio-test" }
         fn rmt_frame(&mut self, pin: u8, bits: &[bool]) { self.0.lock().unwrap().push((pin, bits.to_vec())); }
     }
+    /// Guest-shaped ADC continuous ring on the C5 (IDF `adc_hal_digi_dma_link`
+    /// shape, as the C6 test): suc_eof=0 circular descriptors, frame EOF from
+    /// DMA_CONF.EOF_NUM. The C5 bus had no DIGI drain hook at all before this.
+    #[test]
+    fn guest_shaped_adc_ring_eofs_on_eof_num_without_suc_eof_bits() {
+        const ADC: u32 = 0x6000_e000;
+        let (desc, buf) = (SRAM_LOW + 0x100, SRAM_LOW + 0x200);
+        let mut bus = SocBus::new(1024, [0; 6]);
+        bus.periph.adc.analog.set_raw(0, 0x800);
+        bus.periph.adc.analog.set_raw(1, 0x400);
+        bus.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap();
+        bus.write32(ADC, 1 << 15).unwrap(); // SAR_PATT_LEN=1 -> 2 items
+        bus.write32(ADC + 0x50, (1 << 31) | 4).unwrap(); // TRANS | EOF_NUM=4 words per frame
+        bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
+        for i in 0..3u32 {
+            bus.write32(desc + 12 * i, (1 << 31) | 16).unwrap();
+            bus.write32(desc + 12 * i + 4, buf + 16 * i).unwrap();
+            bus.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % 3)).unwrap();
+        }
+        let c = &mut bus.periph.gdma.gdma.inp[0];
+        c.peri_sel = esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0;
+        c.conf1 = 1 << 12; // CHECK_OWNER
+        c.desc = desc;
+        c.running = true;
+        bus.periph.gdma.gdma.refresh_adc_in_armed();
+        bus.tick(24); // 8 APB ticks at 240 MHz CPU / 3 -> 4 conversions = first frame
+        assert_eq!(bus.periph.adc.digi_fifo_len(), 0, "fifo drained (len {}) armed {}", bus.periph.adc.digi_fifo_len(), bus.periph.gdma.gdma.adc_in_armed());
+        let c = &bus.periph.gdma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words");
+        assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
+        assert!(c.running, "circular ring keeps running");
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i}");
+        }
+    }
+
     #[test]
     fn unused_parlio_has_no_storage_clock_or_active_tick_entry() {
         use esp_periph::Device;
@@ -1835,5 +1908,28 @@ mod radio154_tests {
         bus.tick(46_080);
         assert_eq!(bus.radio154_take(), vec![(11, vec![0x02, 0x10, 0x2d])]);
         assert!(bus.radio154_take().is_empty(), "queued once, not per tick");
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    struct TwoBus;
+    impl esp_soc::BoardModel for TwoBus {
+        fn name(&self) -> &'static str { "two-bus" }
+        fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+            vec![(0, 0x40, Box::new(esp_periph::i2c::Reg8Device::new("b0", &[]))), (1, 0x41, Box::new(esp_periph::i2c::Reg8Device::new("b1", &[])))]
+        }
+    }
+
+    #[test]
+    fn board_devices_attach_on_bus0_and_bus1() {
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        bus.board = Box::new(TwoBus);
+        bus.attach_board_devices();
+        assert!(bus.periph.i2c.has_device(0x40), "bus 0 device on the HP I2C0");
+        assert!(bus.periph.lp_i2c.has_device(0x41), "bus 1 device on the LP I2C");
+        assert!(!bus.periph.i2c.has_device(0x41) && !bus.periph.lp_i2c.has_device(0x40), "no cross-attach");
     }
 }

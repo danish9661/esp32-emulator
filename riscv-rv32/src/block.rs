@@ -20,6 +20,9 @@
 //! - Reading ahead has no side effects (`fetch_ahead`), and a block is only built where it says
 //!   the fetch succeeds; the first instruction of an unreadable pc is the interpreter's step,
 //!   faults and all.
+//! - On the privileged profile (S31) blocks run only where fetch is untranslated
+//!   (`Cpu::blocks_allowed`); a translating fetch takes the interpreter's step, and compiled
+//!   regions are never entered with the profile on (their helpers do not translate).
 use crate::bus::Bus;
 use crate::decode::{decode_for, Comp, Insn, Op};
 use crate::exec::{exec_insn_inline, step_outcome, Trap};
@@ -154,7 +157,7 @@ pub(crate) fn ends_block(i: &Insn) -> bool {
     use Op::*;
     match i.op {
         Csrrs | Csrrc | Csrrsi | Csrrci => i.rs1 != 0,
-        Jal | Jalr | Beq | Bne | Blt | Bge | Bltu | Bgeu | Ecall | Ebreak | Mret | Wfi | FenceI | Illegal
+        Jal | Jalr | Beq | Bne | Blt | Bge | Bltu | Bgeu | Ecall | Ebreak | Mret | Sret | SfenceVma | Wfi | FenceI | Illegal
         | Csrrw | Csrrwi | CmPopret | CmPopretz => true,
         _ => false,
     }
@@ -165,10 +168,19 @@ impl Cpu {
     /// sleep, or take the interrupt the SoC presents.
     #[inline(always)]
     fn irq_acts(&self) -> bool {
-        match self.irq {
-            None => false,
-            Some(line) => self.mie_enabled() && (!self.clic || (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff > self.mil.max(self.mintthresh)),
+        use crate::state::{mstatus, privilege};
+        let Some(line) = self.irq else { return false };
+        let level = (line >> crate::exec::CLIC_IRQ_LEVEL_SHIFT) & 0xff;
+        if self.privileged {
+            // `exec::priv_irq`'s predicate (bit 17 is SMODE on this profile)
+            return if line & crate::exec::CLIC_IRQ_SMODE != 0 {
+                self.priv_mode < privilege::SUPERVISOR
+                    || (self.priv_mode == privilege::SUPERVISOR && self.mstatus & mstatus::SIE != 0 && level > self.sil.max(self.sintthresh))
+            } else {
+                self.priv_mode < privilege::MACHINE || (self.mie_enabled() && level > self.mil.max(self.mintthresh))
+            };
         }
+        self.mie_enabled() && (!self.clic || level > self.mil.max(self.mintthresh))
     }
 }
 
@@ -327,7 +339,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
     // and the interrupt test still passes: nothing in it could change either.
     let mut again: Option<Entry> = None;
     while used < budget {
-        let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+        let e = if again.is_some() && cpu.blocks_allowed() { again.take() } else if cpu.waiting || cpu.irq_acts() || !cpu.blocks_allowed() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
         let Some(e) = e else {
             used += 1;
             match step_one(cpu, bus) {
@@ -338,7 +350,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
         };
         let n = (e.n as u32).min(budget - used);
         // a whole block, no hardware loop counting, no break pending: its compiled code
-        if cpu.blocks.jit.is_some() && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break() {
+        if cpu.blocks.jit.is_some() && !cpu.privileged && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break() {
             if let Some(code) = jit_code(cpu, bus, (e.pc >> 1) as usize & (ENTRIES - 1)) {
                 let mut ctx = Ctx::new(bus);
                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and

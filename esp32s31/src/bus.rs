@@ -492,7 +492,7 @@ impl S31Bus {
         let mut channel = self.lp_dma.gdma.inp[ch];
         let mut irq_changed = false;
         let mut mem = DmaBus(Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache });
-        let _ = channel.receive_streaming_detailed(&mut mem, &bytes[..n * 4], Self::peripheral, &mut irq_changed);
+        let _ = channel.receive_adc_frame(&mut mem, &bytes[..n * 4], self.adc.digi_eof_num() * 4, Self::peripheral, &mut irq_changed);
         self.lp_dma.gdma.inp[ch] = channel;
     }
 
@@ -1111,7 +1111,7 @@ impl S31Bus {
     }
 
     pub(crate) fn set_hart(&mut self, hart: usize) { self.hart = hart; }
-    pub(crate) fn reset_hart(&mut self, hart: usize) { self.reservations[hart] = None; self.interrupts.clic[hart] = Default::default(); }
+    pub(crate) fn reset_hart(&mut self, hart: usize) { self.reservations[hart] = None; self.interrupts.clic[hart] = esp_periph::clic::ClicCore { smode: true, ..Default::default() }; }
     pub fn refresh_irq(&mut self, threshold: u32) -> Option<u32> {
         if !self.cores.clic_on(self.hart) { return None; }
         self.interrupts.refresh_core(self.hart, self.peripheral_irqs(), threshold)
@@ -1120,8 +1120,15 @@ impl S31Bus {
     fn clic_offset(&self, address: u32, bytes: usize) -> Option<(usize, u32)> {
         // Fixed S31 clic_reg.h names only 0x10800000. The actual ROM uses this
         // same address on both harts. No public evidence for a +64KiB remote alias.
-        let off = address.checked_sub(CLIC_BASE)?;
-        off.checked_add(bytes as u32).filter(|&end| end <= 0x2000).map(|_| (self.hart, off))
+        // The supervisor apertures Linux's DT names (esp32s31.dts, integration/v6.18-esp32s31):
+        // 0x10a00000 this hart's bank, 0x10a10000 the other hart's — the same register bank
+        // through a second window, mode bits included.
+        let (hart, off) = match address {
+            0x10a0_0000..=0x10a0_1fff => (self.hart, address - 0x10a0_0000),
+            0x10a1_0000..=0x10a1_1fff => (self.hart ^ 1, address - 0x10a1_0000),
+            _ => (self.hart, address.checked_sub(CLIC_BASE)?),
+        };
+        off.checked_add(bytes as u32).filter(|&end| end <= 0x2000).map(|_| (hart, off))
     }
     fn clic_register(off: u32) -> bool { matches!(off & !3, 0 | 4 | 0x1000..=0x10bc) }
     /// HP and LP peripheral space (soc/reg_base.h: DR_REG_*_BASE between 0x2000_0000 and 0x20ff_ffff).

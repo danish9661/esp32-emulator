@@ -1701,6 +1701,24 @@ pub unsafe extern "C" fn esp32sim_bridge_adc_get(e: *mut Emu, pin: u32) -> u64 {
     emu.m.bus().adc_observation(pin as u8).map_or(u64::MAX, |o| ((o.generation & 0xffff_ffff) << 16) | u64::from(o.raw))
 }
 
+/// Supply the host die temperature in millidegrees Celsius (e.g. 37_500 for
+/// 37.5 C). The value is stored at the chip's TSENS model consume point, so
+/// guest temperature reads convert from it through the model exactly as from
+/// silicon (classic/S3/S31 in-engine models; shared inferred raw8 transfer
+/// 128 + 2*(T-25), 0.5 C per count). Returns 0 on success, -1 for a null
+/// emulator or a chip with no consumable TSENS model (C3/C5/C6/H2/P4 refuse
+/// via the `SocBus::temp_set` default rather than inventing behavior).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_temp_set(e: *mut Emu, millidegrees: i32) -> i32 {
+    if e.is_null() { return -1; }
+    // SAFETY: exclusive access is the ABI contract.
+    let emu = unsafe { &mut *e };
+    if emu.m.bus().temp_set(millidegrees) { 0 } else { -1 }
+}
+
 /// Drive a capacitive touch pad's host-side touched state (classic
 /// GPIO4/0/2/15/13/12/14/27/33/32, S3 GPIO1..=14): a touched pad measures
 /// ~300 counts against the ~1000 untouched default in the guest's
@@ -2813,6 +2831,46 @@ mod tests {
         unsafe { crate::esp32sim_delete(p) };
     }
 
+    /// Sweep-2 C5 LEDC bridge snapshot: a guest-programmed C5 LEDC channel
+    /// (real C5 PCR offsets, esp32c5/tests/pwm.rs sequence) must be visible
+    /// through esp32sim_bridge_pwm_hz/duty. Before the C5 PCR offset fix the
+    /// guest's clock-enable writes landed on the C6-cloned +0x34/+0x38, the
+    /// source clock stayed 0, and the buzzer cell read Silent/0 Hz forever.
+    #[test]
+    fn c5_bridge_pwm_snapshot_reports_guest_ledc() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32c5".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "C5 bridge factory");
+        // SAFETY: no snapshot before the guest programs anything.
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, -1.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, u32::MAX);
+        // PCR LEDC_CONF +0x48 / SCLK_CONF +0x4c (IDF v5.5.4 esp32c5 pcr_reg.h):
+        // clock on, XTAL (sel 0) enabled.
+        c5_write(p, 0x6009_6048, 1);
+        c5_write(p, 0x6009_604c, 1 << 22);
+        c5_write(p, 0x6009_1038, 1 << 4); // GPIO ENABLE_W1TS pin4
+        // LEDC timer0 (LEDC base 0x60007000): 8-bit, divider 1.0, PARA_UP.
+        c5_write(p, 0x6000_70d0, 3); // LEDC_CLK_CONF src=XTAL
+        c5_write(p, 0x6000_70a0, 8 | (256 << 5) | (1 << 26));
+        c5_write(p, 0x6000_7008, 64 << 4); // CH0_DUTY 25%
+        c5_write(p, 0x6000_700c, 1 << 31); // DUTY_START
+        c5_write(p, 0x6000_7000, 4 | (1 << 4)); // SIG_OUT_EN | PARA_UP, timer 0
+        c5_write(p, 0x6009_1ae4, 0); // GPIO4 matrix: LEDC ch0 (C5 signal 0)
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::C5(m) = &mut emu.m else { panic!("C5 bridge machine") };
+            m.bus.tick(10_000); // duty latches at the first timer wrap
+        }
+        // SAFETY: p live; bridge reads the machine bus snapshot.
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, 48_000_000.0 / 256.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, 16384);
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
     #[test]
     fn spi_slave_gpio_callback_edges_release_only_the_registered_cs() {
         use esp_soc::board::NoBoard;
@@ -3499,6 +3557,128 @@ mod tests {
         assert_ne!(unsafe { esp32sim_bridge_gpio_get(p, 50) }, -1, "touch INT pin described");
         assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 2, 1) }, 0);
         unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// `esp32sim_bridge_adc_set` accepts the P4/S31 ADC pads and the count is what the
+    /// guest's own conversion reads back (P4 LP one-shot DATA, S31 SAR1_DATA_STATUS).
+    #[test]
+    fn bridge_adc_set_feeds_p4_and_s31_guest_reads() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "P4 bridge machine constructs");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_adc_set(p, 16, 1234) }, 0, "GPIO16 is ADC1 ch0 on the P4");
+        assert_eq!(unsafe { esp32sim_bridge_adc_set(p, 15, 1) }, 1, "GPIO15 is not an ADC pad on the P4");
+        assert_eq!(unsafe { esp32sim_bridge_adc_set(p, 16, 4096) }, 1, "past the 12-bit count");
+        let meas1 = 0x5012_700c; // LP_ADC MEAS1_CTRL2: EN_PAD ch0 + START_FORCE, then START rises
+        p4_write(p, meas1, (1 << 19) | (1 << 18));
+        p4_write(p, meas1, (1 << 19) | (1 << 18) | (1 << 17));
+        assert_eq!(p4_read(p, meas1) & 0xffff, 1234, "guest-visible MEAS1_DATA_SAR");
+        assert_eq!(unsafe { esp32sim_bridge_adc_get(p, 16) } & 0xffff, 1234, "observation tracks the conversion");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+
+        // SAFETY: as above.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32s31".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "S31 bridge machine constructs");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_adc_set(p, 42, 1234) }, 0, "GPIO42 is ADC1 ch0 on the S31");
+        assert_eq!(unsafe { esp32sim_bridge_adc_set(p, 41, 1) }, 1, "GPIO41 is not an ADC pad on the S31");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+            let adc = esp32s31::analog_sensors::ADC_BASE;
+            m.bus.write32(adc + 0x1c, 0).unwrap(); // pattern item0: ch0
+            m.bus.write32(adc, 1 << 25).unwrap(); // CONTINUE on, PATT_LEN 0
+            m.bus.write32(adc + 0x08, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN, TARGET 2
+            m.bus.tick(2); // one paced conversion
+            assert_eq!(m.bus.read32(adc + 0x40).unwrap() & 0xfff, 1234, "guest-visible SAR1_DATA_STATUS");
+        }
+        // SAFETY: p is live and exclusively borrowed for this call.
+        assert_eq!(unsafe { esp32sim_bridge_adc_get(p, 42) } & 0xffff, 1234, "observation tracks the conversion");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// `esp32sim_bridge_temp_set` (millidegrees C): the classic/S3/S31 TSENS
+    /// models surface the host value at their guest read points (raw8 =
+    /// 128 + 2*(T-25), so 37.5 C -> 153); C5/C6 have no TSENS model in-engine
+    /// and refuse (-1), as does a null emulator.
+    #[test]
+    fn bridge_temp_set_drives_tsens_guest_reads() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: the null is the bad argument under test; nothing may be dereferenced.
+        assert_eq!(unsafe { esp32sim_bridge_temp_set(std::ptr::null_mut(), 37_500) }, -1);
+
+        // Classic: SENS_SAR_SLAVE_ADDR3 (+0x44 at DR_REG_SENS_BASE 0x3FF48800):
+        // TSENS_RDY_OUT bit 30 + TSENS_OUT [29:22] (sens_reg.h:351-356).
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32".as_ptr(), 5, 4, 0) };
+        assert!(!p.is_null(), "classic bridge factory");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, 0, "classic accepts host temp");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::Esp32(m) = &mut emu.m else { panic!("classic bridge machine") };
+            let v = m.bus.read32(0x3ff4_8844).unwrap();
+            assert_ne!(v & (1 << 30), 0, "TSENS_RDY_OUT set");
+            assert_eq!((v >> 22) & 0xff, 153, "37.5 C -> raw8 153");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+
+        // S3: SENS_SAR_TSENS_CTRL at RTC_CNTL +0x850: TSENS_READY bit 8 + raw [7:0].
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, 0, "S3 accepts host temp");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+            let v = m.bus.periph.read32(0x6000_8000 + 0x850);
+            assert_ne!(v & (1 << 8), 0, "TSENS_READY set");
+            assert_eq!(v & 0xff, 153, "37.5 C -> raw8 153");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+
+        // S31: TSENS_CTRL at DR_REG_TSENS_BASE asserts READY once POWER_UP is set.
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32s31".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "S31 bridge machine constructs");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, 0, "S31 accepts host temp");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+            let base = esp32s31::analog_sensors::TSENS_BASE;
+            m.bus.write32(base, (1 << 22) | (1 << 12)).unwrap();
+            let v = m.bus.read32(base).unwrap();
+            assert_ne!(v & (1 << 8), 0, "TSENS_READY set");
+            assert_eq!(v & 0xff, 153, "37.5 C -> raw8 153");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+
+        // C5/C6: no consumable TSENS model in-engine — the seam refuses (-1)
+        // rather than inventing silicon behavior.
+        for board in [b"esp32c5".as_slice(), b"esp32c6".as_slice()] {
+            // SAFETY: board slice readable for its length; ptr exclusively owned until delete.
+            let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
+            assert!(!p.is_null(), "bridge factory for {}", String::from_utf8_lossy(board));
+            // SAFETY: p is live and exclusively borrowed for this call.
+            assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, -1, "{} refuses: no TSENS model", String::from_utf8_lossy(board));
+            // SAFETY: p is live, uniquely owned, and not subsequently used.
+            unsafe { crate::esp32sim_delete(p) };
+        }
     }
 
     #[test]

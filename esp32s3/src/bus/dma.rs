@@ -865,8 +865,8 @@ impl SocBus {
     /// mirroring the C3/C6 bus hook: one service opportunity drains the ADC's fixed 16-word
     /// FIFO into a stack buffer (no allocation, no work when it is empty or no trigger-8
     /// channel runs) and scatters it streaming: a descriptor closes when full (IN_DONE), and
-    /// IN_SUC_EOF follows when the filled descriptor carries SUC_EOF -- the ADC driver's
-    /// frame-complete signal. Without a running trigger-8 channel the words stay queued for a
+    /// IN_SUC_EOF follows at each EOF_NUM frame boundary (the guest builds
+    /// descriptors with suc_eof=0; the ADC count is the frame signal). Without a running trigger-8 channel the words stay queued for a
     /// later arm.
     #[cold]
     #[inline(never)]
@@ -882,7 +882,7 @@ impl SocBus {
         if n == 0 { return; }
         let mut channel = self.periph.gdma.inp[ch];
         let mut irq_changed = false;
-        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.inp[ch] = channel;
         self.periph.gdma.refresh_adc_in_armed();

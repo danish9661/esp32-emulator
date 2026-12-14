@@ -120,6 +120,9 @@ impl SarAdcS31 {
         Some(v)
     }
     pub fn digi_fifo_len(&self) -> u32 { u32::from(self.fifo_len) }
+    /// DMA_CONF.EOF_NUM [15:0]: conversions per DMA frame (see the shared
+    /// model's `digi_eof_num`); the bus frames the FIFO stream by it.
+    pub fn digi_eof_num(&self) -> u32 { self.ram.read(DMA_CONF) & 0xffff }
     pub fn digi_conv_done(&self) -> bool { self.digi_done }
     pub fn digi_overflow(&self) -> bool { self.digi_overflow }
     pub fn timer_on(&self) -> bool { self.ram.read(CTRL2) & (1 << 24) != 0 }
@@ -478,6 +481,9 @@ impl TsensS31 {
         self.temperature_celsius = Some(celsius.clamp(-40.0, 125.0));
         true
     }
+    /// The host temperature currently stored, if any (chip reboot carries it
+    /// across, like the analog host seams).
+    pub fn temperature_celsius(&self) -> Option<f32> { self.temperature_celsius }
     fn temp_raw(&self) -> Option<u32> {
         self.temperature_celsius.map(|t| (128.0 + (t - 25.0) * 2.0).round().clamp(0.0, 255.0) as u32)
     }

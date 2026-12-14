@@ -14,6 +14,9 @@ impl Soc for C5 {
     type Core = Cpu;
     type Bus = SocBus;
     const NAME: &'static str = "esp32c5";
+    /// IDF v5.5.4 components/bootloader/Kconfig.projbuild: BOOTLOADER_OFFSET_IN_FLASH
+    /// defaults to 0x2000 if IDF_TARGET_ESP32C5.
+    const BOOTLOADER_OFFSET: usize = 0x2000;
     const ROM_ELF: &'static str = "esp32c5_rev0_rom.elf";
     const CPU_HZ: u64 = periph::CPU_HZ;
     const CORES: usize = 1;

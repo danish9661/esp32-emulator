@@ -419,18 +419,24 @@ impl Device for SpiMemC6 {
 /// The analog I2C master (regi2c): two hosts, each a CTRL word — [7:0] slave block, [15:8]
 /// register, [23:16] data, [24] write, [25] busy — through which the ROM, IDF and the PHY blob
 /// reach the PLL, bias, ADC and RF trim registers. Written values read back per (block,
-/// register), like the S3 model. Two things the blobs poll for must come back set:
-/// `ANA_CONF0.BBPLL_CAL_DONE`, and the RF block's (0x63) status bits — its registers read as
-/// 0xff until written, which is what the PHY's calibration loops wait for.
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+/// register), like the S3 model. Three things the blobs poll for must come back set:
+/// `ANA_CONF0.BBPLL_CAL_DONE`; the RF block's (0x63) status bits — its registers read as
+/// 0xff until written, which is what the PHY's calibration loops wait for; and the RF PLL
+/// charge-pump calibration done: libphy's `rfpll_chgp_cal` pulses block 0x62 register 15
+/// bit 5 (after clearing bits 6/5) through the ROM write-mask helper and polls register 14
+/// bit 7 for done (100 x 20 us, then `chgp_cal no done`). The start write completes
+/// synchronously here (the ModemBb pattern in `wifi.rs`): register 14 reads back with
+/// bit 7 set, its result bits 4:0 as stored (0, the value the timeout path used).
+pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c, chgp_done: bool }
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
-    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default() } }
+    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default(), chgp_done: false } }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
         // the RF block (0x63): register 0 is the sigma-delta modulator status the PHY's
         // `wait_i2c_sdm_stable` polls for 0x5b; the other status registers read all-ones
-        self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 })
+        let v = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
+        if self.chgp_done && c & 0xffff == 0x0e62 { v | (0x80 << 16) } else { v }
     }
 }
 impl Device for AnaMst {
@@ -442,9 +448,46 @@ impl Device for AnaMst {
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
+        if off == 0x00 || off == 0x04 {
+            self.ana.write(0, v);
+            // block 0x62 register 15 bit 5 is the chgp_cal start (see the struct docs)
+            if v & (1 << 24) != 0 && v & 0xffff == 0x0f62 { self.chgp_done = v & (0x20 << 16) != 0; }
+        }
         self.ram.write(off, v);
         WriteEffect::NONE
+    }
+}
+
+#[cfg(test)]
+mod ana_mst_chgp_cal_tests {
+    use super::*;
+
+    /// The ROM's regi2c helpers (`esp_rom_hp_regi2c_esp32c6.c` in IDF 5.5.4) drive this
+    /// block with CTRL words: a read is a bare `(reg << 8) | block` write, the byte comes
+    /// back in [23:16]; a masked write is read-modify-write with bit 24 set. Replay
+    /// `rfpll_chgp_cal`'s exact sequence (libphy disassembly, docs/evidence/c6-radio-cca):
+    /// block 0x62, register 15 bits 6/5 <- 0, bit 5 <- 1 (start), then poll register 14
+    /// bit 7. Before the start write the done bit reads 0; after it, 1 — synchronously,
+    /// with the result bits 4:0 reading as stored (0), as on the old timeout path.
+    #[test]
+    fn chgp_cal_done_follows_the_register15_start_write() {
+        let mut a = AnaMst::new();
+        let rd = |a: &mut AnaMst, key: u32| { a.write(0, key); (a.read(0) >> 16) as u8 };
+        let wr_mask = |a: &mut AnaMst, key: u32, bit: u32, val: bool| {
+            let cur = rd(a, key);
+            let byte = if val { cur | (1 << bit) } else { cur & !(1 << bit) };
+            a.write(0, (1 << 24) | ((byte as u32) << 16) | key);
+        };
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);
+        wr_mask(&mut a, 0x0f62, 6, false);
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // cleared, not started yet
+        wr_mask(&mut a, 0x0f62, 5, true);          // start
+        let status = rd(&mut a, 0x0e62);
+        assert_eq!(status & 0x80, 0x80);           // done, first poll
+        assert_eq!(status & 0x1f, 0);              // result field, as stored
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // a later clear disarms it again
     }
 }
 
@@ -895,6 +938,19 @@ impl Peripherals {
     /// Advance every clocked device by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB-domain
     /// timers, the RTC slow clock), with delivered-tick accounting so a slow clock never drifts.
     pub fn tick(&mut self, cycles: u64) { Dispatch::tick(self, cycles); }
+
+    /// Light-sleep tick (sleep.rs): silicon gates the HP/APB clocks for the
+    /// whole sleep while the LP (RTC slow) clock keeps running (IDF
+    /// re-adjusts esp_timer after wake because the APB timers stopped).
+    /// Advance the clock tree's accounting but deliver only the RTC-slow
+    /// delta, to LP system alone (the LP timer alarm and its watchdog);
+    /// every APB-domain device freezes. Called only while
+    /// `sleep_mode == SLEEP_LIGHT`, so the awake path is unchanged.
+    pub fn tick_rtc_slow(&mut self, cycles: u64) {
+        let mut slow = 0u64;
+        self.clock.advance(&Self::CLOCKS, cycles, |d, t| if d == ClockDomain::RtcSlow { slow = t; });
+        if slow != 0 { Device::tick(&mut self.lpsys, slow); }
+    }
 
     /// CPU cycles until the earliest device deadline (systimer, TIMG, the radio's air-time and
     /// timer countdowns, a running RMT channel), conservative by one device tick;

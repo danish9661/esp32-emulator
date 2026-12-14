@@ -121,6 +121,26 @@ impl GdmaInCh {
         result
     }
 
+    /// ADC DIGI frame scatter: the frame boundary is the ADC controller's
+    /// EOF_NUM count (`frame_bytes` already drained words), not a descriptor
+    /// SUC_EOF bit -- IDF's `adc_hal_digi_dma_link` builds every descriptor
+    /// with suc_eof=0 and the driver ISR keys on IN_SUC_EOF at each EOF_NUM
+    /// frame. A descriptor that fills mid-frame closes with IN_DONE only;
+    /// the descriptor (or partial descriptor) carried to the frame boundary
+    /// closes with IN_DONE|IN_SUC_EOF and is reported as `eof_desc`. A
+    /// descriptor carrying its own SUC_EOF bit still EOFs on completion
+    /// (the two signals union in the streaming scatter). A zero frame
+    /// (EOF_NUM unset) falls back to the streaming suc_eof-bit rule alone.
+    pub fn receive_adc_frame(&mut self, bus: &mut impl Bus, data: &[u8], frame_bytes: u32,
+        is_periph: impl Fn(u32) -> bool, irq_changed: &mut bool) -> bool {
+        if frame_bytes == 0 { return self.receive_streaming(bus, data, is_periph, irq_changed); }
+        let before = self.int_raw;
+        let result = self.scatter_mode_detailed(bus, data, Some(frame_bytes), false, true, is_periph);
+        if result.is_err() { self.fail_receive(irq_changed); }
+        *irq_changed |= self.int_raw != before;
+        result.is_ok()
+    }
+
     /// Hand a filled or EOF-ended IN descriptor back to the CPU (its length, owner, SUC_EOF) and
     /// move the channel to the next one. False when the write-back faults.
     pub fn close(&mut self, bus: &mut impl Bus, dw0: u32, next: u32, eof: bool) -> bool {
@@ -192,10 +212,12 @@ impl GdmaInCh {
             pos += n;
             r.buf_pos += n as u32;
             r.rx_eof_pos = if suc_eof_flags { r.rx_eof_pos.wrapping_add(n as u32) } else { r.rx_eof_pos + n as u32 };
-            // Streaming: a full descriptor closes at once, EOF iff its SUC_EOF bit is set.
-            let eof = if suc_eof_flags { r.buf_pos == d.size && d.eof } else { eof_bytes == Some(r.rx_eof_pos) || finish };
+            // Streaming: a full descriptor closes at once, EOF iff its SUC_EOF bit is set
+            // or the byte count reaches a caller frame boundary (`eof_bytes`, the ADC
+            // EOF_NUM frame in `receive_adc_frame` -- both signals union here).
+            let eof = if suc_eof_flags { (r.buf_pos == d.size && d.eof) || eof_bytes == Some(r.rx_eof_pos) } else { eof_bytes == Some(r.rx_eof_pos) || finish };
             // Keep a final full descriptor pending in VS_EOF mode until VSYNC marks it.
-            if (suc_eof_flags && r.buf_pos == d.size)
+            if (suc_eof_flags && (r.buf_pos == d.size || eof))
                 || (!suc_eof_flags && (eof || (r.buf_pos == d.size && (eof_bytes.is_some() || pos < data.len())))) {
                 r.close_detailed(bus, control, d.next, eof)?;
             }

@@ -129,6 +129,43 @@ mod tests {
         assert_eq!(b.read32(PMU + 0x410).unwrap() & 0x1f, 5, "LP_CLKRST_RESET_CAUSE (+0x10)");
     }
 
+    /// Guest-sequence light sleep (IDF v5.5.4 sleep_modes.c:1423 ->
+    /// esp32c6/pmu_sleep.c:364-386 pmu_sleep_start): the LP-timer alarm is
+    /// armed, the wakeup-enable word and the deep/light flag are written,
+    /// SLEEP_REQ is set, and the guest polls PMU_HP_EXT.INT_RAW's SOC_WAKEUP
+    /// bit (PMU+0x15c bit 31) until the wake. The APB domain must freeze for
+    /// the whole sleep (silicon gates the HP clocks; IDF re-adjusts
+    /// esp_timer after wake because the APB timers stopped), so TG0's
+    /// interrupt watchdog must not fire while asleep.
+    #[test]
+    fn guest_sequence_light_sleep_wakes_poll_and_freezes_timg_wdt() {
+        let mut b = SocBus::new(1024, [0; 6]);
+        let timg0 = 0x6000_8000u32; // C6 TIMG0 block 0x08 (periph.rs device table)
+        b.write32(timg0 + 0x4c, 2 << 16).unwrap(); // WDT prescaler 2
+        b.write32(timg0 + 0x50, 5).unwrap(); // stage-0 hold 5 steps (10 APB ticks)
+        b.write32(timg0 + 0x48, (1 << 31) | (1 << 29)).unwrap(); // WDT_EN, stage 0 interrupt
+        b.write32(timg0 + 0x60, 1).unwrap(); // feed
+        b.write32(timg0 + 0x70, 2).unwrap(); // INT_ENA watchdog bit (C3/C6 WDT int bit 1)
+        b.periph.lpsys.slow_ticks = 99;
+        asleep(&mut b, false, 100);
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        let mut woke = false;
+        for _ in 0..400 {
+            b.tick(100_000);
+            assert_eq!(b.read32(timg0 + 0x74).unwrap() & 2, 0, "TG0 INT_WDT fired during light sleep: the APB domain must freeze while asleep");
+            assert!(!b.periph.lpsys.sw_reset, "no watchdog reset during light sleep");
+            if b.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "LP timer woke light sleep within budget");
+        assert_ne!(b.read32(PMU + 0x15c).unwrap() & (1 << 31), 0, "SOC_WAKEUP raw latched for the guest poll");
+        let mut fired = false;
+        for _ in 0..10 {
+            b.tick(1_000);
+            if b.read32(timg0 + 0x74).unwrap() & 2 != 0 { fired = true; break; }
+        }
+        assert!(fired, "TG0 INT_WDT still fires after wake (not permanently disabled)");
+    }
+
     #[test]
     fn an_awake_chip_has_no_sleep_wake_pending() {
         let mut b = SocBus::new(1024, [0; 6]);

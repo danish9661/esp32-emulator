@@ -11,7 +11,6 @@ use emu_core::{Bus, Fault};
 use esp_periph::clic::CLIC_EXT_OFFSET;
 use esp_periph::Misc;
 use esp_soc::{BoardModel, CoreState, GpioState, NoBoard, Soc};
-use riscv_rv32::exec::{CLIC_IRQ_LEVEL_SHIFT, CLIC_IRQ_SHV};
 use riscv_rv32::Cpu;
 
 /// Mask ROM reset / cold-boot vector (IDF v6.1 `SOC_IROM_MASK_LOW` for S31).
@@ -196,6 +195,9 @@ pub struct BoardInputs {
     /// eFuse read-register values (register offset, value) the board was programmed with at the
     /// factory, e.g. USER_DATA word 0 at 0x88 where a board records its revision. Empty = blank chip.
     pub efuse: Vec<(u32, u32)>,
+    /// The PSRAM die's mode registers MR0,MR1,MR2,MR3,MR4,MR8 (`PsramController::attach_mode`);
+    /// `None` leaves the die unattached, as IDF's flows tolerate.
+    pub psram_mode: Option<[u8; 6]>,
 }
 
 impl BoardInputs {
@@ -206,7 +208,7 @@ impl BoardInputs {
         let mut sfdp = vec![0x53, 0x46, 0x44, 0x50, 0x05, 0x01, 0x00, 0xff, 0x00, 0x05, 0x01, 0x10, 0x80, 0x00, 0x00, 0xff];
         sfdp.extend([0xff; 0x70]);
         Self { flash_id: [0xef, 0x40, 0x18], sfdp, bias: [0; 2], perif_glitch: 0, dig_reg: [0; 4], bod: 0,
-            bbpll_hz: 480_000_000, idle_level: Some(false), inputs: vec![(36, true)], psram_bytes: 0, flash_status: 0, efuse: Vec::new() }
+            bbpll_hz: 480_000_000, idle_level: Some(false), inputs: vec![(36, true)], psram_bytes: 0, flash_status: 0, efuse: Vec::new(), psram_mode: None }
     }
 
     /// Winbond W25Q16 (0xef4015) — 2 MiB, matching the IDF hello_world image header
@@ -241,6 +243,13 @@ impl BoardInputs {
                 (0x30, 1 << 1), (0x38, 8 << 5),
             ], ..Self::devkit_w25q128() }
     }
+    /// ESP32-S31-Function-CoreBoard-1: 16 MiB NOR (the devkit's W25Q128 model) and the
+    /// ESP32-S31's 16 MiB in-package AP Memory octal PSRAM, whose MR2 density code 5 is 16 MiB
+    /// in the U-Boot SPL's decode (Espressif U-Boot integration/v2024.07-esp32s31
+    /// board/espressif/esp32s31/spl_psram.c). The other mode bytes are the model's AP defaults.
+    pub fn function_coreboard_1() -> Self {
+        Self { psram_bytes: 16 << 20, psram_mode: Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]), ..Self::devkit_w25q128() }
+    }
     pub fn apply(&self, b: &mut S31Bus, mac: [u8; 6]) -> Result<(), String> {
         let a = &mut b.analog; a.set_bias(self.bias); a.set_perif_glitch(self.perif_glitch); a.set_dig_reg(self.dig_reg); a.set_bod_register(self.bod);
         b.mspi.attach_flash(self.flash_id, self.flash_status).map_err(|e| format!("{e:?}"))?;
@@ -249,6 +258,7 @@ impl BoardInputs {
         for &(pin, level) in &self.inputs { b.pads.set_input(pin, Some(level)).map_err(|e| format!("{e:?}"))?; }
         b.mspi.set_bbpll_input(Some(self.bbpll_hz)).map_err(|e| format!("{e:?}"))?;
         if self.psram_bytes != 0 { b.set_psram_size(self.psram_bytes)?; }
+        if let Some(mode) = self.psram_mode { b.psram_controller.attach_mode(mode).map_err(|e| format!("{e:?}"))?; }
         if !self.efuse.is_empty() {
             // The shadow words start at RD_WR_DIS0 (0x2c): register `off` is word (off - 0x2c) / 4.
             let mut image = crate::efuse::ReadImage::blank_development();
@@ -624,6 +634,34 @@ impl SocBus {
         let running = g.read(0xa0 + (conf0 & 3) * 8) & (3 << 23) == 0;
         Some(if conf0 & 1 << 2 != 0 && running { g.read(channel * 0x14 + 0x10) >> 4 & 0x1f_ffff != 0 } else { conf0 & 1 << 3 != 0 })
     }
+    /// Host PWM snapshot for a matrix-routed LEDC channel (the `pwm_output`
+    /// bridge contract other chips serve): frequency from the channel's
+    /// timer (source clock, divider, duty resolution as in `ledc.rs`
+    /// `period_cycles`) and the in-effect duty normalized to 65535, through
+    /// the matrix invert. None unless the pin routes to an LEDC channel with
+    /// SIG_OUT_EN set on a running timer -- the same gate `ledc_output`
+    /// applies to levels. MCPWM channels have no frequency snapshot here
+    /// (levels only, as before).
+    fn ledc_pwm_snapshot(&self, pin: u8) -> Option<(f64, u32)> {
+        let (signal, invert) = self.inner.pads.routed_signal(pin as usize)?;
+        let (group, ch) = match signal { 126..=133 => (0, signal - 126), 230..=237 => (1, signal - 230), _ => return None };
+        let g = &self.inner.ledc.groups[group];
+        let conf0 = g.read(ch * 0x14);
+        if conf0 & 1 << 2 == 0 { return None; }
+        let tconf = g.read(0xa0 + (conf0 & 3) * 8);
+        if tconf & (3 << 23) != 0 { return None; }
+        let (res, div) = (tconf & 0x1f, u64::from((tconf >> 5) & 0x3_ffff));
+        if res == 0 || div < 256 { return None; }
+        let hz = self.ledc_source_hz()[group];
+        if hz == 0 { return None; }
+        let period = 1u64 << res;
+        let full = period * 16;
+        let duty_r = u64::from(g.read(ch * 0x14 + 0x10)).min(full);
+        let mut duty = ((duty_r * 65535 + full / 2) / full) as u32;
+        if invert { duty = 65535 - duty; }
+        Some((hz as f64 * 256.0 / div as f64 / period as f64, duty))
+    }
+
     /// The LEDC groups' source clocks (HP_SYS_CLKRST LEDC_CTRL0, register storage here).
     fn ledc_source_hz(&self) -> [u64; 2] {
         let ctrl = self.inner.unmodelled.get(&crate::ledc::CLK_CTRL).copied().unwrap_or(0);
@@ -802,16 +840,12 @@ impl SocBus {
         }
     }
 
-    /// Each core's CLIC candidate in `clic_std` packing (`riscv_rv32::exec::CLIC_IRQ_*`).
+    /// Each core's CLIC candidate in `clic_std` packing (`riscv_rv32::exec::CLIC_IRQ_*`):
+    /// the best M-mode interrupt, else the best S-mode one (`CLIC_IRQ_SMODE`).
     fn core_irqs(&self) -> [Option<u32>; 2] {
         std::array::from_fn(|core| {
             if !self.inner.cores.clic_on(core) { return None; }
-            let c = &self.inner.interrupts.clic[core];
-            c.candidate().filter(|&(id, _)| id >= CLIC_EXT_OFFSET as usize).map(|(id, level)| {
-                (id as u32 - CLIC_EXT_OFFSET)
-                    | level << CLIC_IRQ_LEVEL_SHIFT
-                    | if c.vectored(id) { CLIC_IRQ_SHV } else { 0 }
-            })
+            interrupts::pack(&self.inner.interrupts.clic[core])
         })
     }
 
@@ -877,6 +911,8 @@ impl SocBus {
 }
 
 impl esp_soc::SocBus for SocBus {
+    fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.ledc_pwm_snapshot(pin) }
+
     fn i2s_input(&mut self, port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { self.inner.i2s.get_mut(port).map(|i| i.rx_input()) }
     fn cycles(&self) -> u64 {
         self.cycles
@@ -1156,6 +1192,8 @@ impl esp_soc::SocBus for SocBus {
         { let mut ble = std::mem::take(&mut self.inner.ble); let cycles = self.cycles; ble.reset(cycles); inner.ble = ble; }
         // The Ethernet relay selection is host-side too (classic EMAC reset keeps it).
         inner.emac.relay = self.inner.emac.relay;
+        // The host ambient temperature is host-side too: it survives the reset.
+        if let Some(t) = self.inner.tsens.temperature_celsius() { inner.tsens.set_temperature_celsius(t); }
         // The card in the socket and its counters are host-side too: they survive
         // the reset, route included, as on the S3 and classic.
         inner.sdmmc.host.devices = std::mem::take(&mut self.inner.sdmmc.host.devices);
@@ -1240,6 +1278,15 @@ impl esp_soc::SocBus for SocBus {
     fn gpio_release_input(&mut self, pin: u8) {
         let _ = self.inner.pads.set_input(pin as usize, None);
         self.irq_dirty = true;
+    }
+
+    fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) { self.inner.adc.analog.set(pin, src); }
+    // ADC1 ch0..7 = GPIO42..49, ADC2 ch0..7 = GPIO50..57 (`adc_pin`, analog_sensors.rs, citing
+    // IDF v6.1 soc/esp32s31/include/soc/adc_channel.h ADC1_GPIO42_CHANNEL 0 .. ADC2_GPIO57_CHANNEL 7).
+    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { (42..=57).contains(&pin) && self.inner.adc.analog.set_raw(pin, raw) }
+    fn temp_set(&mut self, millidegrees: i32) -> bool { self.inner.tsens.set_temperature_celsius(millidegrees as f32 / 1000.0) }
+    fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
+        ((42..=57).contains(&pin)).then(|| self.inner.adc.analog.observation(pin))
     }
 
     fn gpio_input(&self) -> u64 {
@@ -1473,10 +1520,11 @@ impl Bus for SocBus {
         if self.inner.periph.systimer.irqs() != before {
             self.irq_dirty = true;
         }
-        self.inner.clocks.mpll.advance(
-            cycles,
-            self.inner.analog.master_enabled() && self.inner.clocks.modem_on(),
-        );
+        // No analog-master/modem-clock condition: the S31 MPLL is "fully digital — no regi2c"
+        // (Espressif U-Boot integration/v2024.07-esp32s31 board/espressif/esp32s31/spl_psram.c),
+        // and that SPL calibrates it on silicon without enabling either. PMU power
+        // (Mpll::set_power) still gates advancement inside the model.
+        self.inner.clocks.mpll.advance(cycles);
         self.inner.clocks.advance_calibration(cycles);
         if self.inner.i2c.iter().any(|i| i.is_active()) {
             // The controllers count their source clock (XTAL, 40 MHz) in CLK_CONF's divider.
@@ -1615,6 +1663,47 @@ mod tests {
         }
         assert_eq!(BoardInputs::hello_w25q16().flash_id, [0xef, 0x40, 0x15]);
         for bytes in [0, 3 << 20, 32 << 20, 512 << 10] { assert!(BoardInputs::devkit_sized(bytes).is_none(), "{bytes}"); }
+    }
+
+    /// Function-CoreBoard-1: 16 MiB PSRAM whose MR2 density code 5 the U-Boot SPL decodes
+    /// as 16 MiB (spl_psram.c `psram_mode_reg_init`); applying attaches that die mode.
+    #[test]
+    fn function_coreboard_1_preset_sizes_the_psram_die() {
+        let inputs = BoardInputs::function_coreboard_1();
+        assert_eq!(inputs.psram_bytes, 16 << 20);
+        assert_eq!(inputs.psram_mode, Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]));
+        assert_eq!(inputs.flash_id, [0xef, 0x40, 0x18]);
+        let mut bus = crate::bus::S31Bus::new();
+        inputs.apply(&mut bus, [0; 6]).unwrap();
+        assert_eq!(bus.psram_controller.mode(), Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]));
+        assert_eq!(BoardInputs::devkit_w25q128().psram_mode, None);
+    }
+
+    /// U-Boot SPL `psram_mpll_init` (espressif/u-boot integration/v2024.07-esp32s31
+    /// @e5dff8d3, board/espressif/esp32s31/spl_psram.c): PMU power-up, clear
+    /// MSPI_CAL_STOP, write fb_div=24, poll MSPI_CAL_END (ANA_PLL_CTRL0 bit 8) —
+    /// with the analog I2C master and the modem clock both off. The S31 MPLL is
+    /// fully digital ("no regi2c"), so calibration completes on PMU power alone;
+    /// unpowered it must not complete (the retained power gate).
+    #[test]
+    fn mpll_calibration_completes_without_analog_master_or_modem_clock() {
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        bus.write32(crate::clocks::BASE + 0x40, 0).unwrap(); // MODEM_CTRL0 gate off
+        assert!(!bus.inner.analog.master_enabled() && !bus.inner.clocks.modem_on());
+        // SPL calibration start + fb_div (500 MHz: (24 << 3) | ref1).
+        bus.write32(crate::clocks::BASE + 0x174, 0).unwrap();
+        bus.write32(crate::clocks::LP_BASE + 0x54, (24 << 3) | 1).unwrap();
+        bus.tick(100);
+        assert_eq!(bus.read32(crate::clocks::BASE + 0x174).unwrap() & (1 << 8), 0, "unpowered: no CAL_END");
+        // SPL PMU power-up: IMMEDIATE_CK tie-highs, then HP_ACTIVE all-PLL XPD.
+        bus.write32(0x2070_40f4, (1 << 19) | (1 << 23) | (1 << 27) | (1 << 22)).unwrap();
+        bus.write32(0x2070_40f4, (1 << 26) | (1 << 30)).unwrap();
+        bus.write32(0x2070_401c, 0x5dc0_0000).unwrap();
+        bus.tick(15);
+        assert_eq!(bus.read32(crate::clocks::BASE + 0x174).unwrap() & (1 << 8), 0);
+        bus.tick(1);
+        assert_ne!(bus.read32(crate::clocks::BASE + 0x174).unwrap() & (1 << 8), 0, "MSPI_CAL_END without analog master/modem");
     }
 
     /// EX265: a store to plain memory no longer ends the dispatch when the interrupt refresh it
@@ -1766,6 +1855,31 @@ mod tests {
         assert!(pin(&bus));
         bus.write32(GPIO_BASE + 0xaf4 + 8 * 4, 126 | 1 << 9).unwrap(); // OUT_INV_SEL
         assert!(!pin(&bus));
+    }
+
+    /// The host PWM snapshot (`pwm_output`, the bridge contract): a routed
+    /// LEDC channel reports its timer frequency and in-effect duty; the
+    /// matrix invert flips the duty, and SIG_OUT_EN=0 reports no snapshot.
+    #[test]
+    fn ledc_pwm_snapshot_reports_frequency_and_duty() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let ch = LEDC_BASE[0];
+        bus.write32(IO_MUX_BASE + 8 * 4, 0x1200).unwrap();
+        bus.write32(GPIO_BASE + 0x38, 1 << 8).unwrap();
+        bus.write32(GPIO_BASE + 0xaf4 + 8 * 4, 126).unwrap();
+        bus.write32(crate::ledc::CLK_CTRL, 2 << 3).unwrap(); // group0 source PLL_F80M
+        bus.write32(ch + 0xa0, 8 | (800 << 5) | (1 << 26)).unwrap(); // timer0: 8-bit, divider 800/256
+        bus.write32(ch + 8, 64 << 4).unwrap(); // duty 25% of 256
+        bus.write32(ch + 0xc, 1 << 31).unwrap(); // DUTY_START
+        bus.write32(ch, 1 << 2 | 1 << 4).unwrap(); // SIG_OUT_EN | PARA_UP
+        assert_eq!(esp_soc::SocBus::pwm_output(&bus, 8), Some((100_000.0, 16384)), "80 MHz / 3.125 / 256 = 100 kHz, 25% duty");
+        bus.write32(GPIO_BASE + 0xaf4 + 8 * 4, 126 | 1 << 9).unwrap(); // OUT_INV_SEL
+        assert_eq!(esp_soc::SocBus::pwm_output(&bus, 8), Some((100_000.0, 65535 - 16384)));
+        bus.write32(ch, 1 << 4).unwrap(); // SIG_OUT_EN clear
+        assert_eq!(esp_soc::SocBus::pwm_output(&bus, 8), None);
+        assert_eq!(esp_soc::SocBus::pwm_output(&bus, 9), None, "unrouted pin has no snapshot");
     }
 
     /// A board that records the RMT frames delivered to it.
@@ -2039,6 +2153,25 @@ mod tests {
         assert_eq!(c.eof_desc, desc);
         assert!(!c.running, "the chain ends at the null link");
         assert_eq!(bus.inner.adc.digi_fifo_len(), 0, "the FIFO drained");
+    }
+
+    /// A host raw count on ADC1 ch0 (GPIO42) is what the guest's timed DIGI conversion reads.
+    #[test]
+    fn adc_set_raw_feeds_the_saradc_guest_reads() {
+        use emu_core::Bus;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 42, 1234), "ADC1 ch0 = GPIO42");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 41, 1), "GPIO41 is not an ADC pad");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 58, 1), "GPIO58 is not an ADC pad");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 42, 4096), "past the 12-bit count");
+        let adc = crate::analog_sensors::ADC_BASE;
+        bus.write32(adc + 0x1c, 0).unwrap(); // item0: ch0
+        bus.write32(adc, 1 << 25).unwrap(); // CONTINUE on, PATT_LEN 0
+        bus.write32(adc + 0x08, (1 << 24) | (2 << 12)).unwrap(); // CTRL2 TIMER_EN, TARGET 2
+        bus.tick(2); // one paced conversion
+        assert_eq!(bus.read32(adc + 0x40).unwrap() & 0xfff, 1234, "SAR1_DATA_STATUS data field");
+        assert_eq!(esp_soc::SocBus::adc_observation(&bus, 42).unwrap().raw, 1234);
+        assert!(esp_soc::SocBus::adc_observation(&bus, 41).is_none());
     }
 
     /// MISO by DMA fills the AXI-GDMA IN chain of SPI2's trigger 1; only the descriptor holding the

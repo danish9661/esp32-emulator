@@ -1,0 +1,22 @@
+[emu] ROM loaded from /home/alice/Documents/simulator/sperte/esp32sim/.tmp-vitest/esp-roms/esp32s31_rev0_rom.elf
+[emu] ROM boot from reset vector 0x2f800000
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f040000,len:0x9444
+entry 0x2f040000
+
+U-Boot SPL 2024.07 (Nov 18 2026 - 17:56:13 +0000)
+ESP32-S31 SPL active
+flash-qio: QE set failed, staying DIO
+Trying to boot from NOR
+
+[emu] stop: Halted — core0 19200000000 + core1 0 insns in 133.4s wall = 143.9 Minsn/s; emulated 60.000s (19200000000 cycles); 0 exceptions, 0 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+
+esp32s31: cycles=19200000000 flash=16384KiB CLI Machine path (ROM boot + --boot app MMU map)
+esp32s31: 0 unmodelled peripheral registers used as storage
+esp32s31: 0 peripheral registers whose model refused an access (dropped; last value written): 
+esp32s31: GP-SPI2 0 transfers
+[emu] blocks: 4360 built (1 cache flushes) core0, 0 (0) core1; jit: 0 compiled, 0 KB code

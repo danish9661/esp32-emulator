@@ -1062,7 +1062,11 @@ impl SocBus {
         }
         // Reads may flush before the periodic backstop. Refresh for either edge
         // of a clocked source, without breaking every block that polls MMIO.
-        self.irq_dirty |= self.periph.tick(cycles as u64);
+        // Light sleep gates the CPU/APB clocks in silicon while the RTC slow
+        // clock keeps running: advance only the RTC-slow domain (sleep.rs,
+        // mirroring classic esp32/src/bus.rs tick). One predictable branch
+        // while awake; deep sleep keeps the full tick path unchanged.
+        self.irq_dirty |= if self.sleep_mode == crate::sleep::SLEEP_LIGHT { self.periph.tick_rtc_slow(cycles as u64) } else { self.periph.tick(cycles as u64) };
         if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
         // ULP FSM hook (ulp.rs): restart timer + slices run here, after the
         // RTC slow clock advanced, awake or asleep alike (classic parity).

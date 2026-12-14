@@ -383,6 +383,50 @@ fn responses_short_and_long() {
     assert_eq!(h.read(reg::RESP0) >> 9 & 0xf, CardState::Tran as u32);
 }
 
+/// CMD58 on the SD bus is not READ_OCR: that meaning (R3, stuff argument) is
+/// SPI-only (SD spec §7.3.1.3; IDF `sdmmc_init_ocr` sends it only when
+/// `host_is_spi`, the OCR otherwise coming from ACMD41's R3). In SD mode
+/// index 58 is the optional class-11 READ_EXTR_MULTI (adtc/R1/data, SCR
+/// CMD_SUPPORT bit 35, §4.7.4 and §5.7.2.4), which this card does not
+/// implement: its CSD CCC lists classes 0, 2, 4, 5, 8, 10 and its SCR
+/// advertises only CMD23 of the CMD_SUPPORT bits. So CMD58 goes unanswered,
+/// the host raises RTO with CMD_DONE, and RESP0 keeps the previous response:
+/// sent right after CMD8 that residue is the R7 echo, sent after ACMD41 it
+/// is the ready OCR — the s31 fixture's `RINTSTS=0x104` with a
+/// correct-looking OCR (0xc0ff8000) was that residue, not a CMD58 reply.
+/// The identification that follows is unaffected, and CMD3's R6 reports the
+/// illegal command once (status bit 22).
+#[test]
+fn cmd58_in_sd_mode_times_out_and_resp0_keeps_the_previous_response() {
+    let (mut h, mut m) = host();
+    send(&mut h, &mut m, 0, 0, 0);
+    assert_eq!(send(&mut h, &mut m, 8, 0x1aa, CMD_RESP), int::CMD_DONE, "CMD8 answered");
+    assert_eq!(h.read(reg::RESP0), 0x1aa);
+    assert_eq!(send(&mut h, &mut m, 58, 0, CMD_RESP), int::RTO | int::CMD_DONE, "CMD58 in idle: no response");
+    assert_eq!(h.read(reg::RESP0), 0x1aa, "RESP0 untouched: still CMD8's R7, not an OCR");
+    assert_eq!(h.stats.timeouts, 1);
+    loop {
+        send(&mut h, &mut m, 55, 0, CMD_RESP);
+        send(&mut h, &mut m, 41, 0x40ff_8000, CMD_RESP);
+        if h.read(reg::RESP0) & 1 << 31 != 0 { break; }
+    }
+    assert_eq!(h.read(reg::RESP0), 0xc0ff_8000, "ACMD41 ready: OCR in RESP0");
+    assert_eq!(send(&mut h, &mut m, 58, 0, CMD_RESP), 0x104, "the s31 fixture line: RTO | CMD_DONE");
+    assert_eq!(h.read(reg::RESP0), 0xc0ff_8000, "still ACMD41's OCR, left by the unanswered CMD58");
+    assert_eq!(h.stats.timeouts, 2);
+    assert_eq!(send(&mut h, &mut m, 2, 0, CMD_RESP | CMD_RESP_LONG), int::CMD_DONE, "CMD2 still answers R2");
+    send(&mut h, &mut m, 3, 0, CMD_RESP);
+    assert_eq!(h.read(reg::RESP0), 0xe624_4500, "R6: RCA, ident/ready, ILLEGAL_COMMAND reported once");
+    send(&mut h, &mut m, 7, RCA_ARG, CMD_RESP);
+    send(&mut h, &mut m, 13, RCA_ARG, CMD_RESP);
+    assert_eq!(h.read(reg::RESP0) & status::ILLEGAL_COMMAND, 0, "the report cleared it");
+    m.desc(RAM, des0::OWN | des0::CH | des0::LD, 512, RAM + 0x1000, 0);
+    arm(&mut h, 512, RAM);
+    assert_eq!(send(&mut h, &mut m, 17, 0, CMD_RESP | CMD_DATA), int::CMD_DONE | int::DATA_OVER, "CMD17 unaffected");
+    assert_eq!(&m.0[0x1000..0x1200], &image()[..512]);
+    assert_eq!(h.stats.bytes_read, 512);
+}
+
 /// IDMAC on, interrupts enabled, `bytes` in blocks of 512.
 fn arm(h: &mut Sdmmc, bytes: u32, first: u32) {
     h.write(reg::CTRL, CTRL_INT_ENABLE | CTRL_USE_INTERNAL_DMA | 1 << 5);

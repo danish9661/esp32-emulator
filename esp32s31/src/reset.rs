@@ -41,6 +41,10 @@ impl ResetControl {
         // Retain reset-length programming but do not claim a physical pulse width.
         // Guest RMW (esp_cpu_reset → hpcoreN_sw_reset=1) keeps STAT_VECTOR_SEL=1 and
         // may also set LOCKUP_RESET_EN; only the low/OCD-halt bits in 0x2000_ffff are rejected.
+        // A plain trigger write (only SW_RESET) is how Espressif's OpenSBI resets the chip for
+        // SBI SRST (opensbi integration/v1.6-esp32s31 platform/generic/espressif/esp32s31/
+        // esp32s31.c `s31_system_reset`, writel(BIT(20))): the reset takes the default vector.
+        if value == SW_RESET { self.request(core, Cause::Software); return Ok(()); }
         if value & 0x6000_ffff != 1 << 30 { return Err(Fault::Prohibited); }
         self.controls[core] = value & 0xc00f_0000;
         if value & SW_RESET != 0 { self.request(core, Cause::Software); }
@@ -59,6 +63,8 @@ mod tests {
         r.write(BASE, RESET | SW_RESET).unwrap(); assert_eq!(r.read(BASE), Ok(RESET));
         assert_eq!(r.request, Some(CpuReset { cores: [Some(Cause::Software), None] }));
         r.write(BASE + 4, RESET | SW_RESET).unwrap(); assert_eq!(r.request, Some(CpuReset { cores: [Some(Cause::Software), Some(Cause::Software)] }));
+        let mut o = ResetControl::default(); o.write(BASE, SW_RESET).unwrap();
+        assert_eq!(o.request, Some(CpuReset { cores: [Some(Cause::Software), None] })); assert_eq!(o.read(BASE), Ok(RESET));
         for value in [0, RESET | 1, RESET | (1 << 15), RESET | (1 << 29)] {
             assert_eq!(r.write(BASE, value), Err(Fault::Prohibited)); assert_eq!(r.read(BASE), Ok(RESET));
         }

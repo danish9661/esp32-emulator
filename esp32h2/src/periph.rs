@@ -380,18 +380,24 @@ impl Device for SpiMemH2 {
 /// The analog I2C master (regi2c): two hosts, each a CTRL word — [7:0] slave block, [15:8]
 /// register, [23:16] data, [24] write, [25] busy — through which the ROM, IDF and the PHY blob
 /// reach the PLL, bias, ADC and RF trim registers. Written values read back per (block,
-/// register), like the S3 model. Two things the blobs poll for must come back set:
-/// `ANA_CONF0.BBPLL_CAL_DONE`, and the RF block's (0x63) status bits — its registers read as
-/// 0xff until written, which is what the PHY's calibration loops wait for.
-pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c }
+/// register), like the S3 model. Three things the blobs poll for must come back set:
+/// `ANA_CONF0.BBPLL_CAL_DONE`; the RF block's (0x63) status bits — its registers read as
+/// 0xff until written, which is what the PHY's calibration loops wait for; and the RF PLL
+/// charge-pump calibration done: libphy's `rfpll_chgp_cal` pulses block 0x62 register 15
+/// bit 5 (after clearing bits 6/5) through the ROM write-mask helper and polls register 14
+/// bit 7 for done (100 x 20 us, then `chgp_cal no done`). The start write completes
+/// synchronously here (the ModemBb pattern): register 14 reads back with bit 7 set, its
+/// result bits 4:0 as stored (0, the value the timeout path used).
+pub struct AnaMst { ram: RegRam, pub ana: esp_periph::Regi2c, chgp_done: bool }
 impl Default for AnaMst { fn default() -> Self { Self::new() } }
 impl AnaMst {
-    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default() } }
+    pub fn new() -> Self { AnaMst { ram: RegRam::new(), ana: Default::default(), chgp_done: false } }
     fn ctrl_read(&self, off: u32) -> u32 {
         let c = self.ram.read(off);
         // the RF block (0x63): register 0 is the sigma-delta modulator status the PHY's
         // `wait_i2c_sdm_stable` polls for 0x5b; the other status registers read all-ones
-        self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 })
+        let v = self.ana.read(0, c, |key| match key { 0x0063 => &0x5b, k if k & 0xff == 0x63 => &0xff, _ => &0 });
+        if self.chgp_done && c & 0xffff == 0x0e62 { v | (0x80 << 16) } else { v }
     }
 }
 impl Device for AnaMst {
@@ -403,9 +409,47 @@ impl Device for AnaMst {
         }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
+        if off == 0x00 || off == 0x04 {
+            self.ana.write(0, v);
+            // block 0x62 register 15 bit 5 is the chgp_cal start (see the struct docs)
+            if v & (1 << 24) != 0 && v & 0xffff == 0x0f62 { self.chgp_done = v & (0x20 << 16) != 0; }
+        }
         self.ram.write(off, v);
         WriteEffect::NONE
+    }
+}
+
+#[cfg(test)]
+mod ana_mst_chgp_cal_tests {
+    use super::*;
+
+    /// The ROM's regi2c helpers (`esp_rom_regi2c_esp32h2.c` in IDF 5.5.4) drive this
+    /// block with CTRL words: a read is a bare `(reg << 8) | block` write, the byte comes
+    /// back in [23:16]; a masked write is read-modify-write with bit 24 set. Replay
+    /// `rfpll_chgp_cal`'s sequence (as disassembled on the C6, docs/evidence/c6-radio-cca;
+    /// the S31 model implements the same done bit from IDF v6.1 headers): block 0x62,
+    /// register 15 bits 6/5 <- 0, bit 5 <- 1 (start), then poll register 14 bit 7.
+    /// Before the start write the done bit reads 0; after it, 1 — synchronously, with
+    /// the result bits 4:0 reading as stored (0), as on the old timeout path.
+    #[test]
+    fn chgp_cal_done_follows_the_register15_start_write() {
+        let mut a = AnaMst::new();
+        let rd = |a: &mut AnaMst, key: u32| { a.write(0, key); (a.read(0) >> 16) as u8 };
+        let wr_mask = |a: &mut AnaMst, key: u32, bit: u32, val: bool| {
+            let cur = rd(a, key);
+            let byte = if val { cur | (1 << bit) } else { cur & !(1 << bit) };
+            a.write(0, (1 << 24) | ((byte as u32) << 16) | key);
+        };
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);
+        wr_mask(&mut a, 0x0f62, 6, false);
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // cleared, not started yet
+        wr_mask(&mut a, 0x0f62, 5, true);          // start
+        let status = rd(&mut a, 0x0e62);
+        assert_eq!(status & 0x80, 0x80);           // done, first poll
+        assert_eq!(status & 0x1f, 0);              // result field, as stored
+        wr_mask(&mut a, 0x0f62, 5, false);
+        assert_eq!(rd(&mut a, 0x0e62) & 0x80, 0);   // a later clear disarms it again
     }
 }
 
@@ -470,7 +514,12 @@ impl Pcr {
 impl Device for Pcr {
     fn read(&mut self, off: u32) -> u32 { Pcr::read(self, off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        self.ram.write(off, v);
+        // BUS_CLK_UPDATE +0x148 bit 0 (R/W/WTC, pcr_reg.h:2237-2241): written 1 to apply
+        // the pending SYSCLK_CONF/CPU_FREQ_CONF/AHB_FREQ_CONF writes, then automatically
+        // cleared by hardware; clk_ll_bus_update (clk_tree_ll.h:340-343 in IDF v5.5.4)
+        // polls it until 0, so the applied update reads back cleared (this model's updates
+        // are instantaneous, as on the C5 at its +0x144).
+        self.ram.write(off, if off == 0x148 { v & !1 } else { v });
         // IDF v5.5.4 soc/esp32h2/register/soc/pcr_reg.h: ECC_CONF at +0xd4 (READY bit 2
         // in the read mask above), ECC_RST_EN bit 1.
         if off == 0xd4 && v & 2 != 0 { WriteEffect::PERIPH_RESET } else { WriteEffect::NONE }
@@ -523,6 +572,9 @@ pub struct Peripherals {
     pub gpio: Gpio,
     pub io_mux: RegRam,
     pub i2c: esp_periph::i2c::I2c,
+    /// I2C_EXT1 (0x60005000; SOC_HP_I2C_NUM 2, soc_caps.h:267; reg_base.h DR_REG_I2C1_BASE),
+    /// board bus 1. EXT0 stays in `i2c` (board bus 0), as before.
+    pub i2c1: esp_periph::i2c::I2c,
     pub efuse: Efuse,
     pub spi0: SpiMemH2,
     pub spi1: SpiMemH2,
@@ -578,6 +630,7 @@ pub struct Peripherals {
 // Every peripheral, where it sits (4 KB block number from 0x60000000), and its interrupt sources.
 device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 6), (ClockDomain::Apb, 3), (ClockDomain::RtcSlow, 706), (ClockDomain::Cpu, 1)];
     0x04 "I2C0" optional (i2c) => [src::I2C_EXT0];
+    0x05 "I2C1" optional (i2c1) => [src::I2C_EXT1];
     0x0e "APB_SARADC" (adc) => [];
     0x00 "UART0" (uart[0]) => [src::UART0];
     0x01 "UART1" (uart[1]) => [src::UART1];
@@ -647,6 +700,10 @@ impl DeviceSet for Peripherals {
             let clock = self.pcr.read(0x24);
             self.i2c.set_external_clock_config(Some(((clock >> 12) & 255) | ((clock & 63) << 8) | (((clock >> 6) & 63) << 14) | (clock & (1 << 20))));
         }
+        if block == 0x05 {
+            let clock = self.pcr.read(0x2c); // PCR_I2C1_SCLK_CONF (pcr_reg.h:309+0x28 conf, +0x2c sclk)
+            self.i2c1.set_external_clock_config(Some(((clock >> 12) & 255) | ((clock & 63) << 8) | (((clock >> 6) & 63) << 14) | (clock & (1 << 20))));
+        }
         if block == 0x02 && (0x300..=0x35f).contains(&off) { self.flash_enc.sync_from_efuse(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT); }
         if block == 0x0e { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0xb2 { self.rng.now = self.clock.cycles() as u32; }
@@ -665,7 +722,7 @@ impl Peripherals {
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new_h2(CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
+            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
             efuse: efuse_h2(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemH2({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemH2({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the H2
@@ -745,6 +802,10 @@ impl Peripherals {
         }
         if addr == 0x6000_4004 && v & (1 << 5) != 0 && self.i2c.has_pinned_devices() {
             self.i2c.set_pins(self.i2c_pin(46).zip(self.i2c_pin(45)));
+        }
+        // I2CEXT1 CTR (0x60005004): SDA signal 56 / SCL signal 55 (gpio_sig_map.h:105-108).
+        if addr == 0x6000_5004 && v & (1 << 5) != 0 && self.i2c1.has_pinned_devices() {
+            self.i2c1.set_pins(self.i2c_pin(56).zip(self.i2c_pin(55)));
         }
         if addr == PERIPH_BASE + 0x9603c && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }   // PCR LEDC_CONF +0x3c (pcr_reg.h)
         if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }

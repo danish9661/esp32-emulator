@@ -132,7 +132,7 @@ impl Default for Interrupts {
         // HPCOREn_RESET_CAUSE[6:1] = 1 for POR. RESET_FLAG retains its documented reset 0;
         // no software-reset, watchdog or power-domain state machine is implied here.
         Self { map: [[0; SOURCES]; 2], clock: [0; 2], date: [38_834_448; 2],
-            clic: [ClicCore::default(), ClicCore::default()], reset_cause: [1 << 1; 2], inputs: None }
+            clic: [ClicCore { smode: true, ..ClicCore::default() }, ClicCore { smode: true, ..ClicCore::default() }], reset_cause: [1 << 1; 2], inputs: None }
     }
 }
 impl Interrupts {
@@ -197,12 +197,20 @@ impl Interrupts {
         }
         // Standard S31 threshold is the executing hart's CSR, not P4's MMIO register.
         self.clic[hart].thresh = (threshold & 0xff) << 24;
-        self.clic[hart].candidate().and_then(|(id, level)| {
-            if !(CLIC_EXT_OFFSET as usize..CLIC_IDS).contains(&id) { return None; }
-            let line = id as u32 - CLIC_EXT_OFFSET;
-            Some(line | level << riscv_rv32::exec::CLIC_IRQ_LEVEL_SHIFT | if self.clic[hart].vectored(id) { riscv_rv32::exec::CLIC_IRQ_SHV } else { 0 })
-        })
+        pack(&self.clic[hart])
     }
+}
+
+/// A core's CLIC candidate as the core takes it (`riscv_rv32::exec::CLIC_IRQ_*`): the best
+/// M-mode interrupt above the M threshold, else the best S-mode one (`CLIC_IRQ_SMODE`).
+/// Only external IDs (16..47) are presented, as before; core-local IDs never reach the core
+/// packing on this SoC, so bit 17 of a presented candidate is SMODE and never INTERNAL here.
+pub(crate) fn pack(c: &ClicCore) -> Option<u32> {
+    use riscv_rv32::exec::{CLIC_IRQ_LEVEL_SHIFT, CLIC_IRQ_SHV, CLIC_IRQ_SMODE};
+    let (id, level, s) = match c.candidate() { Some((id, l)) => (id, l, false), None => { let (id, l) = c.candidate_s()?; (id, l, true) } };
+    if !(CLIC_EXT_OFFSET as usize..CLIC_IDS).contains(&id) { return None; }
+    let line = id as u32 - CLIC_EXT_OFFSET;
+    Some(line | level << CLIC_IRQ_LEVEL_SHIFT | if c.vectored(id) { CLIC_IRQ_SHV } else { 0 } | if s { CLIC_IRQ_SMODE } else { 0 })
 }
 
 #[cfg(test)]
@@ -272,5 +280,21 @@ mod tests {
         assert!(i.refresh(Irqs { lcdcam: true, ..Irqs::default() }, 0x1f).is_some());
         assert_eq!(i.refresh(Irqs { lcdcam: true, ..Irqs::default() }, 0x3f), None, "threshold masks");
         assert_eq!(i.refresh(Irqs::default(), 0x1f), None, "masked source");
+    }
+    #[test]
+    fn s_mode_candidate_packs_smode_bit_and_loses_to_m() {
+        let mut i = Interrupts::default();
+        // CLIC id 20 with clicintattr.mode = 01 (S), routed from UART0 with plain PASS_LEVEL.
+        i.clic[0].write(0x1000 + 4 * 20, (0x40 << 24) | (1 << 22) | (1 << 8), 0xf);
+        i.matrix_write(0, 4 * UART0_SOURCE as u32, 20);
+        let p = i.refresh(Irqs { uart: true, ..Irqs::default() }, 0x1f).expect("S candidate");
+        assert_ne!(p & riscv_rv32::exec::CLIC_IRQ_SMODE, 0);
+        assert_eq!(p & 0x1f, 4); // line = id 20 - 16
+        // an M-mode candidate (id 21 from EFUSE) is presented first, SMODE bit clear
+        i.clic[0].write(0x1000 + 4 * 21, (0x20 << 24) | (3 << 22) | (1 << 8), 0xf);
+        i.matrix_write(0, 4 * EFUSE_SOURCE as u32, 21);
+        let p = i.refresh(Irqs { uart: true, efuse: true, ..Irqs::default() }, 0x1f).expect("M candidate");
+        assert_eq!(p & riscv_rv32::exec::CLIC_IRQ_SMODE, 0);
+        assert_eq!(p & 0x1f, 5);
     }
 }

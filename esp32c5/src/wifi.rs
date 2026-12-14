@@ -17,10 +17,14 @@ use esp_periph::{Device, RegRam, WriteEffect};
 ///   number it selects, and its band and centre frequency are stored alongside it
 ///   (`chan_band`/`chan_freq_mhz`, `esp_soc::wifi::channel_band`/`channel_freq_mhz`; an index
 ///   outside both bands stores the 2.4 GHz default band and 0 MHz).
+/// - **PWDET tone readback.** `+0x814` (WiFi phy) and `+0x80c` (802.15.4 phy
+///   `phy_pwdet_tone_start`, esp_ot_cli.elf 0x420c635c) both read back `7 << 14` while
+///   PWDET_CONF (`+0x810`) bit 0 is set, the tone-started state both libraries spin on.
 /// - **IQ estimate.** `ram_iq_est_enable` (from `dc_iq_est_new`, which the scan runs on every
 ///   channel) sets `+0x474` bit 0 (enable) then bit 1 (start) and spins on `+0x4A0` bit 16
-///   (done). There is no signal to estimate: done follows the start bit, and the result
-///   registers read as written, zero.
+///   (done). The 802.15.4 phy's `phy_iq_est_enable_new` is the same handshake at
+///   `+0x450`/`+0x47C`. There is no signal to estimate: done follows the start bit, and the
+///   result registers read as written, zero.
 pub struct ModemBb {
     ram: RegRam,
     chan_done: bool,
@@ -46,15 +50,18 @@ const IQ_EST: u32 = 0x474;
 const IQ_EST_START: u32 = 1 << 1;
 const IQ_EST_STATUS: u32 = 0x4a0;
 const IQ_EST_DONE: u32 = 1 << 16;
+const IQ_EST_NEW: u32 = 0x450;
+const IQ_EST_NEW_STATUS: u32 = 0x47c;
 
 impl Device for ModemBb {
     fn read(&mut self, off: u32) -> u32 {
         match off {
             // Inferred from libphy txdc_cal_new: ideal zero DC imbalance, synchronous completion.
             0x418 => self.ram.read(off) & 0x003f_ffff | (u32::from(self.ram.read(off) & 1 != 0) << 22),
-            0x814 => if self.ram.read(0x810) & 1 != 0 { 7 << 14 } else { 0 },
+            0x80c | 0x814 => if self.ram.read(0x810) & 1 != 0 { 7 << 14 } else { 0 },
             FREQ_STATUS => self.ram.read(off) & !FREQ_STATUS_DONE | if self.chan_done { FREQ_STATUS_DONE } else { 0 },
             IQ_EST_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
+            IQ_EST_NEW_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST_NEW) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
             _ => self.ram.read(off),
         }
     }

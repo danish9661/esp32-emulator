@@ -28,8 +28,12 @@ pub struct ClicCore {
     pub ip_latch: u64,
     /// IDs whose interrupt-matrix input is asserted now
     pub input: u64,
+    /// The hart has S mode (the ESP32-S31): `clicintattr.mode` is writable and mode 01 makes
+    /// the interrupt an S-mode one (`candidate_s`). Without it the mode reads 11 (M) always,
+    /// as on the P4 and C5, whose behavior is unchanged.
+    pub smode: bool,
 }
-impl Default for ClicCore { fn default() -> Self { ClicCore { mnlbits: 0, thresh: 0, ctrl: [0x1f << 24 | 3 << 22; CLIC_IDS], ip_latch: 0, input: 0 } } }
+impl Default for ClicCore { fn default() -> Self { ClicCore { mnlbits: 0, thresh: 0, ctrl: [0x1f << 24 | 3 << 22; CLIC_IDS], ip_latch: 0, input: 0, smode: false } } }
 impl ClicCore {
     fn edge(&self, id: usize) -> bool { self.ctrl[id] & (1 << 17) != 0 }
     pub fn pending(&self, id: usize) -> bool { if self.edge(id) { self.ip_latch & (1 << id) != 0 } else { self.input & (1 << id) != 0 } }
@@ -37,14 +41,28 @@ impl ClicCore {
     /// The 8-bit level of an ID: CTL with the bits below NLBITS read as ones.
     pub fn level(&self, id: usize) -> u32 { (self.ctrl[id] >> 24) | 0x1f }
     pub fn vectored(&self, id: usize) -> bool { self.ctrl[id] & (1 << 16) != 0 }
+    /// An S-mode interrupt (`smode` and `clicintattr.mode` = 01, the CLIC specification's
+    /// per-interrupt mode bits).
+    pub fn is_s(&self, id: usize) -> bool { self.smode && (self.ctrl[id] >> 22) & 3 == 1 }
+    /// The best pending, enabled S-mode interrupt (same arbitration as `candidate`); its
+    /// threshold is the hart's `sintthresh`, which the core applies.
+    pub fn candidate_s(&self) -> Option<(usize, u32)> {
+        let mut best: Option<(usize, u32)> = None;
+        for id in 0..CLIC_IDS {
+            if !self.is_s(id) || !self.enabled(id) || !self.pending(id) { continue; }
+            let l = self.level(id);
+            if best.is_none_or(|(_, b)| l >= b) { best = Some((id, l)); }
+        }
+        best
+    }
     /// The highest-level enabled, pending ID above the threshold, the higher ID on a tie (the
     /// RISC-V CLIC specification's rule): what the core takes if MIE is set and its own level
-    /// is lower.
+    /// is lower. S-mode IDs are not M candidates.
     pub fn candidate(&self) -> Option<(usize, u32)> {
         let thresh = self.thresh >> 24;
         let mut best: Option<(usize, u32)> = None;
         for id in 0..CLIC_IDS {
-            if !self.enabled(id) || !self.pending(id) { continue; }
+            if !self.enabled(id) || !self.pending(id) || self.is_s(id) { continue; }
             let l = self.level(id);
             if l > thresh && best.is_none_or(|(_, b)| l >= b) { best = Some((id, l)); }
         }
@@ -78,7 +96,12 @@ impl ClicCore {
             0x1000..=0x10bc => {
                 let id = ((off - 0x1000) / 4) as usize;
                 let before = self.ctrl[id];
-                self.ctrl[id] = (self.ctrl[id] & !mask) | (v & mask & 0xff07_0100) | 3 << 22;
+                // MODE (bits 23:22): writable only with S mode, and only mode 01 (S) sticks —
+                // anything else reads back 11 (M), as on every core without S mode where the
+                // forced 3 << 22 below is the previous behavior verbatim.
+                let mode = if self.smode && lanes & 4 != 0 { if (v >> 22) & 3 == 1 { 1 << 22 } else { 3 << 22 } }
+                    else if self.smode { self.ctrl[id] & (3 << 22) } else { 3 << 22 };
+                self.ctrl[id] = (self.ctrl[id] & !mask & !(3 << 22)) | (v & mask & 0xff07_0100) | mode;
                 // IDF acknowledges an edge with a 32-bit REG_SET_BIT of IP (interrupt_clic.h:321-324)
                 // and reconfigures SHV and TRIG with the same read-modify-write (interrupt_clic_ll.h:
                 // 99-102, esp_rom/patches/esp_rom_clic.c), which writes a pending IP back as 1: only a
@@ -87,5 +110,44 @@ impl ClicCore {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prog(c: &mut ClicCore, id: usize, level_byte: u32, mode: u32) {
+        c.write(0x1000 + 4 * id as u32, (level_byte << 24) | (mode << 22) | (1 << 8), 0xf);
+    }
+
+    #[test]
+    fn smode_off_mode_is_read_only_m() {
+        let mut c = ClicCore::default();
+        prog(&mut c, 20, 0x40, 1);
+        assert_eq!((c.ctrl[20] >> 22) & 3, 3);
+        assert!(!c.is_s(20));
+        c.set_input(1 << 20);
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(20));
+        assert_eq!(c.candidate_s(), None);
+    }
+
+    #[test]
+    fn smode_on_splits_candidates_by_mode() {
+        let mut c = ClicCore { smode: true, ..ClicCore::default() };
+        prog(&mut c, 20, 0x40, 1); // S, higher level
+        prog(&mut c, 21, 0x20, 3); // M
+        assert!(c.is_s(20) && !c.is_s(21));
+        c.set_input((1 << 20) | (1 << 21));
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(21));
+        assert_eq!(c.candidate_s().map(|(id, _)| id), Some(20));
+        // mode 01 is the only non-M sticking point: writing 00 or 10 reads back M
+        prog(&mut c, 20, 0x40, 0);
+        assert!(!c.is_s(20));
+        prog(&mut c, 20, 0x40, 1);
+        assert!(c.is_s(20));
+        // a write without the attribute byte lane keeps the mode
+        c.write(0x1000 + 4 * 20, 1 << 8, 0x3);
+        assert!(c.is_s(20));
     }
 }

@@ -272,6 +272,12 @@ impl esp_soc::SocBus for SocBus {
         self.irq_dirty |= before != u.irq();
     }
     fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
+    fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) { self.periph.adc.analog.set(pin, src); }
+    // ADC1 ch0..7 = GPIO16..23, ADC2 ch0..5 = GPIO49..54 (soc/esp32p4/include/soc/adc_channel.h).
+    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { ((16..=23).contains(&pin) || (49..=54).contains(&pin)) && self.periph.adc.analog.set_raw(pin, raw) }
+    fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
+        ((16..=23).contains(&pin) || (49..=54).contains(&pin)).then(|| self.periph.adc.analog.observation(pin))
+    }
     fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.periph.ledc.output(&self.periph.gpio.g, pin).or_else(|| self.periph.mcpwm.iter().find_map(|pwm| pwm.output(&self.periph.gpio.g, pin))) }
     fn gpio_set_input(&mut self, pin: u8, level: bool) {
         self.irq_dirty |= self.periph.gpio.g.set_input(pin, level);
@@ -395,6 +401,56 @@ mod tests {
         assert!(bus.periph.i2c1.has_device(0x38) && bus.periph.i2c1.has_device(0x18), "the board's I2C devices are gone");
         assert!(bus.periph.gpio.g.level(50));
         assert_eq!(bus.periph.i2s1.pcm, [1, 2, 3]);
+    }
+
+    /// Host raw counts reach both guest paths: the LP one-shot controller
+    /// (MEAS1_CTRL2 DATA/DONE) and the HP DIGI controller (DATA_STATUS + INT_RAW done).
+    #[test]
+    fn adc_set_raw_feeds_the_lp_oneshot_and_the_hp_digi_paths() {
+        use emu_core::Bus as _;
+        let mut bus = crate::bus::SocBus::new(16 << 20, [0; 6], (0, 3));
+        assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 16, 1234), "ADC1 ch0 = GPIO16");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 15, 1), "GPIO15 is not an ADC pad");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 24, 1), "GPIO24 is not an ADC pad");
+        assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 16, 4096), "past the 12-bit count");
+        assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 49, 7), "ADC2 ch0 = GPIO49");
+        // LP one-shot (adc_oneshot_ll_start shape): EN_PAD ch0 + START_FORCE, then START rises.
+        let meas1 = 0x5012_700c;
+        bus.write32(meas1, (1 << 19) | (1 << 18)).unwrap();
+        bus.write32(meas1, (1 << 19) | (1 << 18) | (1 << 17)).unwrap();
+        let v = bus.read32(meas1).unwrap();
+        assert_eq!(v & 0xffff, 1234, "MEAS1_DATA_SAR carries the host count");
+        assert_ne!(v & (1 << 16), 0, "MEAS1_DONE_SAR");
+        bus.write32(meas1, (1 << 19) | (1 << 18)).unwrap();
+        let v = bus.read32(meas1).unwrap();
+        assert_eq!(v & 0xffff, 1234, "the data survives START falling");
+        assert_eq!(v & (1 << 16), 0, "DONE drops with START");
+        // HP DIGI: pattern item0 = ADC1 ch1 (GPIO17), PATT_LEN 0, START rises.
+        assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 17, 2345));
+        bus.write32(0x500d_e018, (1u32 << 2) << 18).unwrap();
+        bus.write32(0x500d_e000, 1 << 1).unwrap();
+        assert_eq!(bus.read32(0x500d_e040).unwrap() & 0xfff, 2345, "SAR1_DATA_STATUS");
+        assert_ne!(bus.read32(0x500d_e054).unwrap() & (1 << 31), 0, "SAR1_DONE in INT_RAW");
+        assert_eq!(esp_soc::SocBus::adc_observation(&bus, 17).unwrap().raw, 2345);
+        assert!(esp_soc::SocBus::adc_observation(&bus, 24).is_none());
+    }
+
+    struct TwoBus;
+    impl BoardModel for TwoBus {
+        fn name(&self) -> &'static str { "two-bus" }
+        fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+            vec![(0, 0x40, Box::new(esp_periph::i2c::Reg8Device::new("b0", &[]))), (1, 0x41, Box::new(esp_periph::i2c::Reg8Device::new("b1", &[])))]
+        }
+    }
+
+    #[test]
+    fn board_devices_attach_on_bus0_and_bus1() {
+        let mut bus = crate::bus::SocBus::new(16 << 20, [0; 6], (0, 3));
+        bus.board = Box::new(TwoBus);
+        bus.attach_board_devices();
+        assert!(bus.periph.i2c1.has_device(0x40), "bus 0 device on I2C1 (the existing P4 convention)");
+        assert!(bus.periph.i2c0.has_device(0x41), "bus 1 device on I2C0");
+        assert!(!bus.periph.i2c1.has_device(0x41) && !bus.periph.i2c0.has_device(0x40), "no cross-attach");
     }
 
     #[test]

@@ -693,13 +693,38 @@ impl Device for ClassicUart {
 /// is actually waiting. Kept here so the guest INT_CLR handler can
 /// retire it with the SLP_WAKEUP raw bit. Cell because
 /// peripheral_event receives the bus by reference.
-pub struct ClassicRtc(pub RtcCntl, pub std::cell::Cell<bool>);
+pub struct ClassicRtc(pub RtcCntl, pub std::cell::Cell<bool>, /// Slow tick at the last
+    /// STATE0.SLEEP_EN rising edge (write-side, guest offset 0x18 bit 31):
+    /// the MIN_SLP_VAL origin both LOW_POWER_ST.RDY_FOR_WAKEUP below and the
+    /// ulp.rs FORCE_EN-clear WAKE latch count from. Entry is synchronous at
+    /// SLEEP_EN (sleep.rs module doc), so the write path observes it exactly.
+    pub u64);
 impl ClassicRtc {
     fn new() -> Self {
         let mut rtc = RtcCntl::with_wdt_base(0x8c);
         // IDF v5.5.4 rtc_cntl_reg.h:505-523: WAKEUP_ENA resets to 12.
         rtc.ram.write(0x34, 12 << 11);
-        Self(rtc, std::cell::Cell::new(false))
+        Self(rtc, std::cell::Cell::new(false), 0)
+    }
+    /// RTC_CNTL TIMER5_REG MIN_SLP_VAL (guest +0x2c bits [15:8],
+    /// rtc_cntl_reg.h:416-421; header reset default 0x80, ulp_run writes its
+    /// minimum 128 "set time until wakeup is allowed to the smallest
+    /// possible", ulp_fsm/ulp.c:88-89). Unwritten storage reads 0.
+    fn min_slp_val(&self) -> u64 {
+        u64::from((self.0.ram.read(0x2c) >> 8) & 0xff)
+    }
+    /// Slow tick at which RDY_FOR_WAKEUP asserts for the current entry:
+    /// entry plus MIN_SLP_VAL slow ticks.
+    pub(crate) fn rdy_ready_at(&self) -> u64 {
+        self.sleep_entry_slow().saturating_add(self.min_slp_val())
+    }
+    /// Slow ticks left until RDY_FOR_WAKEUP asserts (0 once asserted).
+    pub(crate) fn ticks_until_rdy(&self) -> u64 {
+        self.rdy_ready_at().saturating_sub(self.0.slow_ticks)
+    }
+    /// Slow tick of the last sleep entry (MIN_SLP_VAL origin).
+    pub(crate) fn sleep_entry_slow(&self) -> u64 {
+        self.2
     }
     /// Synchronous RTC FAST CRC. IDF v5.5.4 esp_rom/esp32/include/esp32/rom/rtc.h:172-181
     /// defines word address and LEN+1 words. The hardware CRC parameters are undocumented:
@@ -749,19 +774,29 @@ impl Device for ClassicRtc {
             0x40 => self.0.ram.read(0x44),
             0x44 => self.0.ram.read(0x44) & self.0.ram.read(0x3c),
             // ULP hook: LOW_POWER_ST at +0xc0. RDY_FOR_WAKEUP bit 19
-            // (rtc_cntl_reg.h:1817-1822) reads 1 — this model has no
-            // not-ready window before a WAKE can execute (the wake_up.S
-            // example polls exactly this bit). Bit 27 MAIN_STATE_IN_IDLE
-            // is not named in the classic header (only via the DIAG0 lump
-            // at the same address) but is defined for classic ESP32 in
-            // the TRM LOW_POWER_ST table and read by name in IDF's
-            // ulp_instruction_set WAKE example (READ_RTC_REG ..., 27, 1):
-            // 1 = main state machine idle (chip running normally),
+            // (rtc_cntl_reg.h:1817-1822, R/0 default 0: "1 if RTC controller
+            // is ready to execute WAKE instruction, 0 otherwise") is
+            // windowed here, the single compose point both the HP MMIO read
+            // and the ULP RD_REG path share: 0 while the chip runs normally
+            // and for MIN_SLP_VAL slow ticks after sleep entry, 1 once the
+            // window from the STATE0.SLEEP_EN rising edge (recorded in
+            // write() into field .2) has elapsed. Sourced semantics:
+            // ulp_instruction_set.rst:1149 "If WAKE instruction is executed
+            // while RTC_CNTL_RDY_FOR_WAKEUP is zero, it has no effect" and
+            // ulp.c:88-89 (MIN_SLP_VAL = "time until wakeup is allowed");
+            // adc.S's wake_up path reads exactly this bit to decide whether
+            // to WAKE or exit-and-retry-next-period. Bit 27
+            // MAIN_STATE_IN_IDLE is not named in the classic header (only
+            // via the DIAG0 lump at the same address) but is defined for
+            // classic ESP32 in the TRM LOW_POWER_ST table and read by name
+            // in IDF's ulp_instruction_set WAKE example (READ_RTC_REG ...,
+            // 27, 1): 1 = main state machine idle (chip running normally),
             // 0 = in sleep modes. Composed here from STATE0.SLEEP_EN
             // (ram 0x18 bit 31), the sleep-request bit sleep.rs acts on
             // and wake() clears, so it tracks the modelled sleep state.
             0xc0 => {
-                let v = self.0.read(off) | (1 << 19);
+                let rdy = self.0.ram.read(0x18) & (1 << 31) != 0 && self.ticks_until_rdy() == 0;
+                let v = (self.0.read(off) & !(1 << 19)) | (u32::from(rdy) << 19);
                 if self.0.ram.read(0x18) & (1 << 31) == 0 { v | (1 << 27) } else { v & !(1 << 27) }
             }
             _ => self.0.read(Self::off(off)),
@@ -782,6 +817,13 @@ impl Device for ClassicRtc {
         } else if off == 0x104 {
             // CRC result is read-only.
         } else {
+            // Sleep-entry edge for the RDY_FOR_WAKEUP window (read() 0xc0):
+            // STATE0 (guest 0x18, remap identity) SLEEP_EN bit 31 rising.
+            // HP MMIO and ULP WR_REG both land here; wake() clears the bit
+            // in ram directly, so the next entry re-records.
+            if off == 0x18 && v & (1 << 31) != 0 && self.0.ram.read(0x18) & (1 << 31) == 0 {
+                self.2 = self.0.slow_ticks;
+            }
             // The mask states the 4 KiB block range S3/C3/C6 callers already prove, so the shared
             // RtcCntl::write keeps main's code (no extra index masking).
             self.0.write(Self::off(off) & 0xfff, v);

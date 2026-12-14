@@ -2416,7 +2416,6 @@ mod tests {
     /// BMSR reflection, through the erased bus the bridge actually holds.
     #[test]
     fn trait_set_phy_link_drives_bmsr() {
-        use esp_soc::SocBus as _;
         let mut b = SocBus::new(0, [0; 6]);
         <SocBus as esp_soc::SocBus>::set_phy_link(&mut b, false).unwrap();
         assert_eq!(mdio_read(&mut b.periph, PHY_BMSR as u32) & BMSR_LINK as u32, 0, "host-driven link down reaches guest MDIO");

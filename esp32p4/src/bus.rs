@@ -385,12 +385,21 @@ impl SocBus {
         }
     }
 
-    /// The board's I2C devices on I2C1 (bus 0 of `BoardModel::i2c_devices`).
+    /// The board's I2C devices: bus 0 on I2C1 (the convention existing P4 boards return,
+    /// e.g. the Waveshare touch/codec), bus 1 on I2C0 (both HP controllers now mounted).
+    /// No gpio-waveform/uart-pins/board-edge caching as on the C5/H2: this bus has no
+    /// `ChipPins::P4` routes and no `uart_pins`/`board_edges` consumers, so those
+    /// BoardModel opt-ins stay inert here; released inputs are restored like the C5/H2.
     pub fn attach_board_devices(&mut self) {
         for (bus, address, device) in self.board.i2c_devices() {
-            if bus == 0 { self.periph.i2c1.attach(address, device); }
+            match bus {
+                0 => self.periph.i2c1.attach(address, device),
+                1 => self.periph.i2c0.attach(address, device),
+                _ => {}
+            }
         }
         for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
+        for pin in self.board.released_inputs() { esp_soc::SocBus::gpio_release_input(self, pin); }
     }
 
     /// I2S1's transmit DMA through the AHB-GDMA (trigger 4), paced by the frame rate: the frames

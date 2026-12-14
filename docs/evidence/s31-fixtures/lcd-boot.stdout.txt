@@ -1,0 +1,70 @@
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x166c
+load:0x2f06a2b0,len:0xc5c
+load:0x2f06cfb0,len:0x3370
+entry 0x2f06a2ba
+I (5) boot: ESP-IDF v6.1 2nd stage bootloader
+I (5) boot: Multicore bootloader
+I (5) boot: chip revision: v0.0
+I (5) boot: efuse block revision: v0.0
+I (5) boot.esp32s31: SPI Speed      : 80MHz
+I (6) boot.esp32s31: SPI Mode       : DIO
+I (6) boot.esp32s31: SPI Flash Size : 2MB
+I (6) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (7) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00100000
+I (7) boot: End of partition table
+I (8) esp_image: segment 0: paddr=00010020 vaddr=40018020 size=09dc8h ( 40392) map
+I (12) esp_image: segment 1: paddr=00019df0 vaddr=2f000000 size=06228h ( 25128) load
+I (14) esp_image: segment 2: paddr=00020020 vaddr=40000020 size=15b18h ( 88856) map
+I (21) esp_image: segment 3: paddr=00035b40 vaddr=2f006228 size=05748h ( 22344) load
+I (24) esp_image: segment 4: paddr=0003b290 vaddr=2f00b980 size=029f8h ( 10744) load
+I (28) boot: Loaded app from partition at offset 0x10000
+I (28) boot: Disabling RNG early entropy source...
+I (28) cpu_start: Multicore app
+I (59) cpu_start: GPIO 59 and 58 are used as console UART I/O pins
+I (59) cpu_start: Pro cpu start user code
+I (59) cpu_start: cpu freq: 320000000 Hz
+I (59) app_init: Application information:
+I (60) app_init: Project name:     s31_lcd
+I (60) app_init: App version:      s31-lcd-1
+I (60) app_init: ELF file SHA256:  212db64c7...
+I (60) app_init: ESP-IDF:          fff9895c
+I (60) efuse_init: Min chip rev:     v0.0
+I (60) efuse_init: Max chip rev:     v0.99 
+I (60) efuse_init: Chip rev:         v0.0
+I (60) heap_init: Initializing. RAM available for dynamic allocation:
+I (60) heap_init: At 2F00FCE0 len 0006B2D0 (428 KiB): RAM
+I (60) heap_init: At 2F07AFB0 len 000041C0 (16 KiB): RAM
+I (60) heap_init: At 2E000000 len 00007FE8 (31 KiB): RTCRAM
+I (60) spi_flash: detected chip: generic
+I (60) spi_flash: flash io: dio
+I (60) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (61) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (61) coexist: coex firmware version: a830d28
+I (61) coexist: coexist rom version cdcf52b
+I (61) main_task: Started on CPU0
+I (61) main_task: Calling app_main()
+LCD_GATED FIRST=0x00000000
+LCD_DATE=0x02504210
+LCD_RB CLOCK off=0x00 got=0xc0000803 exp=0xc0000803 OK
+LCD_RB VERTICAL off=0x1c got=0x0153013f exp=0x0153013f OK
+LCD_RB HORIZONTAL off=0x20 got=0x020f01df exp=0x020f01df OK
+LCD_RB BLANK off=0x24 got=0x0013002d exp=0x0013002d OK
+LCD_RB RGB_CTRL off=0x28 got=0x00020001 exp=0x00020001 OK
+LCD_RB MISC off=0x18 got=0x00000008 exp=0x00000008 OK
+LCD_RB FIRST_CMD off=0x2c got=0x00000011 exp=0x00000011 OK
+LCD_RB LATTER_CMD off=0x30 got=0x00000000 exp=0x00000000 OK
+LCD_RB USER_NOSTART off=0x14 got=0x84000000 exp=0x84000000 OK
+LCD_RB USER_I80 off=0x14 got=0x8c080000 exp=0x8c080000 OK
+LCD_RB USER_RGB off=0x14 got=0x08080000 exp=0x08080000 OK
+LCD_RB USER_RESET off=0x14 got=0x00000000 exp=0x00000000 OK
+LCD_RB INT_ENA off=0x64 got=0x00000002 exp=0x00000002 OK
+LCD_INT_ST=0x00000000 LCD_INT_RAW=0x00000000
+LCD_DONE

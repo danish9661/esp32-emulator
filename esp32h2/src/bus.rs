@@ -144,7 +144,11 @@ impl SocBus {
         self.uart_pins = self.board.uses_uart_pins();
         self.board_edges = self.board.uses_gpio_edges();
         for (bus, address, device) in self.board.i2c_devices() {
-            if bus == 0 { self.periph.i2c.attach(address, device); }
+            match bus {
+                0 => self.periph.i2c.attach(address, device),
+                1 => self.periph.i2c1.attach(address, device),
+                _ => {}
+            }
         }
         for (pin, level) in self.board.input_levels() {
             self.irq_dirty |= self.periph.gpio.set_input(pin, level);
@@ -626,7 +630,7 @@ impl SocBus {
     /// `esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0`), mirroring the C3 bus hook: one service
     /// opportunity drains the ADC's fixed 16-word FIFO into a stack buffer (no allocation,
     /// no work when it is empty) and scatters it streaming -- a descriptor closes when full
-    /// (IN_DONE), and IN_SUC_EOF follows when it carries SUC_EOF. Without a running
+    /// (IN_DONE), and IN_SUC_EOF follows at each EOF_NUM frame boundary. Without a running
     /// trigger-8 channel the words stay queued for a later arm.
     #[cold]
     #[inline(never)]
@@ -642,7 +646,7 @@ impl SocBus {
         if n == 0 { return; }
         let mut channel = self.periph.gdma.gdma.inp[ch];
         let mut irq_changed = false;
-        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.gdma.inp[ch] = channel;
         self.periph.gdma.gdma.refresh_adc_in_armed();
@@ -1679,5 +1683,28 @@ mod radio154_tests {
         }
         assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Idle, "TX_DONE (no AR) returns to idle");
         assert_ne!(bus.read32(BASE + 0x64).unwrap() & crate::radio::EVENT_TX_DONE, 0);
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    struct TwoBus;
+    impl esp_soc::BoardModel for TwoBus {
+        fn name(&self) -> &'static str { "two-bus" }
+        fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+            vec![(0, 0x40, Box::new(esp_periph::i2c::Reg8Device::new("b0", &[]))), (1, 0x41, Box::new(esp_periph::i2c::Reg8Device::new("b1", &[])))]
+        }
+    }
+
+    #[test]
+    fn board_devices_attach_on_bus0_and_bus1() {
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        bus.board = Box::new(TwoBus);
+        bus.attach_board_devices();
+        assert!(bus.periph.i2c.has_device(0x40), "bus 0 device on I2C_EXT0");
+        assert!(bus.periph.i2c1.has_device(0x41), "bus 1 device on I2C_EXT1");
+        assert!(!bus.periph.i2c.has_device(0x41) && !bus.periph.i2c1.has_device(0x40), "no cross-attach");
     }
 }

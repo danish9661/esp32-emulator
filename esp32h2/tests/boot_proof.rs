@@ -66,6 +66,11 @@ fn boot_sequence_registers_and_uart0_output() {
     assert_eq!(m.bus.read32(PCR + 0x10c).unwrap() >> 24, 32, "CLK_XTAL_FREQ = 32 (32 MHz XTAL)");
     assert_eq!(m.bus.read32(PCR + 0x120).unwrap(), 96 << 8 | 8, "PLL 96 MHz, FOSC 8 MHz");
     assert_ne!(m.bus.read32(PCR).unwrap() & 4, 0, "PCR_UART0_READY (bit 2) reads 1");
+    // PCR_BUS_CLK_UPDATE (+0x148, bit 0 R/W/WTC, pcr_reg.h:2237-2241): clk_ll_bus_update
+    // (clk_tree_ll.h:340-343) writes 1 and polls until 0; a stored 1 stalls the 2nd-stage
+    // bootloader in its CPU-clock switch (regression, 2026-12-14).
+    m.bus.write32(PCR + 0x148, 1).unwrap();
+    assert_eq!(m.bus.read32(PCR + 0x148).unwrap() & 1, 0, "PCR_BUS_CLOCK_UPDATE self-clears on write");
 
     // Boot entry: the core starts at the entry with the H2 ROM stack (soc.h:206).
     let program: Vec<u32> = vec![
@@ -105,6 +110,45 @@ fn external_h2_mask_rom_boots_to_serial() {
     assert!(
         console.contains("ESP-ROM:esp32h2-20221101"),   // verbatim rev0 banner line (see H2-DELTA.md)
         "mask ROM banner never reached UART0 (stop={stop:?} pc={:#x}):\n{console}",
+        m.cores[0].pc
+    );
+}
+
+/// ROM -> bootloader -> app: needs the rev0 ROM ELF plus a merged H2 flash
+/// image in `ESP32SIM_H2_MERGED_BIN` (bootloader@0x0, ptable@0x8000,
+/// app@0x10000), e.g. built locally with
+/// `arduino-cli compile --fqbn esp32:esp32:esp32h2` (core 3.3.10) from a
+/// sketch whose `setup()` prints `H2_HELLO_START` on Serial. See H2-DELTA.md
+/// ("ROM-to-app boot proof") for the verbatim serial and the veneer check
+/// showing the genuine rev0 ROM matches core 3.3.10's `esp32h2.rom.ld`.
+#[test]
+#[ignore = "needs esp32h2_rev0_rom.elf and a merged H2 flash image in ESP32SIM_H2_MERGED_BIN (arduino-cli esp32:esp32:esp32h2 hello sketch)"]
+fn external_h2_rom_to_app_boots_to_serial() {
+    let merged_path = std::env::var("ESP32SIM_H2_MERGED_BIN")
+        .unwrap_or_else(|_| panic!("needs a merged H2 flash image: set ESP32SIM_H2_MERGED_BIN"));
+    let merged = std::fs::read(&merged_path)
+        .unwrap_or_else(|e| panic!("readable merged flash at {merged_path:?}: {e}"));
+    let rom_path = esp_soc::rom::require("esp32h2_rev0_rom.elf");
+    let rom = std::fs::read(&rom_path)
+        .unwrap_or_else(|e| panic!("readable esp32h2_rev0_rom.elf at {rom_path:?}: {e}"));
+    let mut m = esp32h2::machine([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], 4 << 20);
+    m.console.capture = true;
+    m.console.mask = 2; // UART0
+    m.write_flash(0, &merged).expect("merged flash image");
+    m.load_rom(&rom).expect("shared loader accepts esp32h2_rev0_rom.elf");
+    m.add_symbols(&rom).expect("rom symbols");
+    m.boot_rom();
+    m.max_cycles = 1_200_000_000;
+    let stop = m.run(u64::MAX);
+    let console = String::from_utf8_lossy(&m.console.all).into_owned();
+    assert!(
+        console.contains("SPI_FAST_FLASH_BOOT"),
+        "ROM never selected SPI flash boot (stop={stop:?} pc={:#x}):\n{console}",
+        m.cores[0].pc
+    );
+    assert!(
+        console.contains("H2_HELLO_START"),
+        "app banner never reached UART0 (stop={stop:?} pc={:#x}):\n{console}",
         m.cores[0].pc
     );
 }

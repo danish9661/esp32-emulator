@@ -50,14 +50,17 @@
 //! ulp_run ("set time until wakeup is allowed to the smallest possible",
 //! ulp_fsm/ulp.c:88-89; RTC_CNTL_MIN_SLP_VAL_MIN=128 for classic,
 //! esp_hw_support/port/esp32/include/soc/rtc.h:551, rtc_sleep.c:123-124).
-//! The delay is counted in slow ticks from sleep entry (observed in
-//! ulp_tick), NOT in SENS_SLEEP_CYCLES — those select the ULP restart
-//! period (sens_reg.h:164-201), a different timer. Model choice: the
-//! headers/docs state WAKE while RDY_FOR_WAKEUP=0 "has no effect"
+//! The delay is counted in slow ticks from sleep entry (the entry tick is
+//! recorded in periph.rs ClassicRtc at the STATE0.SLEEP_EN rising edge —
+//! the same origin RDY_FOR_WAKEUP windows from, below), NOT in
+//! SENS_SLEEP_CYCLES — those select the ULP restart period
+//! (sens_reg.h:164-201), a different timer. Model choice: the docs state
+//! WAKE while RDY_FOR_WAKEUP=0 "has no effect"
 //! (ulp_instruction_set.rst:1149) but do not state latch-vs-drop under
 //! FORCE_EN=0; the latch is chosen so a non-polling WAKE still wakes at
 //! window end, while RDY-polling programs (wake_up.S:23-29) see the same
-//! net wake time. Not modelled: RDY_FOR_WAKEUP readback window (below).
+//! net wake time. RDY_FOR_WAKEUP readback itself IS windowed (below), so
+//! polling programs observe the sourced 0-in-window value.
 //!
 //! Named deferred seams (traps or documented no-ops, never invented values):
 //! TSENS without the host temperature seam traps TsensNoSeam — confirmed
@@ -76,15 +79,23 @@
 //! at bus-tick granularity — slow ticks overshooting a wait within the
 //! resuming tick are not credited to the restart timer (model choice);
 //! LOW_POWER_ST RDY_FOR_WAKEUP (bit 19 at +0xc0, R/0 default 0,
-//! rtc_cntl_reg.h:1816-1822) reads 1 always, composed in periph.rs
-//! ClassicRtc::read. Deliberately not windowed: (1) no cited header/doc
-//! ties RDY deassertion to MIN_SLP_VAL-from-entry (that linkage is
-//! inferred from ulp.c:88-89 + ulp_instruction_set.rst:1149 only, and the
-//! WAKE latch above already carries the timing); (2) a slice is
-//! tick-atomic — slow ticks cannot advance inside a RDY poll loop
-//! (wake_up.S:23-29 shape), so windowing the readback would budget-trap
-//! correct firmware entered during the window. An MMIO-consistent window
-//! would also belong in periph.rs, outside this file's ownership.
+//! rtc_cntl_reg.h:1816-1822: "1 if RTC controller is ready to execute WAKE
+//! instruction, 0 otherwise") is windowed in the shared compose (periph.rs
+//! ClassicRtc::read, the single point HP MMIO and ULP RD_REG both read):
+//! 0 while awake and for MIN_SLP_VAL slow ticks after sleep entry, 1 after
+//! (ulp_instruction_set.rst:1149 + ulp.c:88-89 "time until wakeup is
+//! allowed"). This matters because the first timer slice runs immediately
+//! on the SLP_TIMER_EN rising edge, while HP is still awake: adc.S reads
+//! RDY=0 there and takes its exit path (retry next period); with RDY
+//! always 1 it WAKEs awake, the wake is dropped (sleep.rs ulp_wake
+//! `!deep_sleep`), and its WR_REG then clears SLP_TIMER_EN — frozen
+//! forever (docs/evidence/ulp-s31-probe/README.md §A). A slice is
+//! tick-atomic, so slow ticks cannot advance inside a RDY poll loop
+//! (wake_up.S:23-29 shape): when a slice re-executes the same
+//! LOW_POWER_ST RD_REG while RDY=0 and MAIN_STATE_IN_IDLE=0 (a poll loop),
+//! the slice suspends at that instruction (Delayed) until the window
+//! opens instead of budget-trapping; a first read in a slice is never
+//! suspended, so adc.S-shape single checks keep their exact exit path.
 //! ADC/TSENS results are sampled at the opcode through their seams and land
 //! after their sourced wait cycles (ADC cycles[23:8] — I_ADC sets 0, so
 //! macro-generated code stays instantaneous — and TSENS wait_delay[15:2]),
@@ -116,10 +127,10 @@ const OP_LD: u32 = 13;
 // RTC_CNTL STATE0 (guest offset 0x18, rtc_cntl_reg.h:246,271,289).
 const STATE0_SLP_TIMER_EN: u32 = 1 << 24;
 const STATE0_WAKEUP_FORCE_EN: u32 = 1 << 21;
-/// RTC_CNTL TIMER5_REG guest offset (rtc_cntl_reg.h:403); MIN_SLP_VAL is
-/// bits [15:8] (rtc_cntl_reg.h:416-421). STATE0_WAKEUP_FORCE_EN set takes
-/// the immediate sleep.rs ulp_wake path; clear takes the delayed latch.
-const RTC_TIMER5_OFF: u32 = 0x2c;
+/// TIMER5 MIN_SLP_VAL is read in periph.rs ClassicRtc (guest +0x2c bits
+/// [15:8], rtc_cntl_reg.h:416-421), where the RDY window deadline lives.
+/// STATE0_WAKEUP_FORCE_EN set takes the immediate sleep.rs ulp_wake path;
+/// clear takes the delayed latch on that same deadline.
 // SENS block offsets (sens_reg.h:164-201,222-246) and SAR_MEAS controls
 // (the ClassicAdc write_sens seam in adc.rs uses the same offsets/bits).
 const SENS_SLEEP_CYCLES: u32 = 0x18; // S0..S4 at +4 each
@@ -197,13 +208,16 @@ pub struct Ulp {
     /// its wait expires; applied on resume, cleared by reset_run.
     pending: Option<(usize, u16)>,
     /// Slow tick at which a FORCE_EN-clear WAKE latch must fire, counted
-    /// as sleep-entry plus MIN_SLP_VAL. The latch survives reset_run
-    /// (RTC-controller side) and is cleared when it fires or when the
-    /// chip leaves deep sleep.
+    /// as sleep-entry plus MIN_SLP_VAL (entry recorded in ClassicRtc,
+    /// periph.rs). The latch survives reset_run (RTC-controller side) and
+    /// is cleared when it fires or when the chip leaves deep sleep.
     wake_at: Option<u64>,
-    /// Slow tick first observed in deep sleep (MIN_SLP_VAL origin), and the
-    /// previous tick's deep_sleep level for entry-edge detection.
-    sleep_entry_slow: u64,
+    /// PC of the first LOW_POWER_ST RD_REG this slice read while the RDY
+    /// window was closed (RDY=0 and MAIN_STATE_IN_IDLE=0): re-executing
+    /// that PC in the same slice means a poll loop, which suspends until
+    /// the window opens (module doc). Cleared by reset_run and on suspend.
+    rdy_poll_pc: Option<u32>,
+    /// Previous tick's deep_sleep level (idle-gate edge + latch clearing).
     deep_prev: bool,
     /// Cached "a start source is live" (FORCE_START bits or SLP_TIMER_EN) for
     /// `ulp_tick`'s idle gate: refreshed by the bus write hook on SENS/STATE0
@@ -232,7 +246,7 @@ impl Default for Ulp {
             delay_left: 0,
             pending: None,
             wake_at: None,
-            sleep_entry_slow: 0,
+            rdy_poll_pc: None,
             deep_prev: false,
             armed: false,
             runs: 0,
@@ -255,6 +269,7 @@ impl Ulp {
         self.timer_count = 0;
         self.delay_left = 0;
         self.pending = None;
+        self.rdy_poll_pc = None;
         self.state = UlpState::Waiting;
     }
 
@@ -448,14 +463,11 @@ impl SocBus {
         let slow = self.periph.rtc.0.slow_ticks;
         let delta = slow.saturating_sub(self.ulp.last_slow);
         self.ulp.last_slow = slow;
-        // FORCE_EN-clear WAKE latch bookkeeping (module doc): observe the
-        // deep-sleep entry edge, drop any latch when the chip is awake
-        // (woken by another source), and fire a due latch before any slice.
-        if self.deep_sleep {
-            if !self.ulp.deep_prev {
-                self.ulp.sleep_entry_slow = slow;
-            }
-        } else {
+        // FORCE_EN-clear WAKE latch bookkeeping (module doc): the sleep
+        // entry tick itself is recorded in ClassicRtc at the SLEEP_EN edge
+        // (periph.rs); here drop any latch when the chip is awake (woken by
+        // another source) and fire a due latch before any slice.
+        if !self.deep_sleep {
             self.ulp.wake_at = None;
         }
         self.ulp.deep_prev = self.deep_sleep;
@@ -529,8 +541,9 @@ impl SocBus {
             self.ulp_wake();
             return;
         }
-        let min_slp = u64::from((esp_periph::Device::read(&mut self.periph.rtc, RTC_TIMER5_OFF) >> 8) & 0xff);
-        let deadline = self.ulp.sleep_entry_slow.saturating_add(min_slp);
+        // Same deadline RDY_FOR_WAKEUP windows from (ClassicRtc: entry tick
+        // at the SLEEP_EN edge plus TIMER5 MIN_SLP_VAL) — one origin.
+        let deadline = self.periph.rtc.rdy_ready_at();
         if self.periph.rtc.0.slow_ticks >= deadline {
             self.ulp_wake_when_ready();
         } else {
@@ -769,6 +782,28 @@ impl SocBus {
                             self.ulp_trap(UlpTrap::BadPeriphSel(sel));
                             return;
                         };
+                        // RDY poll-loop suspension (module doc): a slice is
+                        // tick-atomic, so slow ticks cannot advance inside a
+                        // LOW_POWER_ST (sel 0, +0xc0) poll loop while the RDY
+                        // window is closed (bit 19 RDY=0, bit 27
+                        // MAIN_STATE_IN_IDLE=0). First such read in a slice
+                        // passes through (adc.S single-check exit path);
+                        // re-executing the same PC means the guest is polling
+                        // (wake_up.S shape) — suspend at this instruction
+                        // until the window opens and re-execute the read.
+                        if sel == 0 && off == 0xc0 && v & (1 << 19) == 0 && v & (1 << 27) == 0 {
+                            match self.ulp.rdy_poll_pc {
+                                Some(p) if p == pc => {
+                                    self.ulp.pc = pc;
+                                    self.ulp.rdy_poll_pc = None;
+                                    self.ulp.delay_left = self.periph.rtc.ticks_until_rdy().max(1);
+                                    self.ulp.state = UlpState::Delayed;
+                                    return;
+                                }
+                                None => self.ulp.rdy_poll_pc = Some(pc),
+                                Some(_) => {}
+                            }
+                        }
                         // R0 = reg[high:low] (ulp.h I_RD_REG)
                         self.ulp.regs[0] = ((v >> low) & field_mask) as u16;
                     } else {
@@ -909,6 +944,18 @@ mod tests {
     }
     fn delay(cycles: u32) -> u32 {
         (4 << 28) | (cycles & 0xffff)
+    }
+    fn sub_reg(d: u32, s: u32, t: u32) -> u32 {
+        // alu_reg sel=1 (SUB): sub[27:25]=0 sel[24:21] treg[5:4] sreg[3:2] dreg[1:0]
+        (7 << 28) | (1 << 21) | (t << 4) | (s << 2) | d
+    }
+    fn or_reg(d: u32, s: u32, t: u32) -> u32 {
+        // alu_reg sel=3 (OR), same layout as sub_reg.
+        (7 << 28) | (3 << 21) | (t << 4) | (s << 2) | d
+    }
+    fn bx_ovf(target: u32) -> u32 {
+        // bx type=2 (OVF), reg=0: sub[27:25]=0 type[24:22]=2 addr[12:2]
+        (8 << 28) | (2 << 22) | ((target & 0x7ff) << 2)
     }
     fn i2c_op(sub: u32, data: u32, low: u32, high: u32, sel: u32, rw: u32) -> u32 {
         // ulp.h i2c: sub[7:0] data[15:8] low[18:16] high[21:19] sel[25:22] rw[27]
@@ -1165,11 +1212,22 @@ mod tests {
         assert_eq!(marker(&mut b), 1, "MAIN_STATE_IN_IDLE set while running normally");
         let st = b.read32(0x3ff4_80c0).unwrap();
         assert_ne!(st & (1 << 27), 0);
-        assert_ne!(st & (1 << 19), 0, "RDY_FOR_WAKEUP");
+        // BEHAVIOUR CHANGE (justified): RDY_FOR_WAKEUP was pinned at 1 here
+        // (the old always-ready model). Silicon holds it 0 while the chip
+        // runs normally — header R/0 default 0 (rtc_cntl_reg.h:1817-1822),
+        // "1 if RTC controller is ready to execute WAKE instruction" — and
+        // ulp_instruction_set.rst:1149 makes WAKE at RDY=0 a no-op. The
+        // always-1 readback made adc.S WAKE on its first (awake) slice, the
+        // wake dropped in sleep.rs, and its SLP_TIMER_EN clear froze the
+        // ULP forever (docs/evidence/ulp-s31-probe/README.md §A).
+        assert_eq!(st & (1 << 19), 0, "RDY_FOR_WAKEUP=0 while awake");
+        b.write32(0x3ff4_802c, 5 << 8).unwrap(); // TIMER5 MIN_SLP_VAL=5
         b.write32(0x3ff4_8084, 1 << 31).unwrap(); // DG_WRAP_PD_EN
         b.write32(0x3ff4_8018, (1 << 31) | (1 << 24)).unwrap(); // SLEEP_EN | SLP_TIMER_EN
         assert!(b.deep_sleep);
-        assert_eq!(b.read32(0x3ff4_80c0).unwrap() & (1 << 27), 0, "bit 27 clear in sleep");
+        let st = b.read32(0x3ff4_80c0).unwrap();
+        assert_eq!(st & (1 << 27), 0, "bit 27 clear in sleep");
+        assert_eq!(st & (1 << 19), 0, "RDY_FOR_WAKEUP=0 inside the MIN_SLP_VAL window");
         for _ in 0..100_000 {
             b.tick(1);
             if marker(&mut b) == 0 {
@@ -1178,6 +1236,123 @@ mod tests {
         }
         assert_eq!(marker(&mut b), 0, "ULP restart in deep sleep read bit 27 = 0");
         assert!(b.ulp.runs >= 2);
+        assert_eq!(b.ulp.trap, None);
+        // RDY asserts once MIN_SLP_VAL=5 slow ticks elapse from entry.
+        for _ in 0..100_000 {
+            b.tick(1);
+            if b.read32(0x3ff4_80c0).unwrap() & (1 << 19) != 0 {
+                break;
+            }
+        }
+        assert_ne!(b.read32(0x3ff4_80c0).unwrap() & (1 << 19), 0, "RDY_FOR_WAKEUP=1 after the window");
+    }
+
+    /// adc.S shape (ulp_adc/main/ulp/adc.S): increment sample_counter, stub
+    /// the ADC result at 7 (< low_thr 1500, so the wake_up path is taken),
+    /// read RDY_FOR_WAKEUP; at 0 exit-and-retry, else WAKE + clear
+    /// SLP_TIMER_EN + halt. Regression for the RDY seam
+    /// (docs/evidence/ulp-s31-probe/README.md §A): the first slice runs
+    /// awake on the SLP_TIMER_EN rising edge — with RDY pinned at 1 it
+    /// WAKEs awake (dropped), clears the timer, and never runs again.
+    #[test]
+    fn adc_shape_exits_awake_then_wakes_from_sleep_after_rdy_window() {
+        const COUNTER: u32 = 200;
+        const LOW_THR: u32 = 201;
+        let prog = [
+            movi(3, COUNTER), ld(2, 3, 0), addi(2, 2, 1), st(2, 3, 0), // counter++
+            movi(0, 7),                                               // stub result
+            movi(3, LOW_THR), ld(3, 3, 0), sub_reg(3, 0, 3),          // r3 = result - low_thr
+            bx_ovf(10),                                               // borrow -> wake_up
+            halt(),                                                   // in range: exit
+            rd_reg(0, 0x30, 19, 19),                                  // wake_up: RDY_FOR_WAKEUP
+            bl(4, 1),                                                 // R0 == 0 -> exit (pc15)
+            wake(),
+            wr_reg(0, 6, 0, 24, 24),                                  // clear SLP_TIMER_EN
+            halt(),
+            halt(),                                                   // exit
+        ];
+        let counter = |b: &mut SocBus| b.read32(0x5000_0000 + COUNTER * 4).unwrap() & 0xffff;
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        load(&mut b, &prog);
+        b.write32(0x5000_0000 + LOW_THR * 4, 1500).unwrap();
+        b.write32(0x3ff4_8818, 10).unwrap(); // SENS_SLEEP_CYCLES_S0 = 10 slow ticks
+        // ulp_run writes MIN_SLP_VAL_MIN=128 (ulp.c:88-89); scaled to 20 for
+        // test speed — same window shape, two S0 periods inside it.
+        b.write32(0x3ff4_802c, 20 << 8).unwrap(); // TIMER5 MIN_SLP_VAL=20
+        b.write32(0x3ff4_8038, 1 << (11 + 9)).unwrap(); // WAKEUP_ENA ULP source
+        b.write32(0x3ff4_882c, 0).unwrap(); // PC_INIT = 0
+        b.write32(0x3ff4_8018, (1 << 24) | (1 << 21)).unwrap(); // SLP_TIMER_EN | FORCE_EN
+        b.tick(1); // first slice, still awake (ulp_run -> esp_deep_sleep_start gap)
+        assert_eq!(counter(&mut b), 1, "awake slice ran and counted");
+        assert_eq!(b.ulp.state, UlpState::Waiting, "RDY=0 awake -> exit path halt");
+        assert_eq!(b.ulp.trap, None);
+        assert!(!b.periph.rtc.0.sw_reset, "no wake while awake");
+        assert_ne!(b.ulp_state0() & (1 << 24), 0, "SLP_TIMER_EN survives the awake exit");
+        // Deep sleep exactly as firmware enters it.
+        b.write32(0x3ff4_8084, 1 << 31).unwrap(); // DG_WRAP_PD_EN
+        b.write32(0x3ff4_8018, (1 << 31) | (1 << 24) | (1 << 21)).unwrap();
+        assert!(b.deep_sleep);
+        let entry = b.periph.rtc.sleep_entry_slow();
+        let mut saw_window_run = false;
+        for _ in 0..1_000_000 {
+            b.tick(1);
+            if b.periph.rtc.0.slow_ticks < entry + 20 && counter(&mut b) >= 2 {
+                saw_window_run = true; // asleep run inside the window: counted, exited, no wake
+            }
+            if b.periph.rtc.0.sw_reset {
+                break;
+            }
+        }
+        assert!(saw_window_run, "a restart inside the RDY window ran the exit path");
+        assert!(b.periph.rtc.0.sw_reset, "window-open run WAKEs the chip from deep sleep");
+        assert_eq!(b.periph.rtc.0.reset_cause, 5);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 9, "WAKEUP_CAUSE = ULP");
+        assert!(counter(&mut b) >= 3, "counter kept incrementing across periods en route to the wake");
+        assert_eq!(b.ulp_state0() & (1 << 24), 0, "WR_REG cleared SLP_TIMER_EN after WAKE");
+        assert_eq!(b.ulp.trap, None);
+    }
+
+    /// wake_up.S shape (ulp/main/ulp/wake_up.S, ESP32 arm): poll
+    /// MAIN_STATE_IN_IDLE|RDY_FOR_WAKEUP until either reads 1, then WAKE.
+    /// Entered asleep inside the RDY window, the poll must suspend until
+    /// the window opens (tick-atomic slices cannot spin-advance slow
+    /// ticks) instead of budget-trapping.
+    #[test]
+    fn wake_up_shape_rdy_poll_suspends_until_window_opens() {
+        let prog = [
+            rd_reg(0, 0x30, 27, 27), // MAIN_STATE_IN_IDLE -> R0
+            addi(1, 0, 0),           // move r1, r0
+            rd_reg(0, 0x30, 19, 19), // RDY_FOR_WAKEUP -> R0
+            or_reg(0, 0, 1),         // or r0, r0, r1
+            bl(-4, 1),               // both 0 -> loop to pc0
+            wake(),
+            halt(),
+        ];
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        load(&mut b, &prog);
+        b.write32(0x3ff4_8038, 1 << (11 + 9)).unwrap(); // WAKEUP_ENA ULP source
+        b.write32(0x3ff4_802c, 20 << 8).unwrap(); // TIMER5 MIN_SLP_VAL=20
+        b.write32(0x3ff4_8084, 1 << 31).unwrap(); // DG_WRAP_PD_EN
+        // SLEEP_EN | SLP_TIMER_EN | FORCE_EN in one write: the chip is
+        // asleep before the first slice runs.
+        b.write32(0x3ff4_8018, (1 << 31) | (1 << 24) | (1 << 21)).unwrap();
+        assert!(b.deep_sleep);
+        let entry = b.periph.rtc.sleep_entry_slow();
+        b.tick(1);
+        assert_eq!(b.ulp.state, UlpState::Delayed, "RDY poll suspended inside the window");
+        assert_eq!(b.ulp.trap, None, "poll must not budget-trap");
+        assert!(!b.periph.rtc.0.sw_reset);
+        for _ in 0..1_000_000 {
+            b.tick(1);
+            if b.periph.rtc.0.sw_reset {
+                break;
+            }
+        }
+        assert!(b.periph.rtc.0.sw_reset, "resumed poll saw RDY=1 and WAKE fired");
+        assert!(b.periph.rtc.0.slow_ticks >= entry + 20, "wake not before the MIN_SLP_VAL window");
+        assert_eq!(b.periph.rtc.0.reset_cause, 5);
+        assert_eq!(b.read32(0x3ff4_8038).unwrap() & 0x7ff, 1 << 9, "WAKEUP_CAUSE = ULP");
+        assert!(b.ulp.runs >= 2, "resume re-entered the slice runner");
         assert_eq!(b.ulp.trap, None);
     }
 

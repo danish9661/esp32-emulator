@@ -666,6 +666,23 @@ impl Peripherals {
 
     /// Advance device time by `cycles` CPU cycles (every clocked device gets its own clock's
     /// ticks), then route GPIO input edges to the pulse counters.
+    /// Light-sleep tick (sleep.rs): silicon gates the CPU/APB clocks for the
+    /// whole sleep while the RTC slow clock keeps running (IDF re-adjusts
+    /// esp_timer after wake because the APB timers stopped, sleep_modes.c
+    /// esp_light_sleep_start). Advance the clock tree's accounting but
+    /// deliver only the RTC-slow delta, to the RTC controller alone (the
+    /// sleep timer and its watchdog); every APB-domain device freezes.
+    /// Called only while `sleep_mode == SLEEP_LIGHT`, so the awake path is
+    /// unchanged.
+    pub fn tick_rtc_slow(&mut self, cycles: u64) -> bool {
+        let mut slow = 0u64;
+        self.clock.advance(&Self::CLOCKS, cycles, |d, t| if d == ClockDomain::RtcSlow { slow = t; });
+        if slow == 0 { return false; }
+        let before = Device::irq_sources(&self.rtc);
+        Device::tick(&mut self.rtc, slow);
+        before != Device::irq_sources(&self.rtc)
+    }
+
     pub fn tick(&mut self, cycles: u64) -> bool {
         let mut irq_changed = Dispatch::tick(self, cycles);
         if !self.gpio.input_changes.is_empty() {

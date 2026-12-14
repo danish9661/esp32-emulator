@@ -240,6 +240,7 @@ impl esp_soc::SocBus for SocBus {
         self.flush_ticks();
         self.cancel_spi2_timing();
         let cause = self.periph.rtc.reset_cause;
+        let host_temp = self.periph.rtc.temperature_celsius();
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let sd_base = old.sd_cycle_base + old.clock_cycles();
         let p = &mut self.periph;
@@ -250,8 +251,11 @@ impl esp_soc::SocBus for SocBus {
         p.efuse = old.efuse;
         p.i2s0.keep_rx_input(&mut old.i2s0); p.i2s1.keep_rx_input(&mut old.i2s1);
         p.rtc.analog = old.rtc.analog;
+        p.adc.analog = old.adc.analog; // the DIGI store of the same host sources (see adc_set_raw)
         p.rtc.touch_touched = old.rtc.touch_touched; // host-set pads, like the analog sources
+        if let Some(t) = host_temp { p.rtc.set_temperature_celsius(t); } // host ambient survives a chip reset
         p.rtc.analog.set_stream_clock_offset(self.cycles); // ticks flushed; the new peripheral clock starts at zero
+        p.adc.analog.set_stream_clock_offset(self.cycles);
         p.gpio.restore_external(&old.gpio);
         p.gpio.strap = old.gpio.strap;
         p.misc.log_unknown = old.misc.log_unknown;
@@ -309,12 +313,30 @@ impl esp_soc::SocBus for SocBus {
     fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) {
         let offset = self.peripheral_clock_offset();
-        self.periph.rtc.analog.set(pin, src);
+        // Two analog stores on the S3: rtc.analog feeds the SENS one-shot
+        // path, adc.analog feeds APB-SAR DIGI continuous. A host source is
+        // one physical pad voltage, so every host setter feeds both --
+        // feeding only the SENS store left DIGI reading raw=0 forever
+        // (FE-seams guest dump on pin f09555bf).
+        self.periph.rtc.analog.set(pin, src.clone());
         self.periph.rtc.analog.set_stream_clock_offset(offset);
+        self.periph.adc.analog.set(pin, src);
+        self.periph.adc.analog.set_stream_clock_offset(offset);
     }
-    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { (1..=20).contains(&pin) && self.periph.rtc.analog.set_raw(pin, raw) }
+    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool {
+        if !(1..=20).contains(&pin) { return false; }
+        let sens = self.periph.rtc.analog.set_raw(pin, raw);
+        let digi = self.periph.adc.analog.set_raw(pin, raw);
+        sens && digi
+    }
+    fn temp_set(&mut self, millidegrees: i32) -> bool { self.periph.rtc.set_temperature_celsius(millidegrees as f32 / 1000.0) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
-        ((1..=20).contains(&pin)).then(|| self.periph.rtc.analog.observation(pin))
+        if !(1..=20).contains(&pin) { return None; }
+        // Conversions land in whichever store the running path uses (SENS
+        // one-shot vs DIGI); report the one that has converted most recently.
+        let sens = self.periph.rtc.analog.observation(pin);
+        let digi = self.periph.adc.analog.observation(pin);
+        Some(if digi.generation > sens.generation { digi } else { sens })
     }
     fn set_touch_input(&mut self, pin: u8, touched: bool) { self.periph.rtc.set_touch_input(pin, touched); }
     fn has_touch_pad(&self, pin: u8) -> bool { esp_periph::RtcCntl::touch_pad(pin) }

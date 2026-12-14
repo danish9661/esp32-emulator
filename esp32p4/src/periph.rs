@@ -26,6 +26,10 @@ pub mod src {
     /// ETS_SPI2_INTR_SOURCE: GPSPI2
     pub const GPSPI2: usize = 25;
     pub const I2C1: usize = 45;
+    /// ETS_I2C0_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h, counted from ETS_LP_UART_INTR_SOURCE = 16).
+    pub const I2C0: usize = 44;
+    /// ETS_ADC_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h, counted from ETS_LP_UART_INTR_SOURCE = 16).
+    pub const ADC: usize = 37;
     pub const LEDC: usize = 52;
     /// IDF v5.5.4 components/soc/esp32p4/include/soc/interrupts.h, ETS_PCNT_INTR_SOURCE.
     pub const PCNT: usize = 111;
@@ -308,6 +312,179 @@ impl Device for AnaMst {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
         if off == 0x00 || off == 0x04 { self.ana.write(0, v); }
         self.ram.write(off, v);
+        WriteEffect::NONE
+    }
+}
+
+/// The SAR ADCs: the HP digital controller (DR_REG_ADC_BASE 0x500DE000, IDF v5.5.3
+/// register/hw_ver1/soc/reg_base.h: DR_REG_ADC_BASE = HPPERIPH1 + 0x1E000; adc_reg.h: CTRL 0x00
+/// with SAR1_PATT_LEN [17:14]/SAR2 [21:18], WORK_MODE [3:2], SAR_SEL bit4, START bit1,
+/// PATT_P_CLEAR bits 22/23; CTRL2 0x04 TIMER_TARGET [23:12]/TIMER_EN bit24; pattern tabs
+/// SAR1 0x18..0x24/SAR2 0x28..0x34; SAR1_DATA_STATUS 0x40/SAR2 0x64; INT_ENA/RAW/ST/CLR
+/// 0x50/0x54/0x58/0x5c, DONE bits 31/30; DMA_CONF 0x60) and the LP one-shot controller behind
+/// the alias block (DR_REG_LP_ADC_BASE 0x50127000; lp_adc_reg.h MEAS1_CTRL2 0xc/MEAS2_CTRL2
+/// 0x30: DATA [15:0], DONE bit16, START bit17, START_FORCE bit18, EN_PAD [30:19]). One
+/// `AnalogInputs` feeds both, as on silicon. Model choices (documented, following the S31
+/// local model): a START rising edge runs one pattern pass synchronously, TIMER_EN paces
+/// further steps from `tick`, LP DONE drops when START falls; thresholds, the arbiter and
+/// the IIR filter are storage only, and the DMA FIFO (type2 packing, as the shared SarAdc)
+/// is not drained by a GDMA trigger yet. ADC2's channel field carries +2 in both programming
+/// paths (IDF v5.5.3 hal/esp32p4 adc_ll.h adc_ll_digi_set_pattern_table,
+/// adc_oneshot_ll_set_channel) and is decoded back here. No P4 calibration curves are wired:
+/// volts convert with the S31 model's linear 0..3.3 V transfer, attenuation is ignored, and
+/// host raw counts (`set_raw`) bypass conversion entirely. Pads: ADC1 ch0..7 = GPIO16..23,
+/// ADC2 ch0..5 = GPIO49..54 (soc/esp32p4/include/soc/adc_channel.h).
+pub struct SarAdcP4 {
+    pub analog: esp_periph::AnalogInputs,
+    /// CPU cycles at the last access (synced in `pre_access`, as on the C6), the timestamp
+    /// host waveform conversions are sampled at.
+    pub now_cycles: u64,
+    ram: RegRam,
+    lp_ram: RegRam,
+    raw_int: u32,
+    int_ena: u32,
+    patt_idx: [u8; 2],
+    alter: u8,
+    meas: u32,
+    eof_count: u32,
+    acc: u64,
+    fifo: [u32; 16],
+    fifo_head: usize,
+    fifo_len: u8,
+    digi_done: bool,
+    digi_overflow: bool,
+    digi_on_cached: bool,
+    lp_data: [u16; 2],
+    lp_done: [bool; 2],
+}
+impl Default for SarAdcP4 { fn default() -> Self { Self::new(CPU_HZ) } }
+impl SarAdcP4 {
+    pub fn new(cpu_hz: u64) -> Self {
+        let mut ram = RegRam::new();
+        ram.write(0x00, (15 << 14) | (15 << 18) | (1 << 5) | (1 << 30)); // PATT_LENs, SAR_CLK_GATED, WAIT_ARB_CYCLE (adc_reg.h defaults)
+        ram.write(0x04, 255 << 1 | 10 << 12); // MAX_MEAS_NUM, TIMER_TARGET (adc_reg.h defaults)
+        ram.write(0x60, 255); // DMA_CONF EOF_NUM (adc_reg.h default)
+        SarAdcP4 { analog: esp_periph::AnalogInputs::new(cpu_hz), now_cycles: 0, ram, lp_ram: RegRam::new(), raw_int: 0, int_ena: 0,
+                   patt_idx: [0; 2], alter: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0,
+                   digi_done: false, digi_overflow: false, digi_on_cached: false, lp_data: [0; 2], lp_done: [false; 2] }
+    }
+    fn adc_pin(unit: u32, ch: u32) -> Option<u8> {
+        match (unit, ch) { (0, 0..=7) => Some(16 + ch as u8), (1, 0..=5) => Some(49 + ch as u8), _ => None }
+    }
+    fn digi_on(&self) -> bool { self.ram.read(0x00) & 2 != 0 || self.ram.read(0x04) & (1 << 24) != 0 }
+    fn patt_len(&self, unit: u32) -> usize { (((self.ram.read(0x00) >> (14 + 4 * unit)) & 0xf) + 1) as usize }
+    fn patt_tab_off(unit: u32, idx: usize) -> u32 { (if unit == 0 { 0x18 } else { 0x28 }) + 4 * (idx / 4) as u32 }
+    fn step(&mut self, unit: u32) {
+        let len = self.patt_len(unit);
+        let p = &mut self.patt_idx[unit as usize];
+        if u32::from(*p) as usize >= len { *p = 0; }
+        let idx = usize::from(*p);
+        *p = ((idx + 1) % len) as u8;
+        let tab = self.ram.read(Self::patt_tab_off(unit, idx));
+        let item = (tab >> (18 - 6 * (idx & 3))) & 0x3f;
+        let field = (item >> 2) & 0xf;
+        let ch = if unit == 0 { field } else { field.saturating_sub(2) };
+        let raw = Self::adc_pin(unit, ch).map_or(0, |pin| self.analog.convert(pin, self.now_cycles, p4_adc_volts_to_raw)) & 0xfff;
+        self.ram.write(if unit == 0 { 0x40 } else { 0x64 }, raw);
+        self.raw_int |= 1 << (31 - unit);
+        if self.fifo_len < 16 {
+            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = raw | (ch << 13) | (unit << 16);
+            self.fifo_len += 1;
+        } else { self.digi_overflow = true; }
+        self.meas = self.meas.wrapping_add(1);
+        self.eof_count = self.eof_count.wrapping_add(1);
+        let eof_num = self.ram.read(0x60) & 0xffff;
+        if eof_num != 0 && self.eof_count >= eof_num { self.eof_count = 0; self.digi_done = true; }
+        if self.ram.read(0x04) & 1 != 0 { let max = (self.ram.read(0x04) >> 1) & 0xff; if max != 0 && self.meas >= max { self.digi_done = true; } }
+    }
+    fn pass(&mut self, unit: u32) { let len = self.patt_len(unit); for _ in 0..len { self.step(unit); } }
+    fn convert_step(&mut self) {
+        match (self.ram.read(0x00) >> 2) & 3 {
+            1 => { self.step(0); self.step(1); }
+            2 => { let u = u32::from(self.alter & 1); self.alter ^= 1; self.step(u); }
+            _ => self.step((self.ram.read(0x00) >> 4) & 1),
+        }
+    }
+    pub fn digi_next(&mut self) -> Option<u32> {
+        if self.fifo_len == 0 { return None; }
+        let v = self.fifo[self.fifo_head];
+        self.fifo_head = (self.fifo_head + 1) & 15;
+        self.fifo_len -= 1;
+        Some(v)
+    }
+    pub fn digi_fifo_len(&self) -> u32 { u32::from(self.fifo_len) }
+    pub fn digi_conv_done(&self) -> bool { self.digi_done }
+    pub fn digi_overflow(&self) -> bool { self.digi_overflow }
+    fn lp_read(&mut self, off: u32) -> u32 {
+        match off {
+            0x0c => (self.lp_ram.read(off) & !(0xffff | (1 << 16))) | u32::from(self.lp_data[0]) | u32::from(self.lp_done[0]) << 16,
+            0x30 => (self.lp_ram.read(off) & !(0xffff | (1 << 16))) | u32::from(self.lp_data[1]) | u32::from(self.lp_done[1]) << 16,
+            _ => self.lp_ram.read(off),
+        }
+    }
+    fn lp_write(&mut self, off: u32, v: u32) {
+        let Some(unit) = (match off { 0x0c => Some(0usize), 0x30 => Some(1), _ => None }) else { self.lp_ram.write(off, v); return };
+        let was = self.lp_ram.read(off) & (1 << 17) != 0;
+        let now = v & (1 << 17) != 0;
+        self.lp_ram.write(off, v);
+        if !now { self.lp_done[unit] = false; }
+        else if !was {
+            let en_pad = (v >> 19) & 0xfff;
+            let bit = en_pad.trailing_zeros();
+            let ch = if unit == 0 { bit } else { bit.saturating_sub(2) };
+            let raw = Self::adc_pin(unit as u32, ch).filter(|_| en_pad != 0).map_or(0, |pin| self.analog.convert(pin, self.now_cycles, p4_adc_volts_to_raw));
+            self.lp_data[unit] = (raw & 0xfff) as u16;
+            self.lp_done[unit] = true;
+        }
+    }
+}
+fn p4_adc_volts_to_raw(volts: f32) -> u32 { ((volts.clamp(0.0, 3.3) * 4095.0 / 3.3) + 0.5) as u32 }
+impl Device for SarAdcP4 {
+    fn clock(&self) -> Option<ClockDomain> { if self.digi_on_cached { Some(ClockDomain::Apb) } else { None } }
+    fn tick(&mut self, ticks: u64) {
+        if !self.digi_on() { return; }
+        self.acc = self.acc.saturating_add(ticks);
+        let interval = (((self.ram.read(0x04) >> 12) & 0xfff).max(1)) as u64;
+        let mut n = 0u32;
+        while self.acc >= interval && n < 64 && self.digi_on() && !self.digi_done {
+            self.acc -= interval;
+            self.convert_step();
+            n += 1;
+        }
+        if self.acc >= interval { self.acc = 0; self.digi_overflow = true; }
+    }
+    fn irq_sources(&self) -> u64 { u64::from(self.raw_int & self.int_ena & (1 << 31 | 1 << 30) != 0) }
+    fn read(&mut self, off: u32) -> u32 {
+        if off >= 0x1_0000 { return self.lp_read(off - 0x1_0000); }
+        match off { 0x54 => self.raw_int, 0x58 => self.raw_int & self.int_ena, 0x5c => 0, _ => self.ram.read(off) }
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if off >= 0x1_0000 { self.lp_write(off - 0x1_0000, v); return WriteEffect::NONE; }
+        match off {
+            0x00 => {
+                let old = self.ram.read(0x00);
+                self.ram.write(off, v);
+                if v & !old & (1 << 22) != 0 { self.patt_idx[0] = 0; }
+                if v & !old & (1 << 23) != 0 { self.patt_idx[1] = 0; }
+                self.digi_on_cached = self.digi_on();
+                if v & 2 != 0 && old & 2 == 0 {
+                    match (v >> 2) & 3 {
+                        1 => { self.pass(0); self.pass(1); }
+                        2 => { let u = u32::from(self.alter & 1); self.alter ^= 1; self.pass(u); }
+                        _ => self.pass((v >> 4) & 1),
+                    }
+                }
+            }
+            0x04 => { self.ram.write(off, v); self.digi_on_cached = self.digi_on(); }
+            0x40 | 0x64 => {} // DATA_STATUS is hardware-written
+            0x50 => { self.ram.write(off, v); self.int_ena = v; }
+            0x5c => { self.raw_int &= !v; }
+            0x60 => {
+                self.ram.write(off, v);
+                if v & (1 << 30) != 0 { self.fifo_head = 0; self.fifo_len = 0; self.patt_idx = [0; 2]; self.meas = 0; self.eof_count = 0; self.digi_done = false; self.digi_overflow = false; }
+            }
+            _ => self.ram.write(off, v),
+        }
         WriteEffect::NONE
     }
 }
@@ -855,6 +1032,12 @@ pub struct Peripherals {
     /// I2C1 (0x500C5000), the bus Waveshare's BSP puts its touch controller and codec on: the
     /// shared model, the C6's register map less CLK_CONF, which is HP_SYS_CLKRST's here
     pub i2c1: esp_periph::i2c::I2c,
+    /// I2C0 (0x500C4000, DR_REG_I2C0_BASE, reg_base.h; SOC_HP_I2C_NUM 2, soc_caps.h:311):
+    /// board bus 1 (bus 0 stays I2C1, the convention existing P4 boards return).
+    pub i2c0: esp_periph::i2c::I2c,
+    /// The SAR ADCs: HP DIGI controller (0x500DE000) and the LP one-shot block
+    /// (0x50127000, alias), sharing one host analog input set (`analog_set`/`adc_set_raw`).
+    pub adc: SarAdcP4,
     /// AXI-GDMA: GPSPI2's DMA
     pub axi_dma: AxiDma,
     /// AHB-GDMA: the I2S controllers' DMA
@@ -934,7 +1117,10 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x50089 "KEYMNG" (keymgr) => [src::KM];
     0x50091 "SHA" (sha) => [];
     0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1, src::TG0_WDT];
+    0x500c4 "I2C0" (i2c0) => [src::I2C0];
     0x500c5 "I2C1" (i2c1) => [src::I2C1];
+    0x500de "ADC" (adc) => [src::ADC];
+    0x50127 "LP_ADC" alias (adc) delta 0x10000 => [];
     0x500c7 "I2S1" (i2s1) => [src::I2S1];
     0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1, src::TG1_WDT];
     0x500ca "UART0" (uart[0]) => [src::UART0];
@@ -983,6 +1169,14 @@ impl DeviceSet for Peripherals {
             let (c10, c11) = (self.hp_clkrst.read(0x40), self.hp_clkrst.read(0x44));
             self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
         }
+        // I2C0's clock lives in PERI_CLK_CTRL10 alone: SRC_SEL bit 0, DIV_NUM [9:2],
+        // DIV_NUMERATOR [17:10], DIV_DENOMINATOR [25:18] (hp_sys_clkrst_reg.h:1379-1413),
+        // repacked into the shared layout as I2C1's above.
+        if block == 0x500c4 {
+            let c10 = self.hp_clkrst.read(0x40);
+            self.i2c0.set_external_clock_config(Some(((c10 >> 2) & 255) | (((c10 >> 10) & 63) << 8) | (((c10 >> 18) & 63) << 14) | ((c10 & 1) << 20)));
+        }
+        if block == 0x500de || block == 0x50127 { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
         if block == 0x5008c && (0x300..=0x35f).contains(&off) {
             let key = self.xts_flash_key().unwrap_or_default();
@@ -1010,7 +1204,7 @@ impl Peripherals {
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM), psram1: psram_controller(),
             sha: Sha::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], etm: Etm::new(EtmLayout::P4),
+            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], etm: Etm::new(EtmLayout::P4),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
         }
     }
@@ -1235,8 +1429,8 @@ impl Peripherals {
             EtmTask::McpwmSync { group, timer } => { self.mcpwm[group as usize].etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { group, timer } => { self.mcpwm[group as usize].etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { group, oper, cmp } => { self.mcpwm[group as usize].etm_cmpr_up(oper as usize, cmp as usize); false }
-            // The P4 layout decodes no ADC or DMA tasks (no SAR ADC model is mounted, and its
-            // DMA blocks do not run a bare LINK start here), so these arms are unreachable.
+            // The P4 layout decodes no ADC or DMA tasks (the SAR ADC model is mounted but
+            // drives no ETM events, and DMA blocks do not run a bare LINK start here).
             EtmTask::AdcSample(_) | EtmTask::AdcStart(_) | EtmTask::AdcStop(_) => false,
             EtmTask::GdmaInStart(_) | EtmTask::GdmaOutStart(_) => false,
             _ => false, // S31-only tasks (LEDC timer, AXI/AHB starts, systimer CNT_UPD) never decode here

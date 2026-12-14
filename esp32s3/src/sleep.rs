@@ -114,6 +114,57 @@ mod tests {
         assert_eq!(b.read32(RTC + 0x130).unwrap() & 0x1ffff, 1, "WAKEUP_CAUSE ext0");
     }
 
+    /// Guest-sequence replica of the compiled `esp_light_sleep_start` sketch
+    /// (IDF v5.5.4 sleep_modes.c:1423 esp_light_sleep_start -> rtc_sleep_start,
+    /// esp32s3/rtc_sleep.c:274-296): the target is written as the guest writes
+    /// it (SLP_TIMER1 carries MAIN_TIMER_ALARM_EN bit 16), INT_CLR clears the
+    /// wakeup raw bit before SLEEP_EN, and the guest then polls
+    /// RTC_CNTL_INT_RAW.SLP_WAKEUP_INT_RAW (bit 0 at +0x44) until the timer
+    /// wake. The wake must latch that bit or the guest spins in the poll
+    /// until the RTC watchdog safety net resets the chip (rst:0x10 on pin
+    /// f09555bf). Silicon also gates the APB domain for the whole sleep
+    /// (IDF adjusts esp_timer after wake because the APB timers stopped):
+    /// TG0's interrupt watchdog must not fire while asleep.
+    #[test]
+    fn guest_sequence_light_sleep_wakes_poll_and_freezes_timg_wdt() {
+        let mut b = SocBus::new(1024, 1024, [0; 6]);
+        let timg0 = 0x6001_f000u32;
+        // TG0 interrupt watchdog (esp32s3/tests/timer_interrupts.rs sequence):
+        // prescaler 2, stage-0 hold 5 steps = 10 APB ticks, stage 0 = interrupt.
+        b.write32(timg0 + 0x4c, 2 << 16).unwrap();
+        b.write32(timg0 + 0x50, 5).unwrap();
+        b.write32(timg0 + 0x48, (1 << 31) | (1 << 29)).unwrap();
+        b.write32(timg0 + 0x60, 1).unwrap(); // feed
+        b.write32(timg0 + 0x70, 4).unwrap(); // INT_ENA watchdog bit
+        tick(&mut b);
+        let target = b.periph.rtc.slow_ticks + 7_500; // ~50ms at 150 kHz, as the guest computes it
+        b.write32(RTC + 0x04, target as u32).unwrap(); // SLP_TIMER0
+        b.write32(RTC + 0x08, ((target >> 32) as u32 & 0xffff) | (1 << 16)).unwrap(); // SLP_TIMER1 + MAIN_TIMER_ALARM_EN
+        b.write32(RTC + 0x3c, 1 << (15 + 3)).unwrap(); // WAKEUP_ENA RTC_TIMER_TRIG_EN
+        b.write32(RTC + 0x4c, 1).unwrap(); // INT_CLR SLP_WAKEUP_INT_CLR (rtc_sleep_start entry)
+        b.write32(RTC + 0x90, 0).unwrap(); // DIG_PWC.DG_WRAP_PD_EN clear: light sleep
+        b.write32(RTC + 0x18, 1 << 31).unwrap(); // STATE0.SLEEP_EN
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        assert_eq!(b.read32(RTC + 0x44).unwrap() & 1, 0, "INT_RAW wakeup bit clear at entry");
+        let mut woke = false;
+        for _ in 0..400 {
+            b.tick(100_000); b.flush_ticks();
+            assert_eq!(b.read32(timg0 + 0x74).unwrap() & 4, 0, "TG0 INT_WDT fired during light sleep: the APB domain must freeze while asleep");
+            assert!(!b.periph.rtc.sw_reset, "no watchdog reset during light sleep");
+            if b.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "RTC timer woke light sleep within budget");
+        assert_eq!(b.read32(RTC + 0x44).unwrap() & 1, 1, "SLP_WAKEUP_INT_RAW latched for the guest poll (rtc_sleep_start)");
+        assert_eq!(b.read32(RTC + 0x130).unwrap() & 0x1ffff, 1 << 3, "WAKEUP_CAUSE timer");
+        // The freeze is sleep-scoped: awake again, TG0's watchdog counts and fires.
+        let mut fired = false;
+        for _ in 0..10 {
+            b.tick(1_000); b.flush_ticks();
+            if b.read32(timg0 + 0x74).unwrap() & 4 != 0 { fired = true; break; }
+        }
+        assert!(fired, "TG0 INT_WDT still fires after wake (not permanently disabled)");
+    }
+
     #[test]
     fn an_awake_chip_has_no_alarm_pending() {
         let mut b = SocBus::new(1024, 1024, [0; 6]);

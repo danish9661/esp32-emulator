@@ -1,0 +1,199 @@
+[emu] ROM loaded from /home/alice/Documents/simulator/sperte/esp32sim/.tmp-vitest/esp-roms/esp32s31_rev0_rom.elf
+[emu] ROM boot from reset vector 0x2f800000
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f040000,len:0x9444
+entry 0x2f040000
+
+U-Boot SPL 2024.07 (Nov 18 2026 - 17:56:13 +0000)
+ESP32-S31 SPL active
+flash-qio: QE set failed, staying DIO
+Trying to boot from NOR
+OpenSBI: ESP32-S31 firmware active
+
+
+U-Boot 2024.07 (Nov 18 2026 - 17:56:13 +0000)
+
+DRAM:  320 KiB (effective 16.3 MiB)
+Core:  8 devices, 6 uclasses, devicetree: board
+Loading Environment from nowhere... OK
+In:    serial@2038A000
+Out:   serial@2038A000
+Err:   serial@2038A000
+ESP32-S31 U-Boot active
+Hit any key to stop autoboot:  2  1  0 
+## Flattened Device Tree blob at 40200000
+   Booting using the fdt blob at 0x40200000
+ERROR: reserving fdt memory region failed (addr=2f030000 size=40000 flags=4)
+   Loading Device Tree to 50ffb000, end 50fffcef ... OK
+
+Starting kernel ...
+
+[    0.000000] Booting Linux on hartid 0
+[    0.000000] Linux version 6.18.0 (br@<build-host>) (riscv64-esp-linux-musl-gcc (esp-linux-14.1.1_20260922) 14.1.1 20240710, GNU ld (esp-linux-14.1.1_20260922) 2.42.0.20240618) #1 SMP Wed Nov 18 17:57:31 UTC 2026
+[    0.000000] Machine model: Espressif ESP32-S31 (minimal)
+[    0.000000] SBI specification v2.0 detected
+[    0.000000] SBI implementation ID=0x1 Version=0x10006
+[    0.000000] SBI TIME extension detected
+[    0.000000] SBI IPI extension detected
+[    0.000000] SBI RFENCE extension detected
+[    0.000000] SBI SRST extension detected
+[    0.000000] SBI DBCN extension detected
+[    0.000000] earlycon: sbi0 at I/O port 0x0 (options '')
+[    0.000000] printk: legacy bootconsole [sbi0] enabled
+[    0.000000] Reserved memory: created DMA memory pool at 0x2f030000, size 0 MiB
+[    0.000000] OF: reserved mem: initialized node dma-pool@2f030000, compatible id shared-dma-pool
+[    0.000000] OF: reserved mem: 0x2f030000..0x2f06ffff (256 KiB) nomap non-reusable dma-pool@2f030000
+[    0.000000] Zone ranges:
+[    0.000000]   Normal   [mem 0x0000000050000000-0x0000000050ffffff]
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000050000000-0x0000000050ffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000050000000-0x0000000050ffffff]
+[    0.000000] On node 0, zone Normal: 28672 pages in unavailable ranges
+[    0.000000] SBI HSM extension detected
+[    0.000000] riscv: base ISA extensions acim
+[    0.000000] riscv: ELF capabilities acim
+[    0.000000] Ticket spinlock: enabled
+[    0.000000] percpu: Embedded 11 pages/cpu s22156 r0 d22900 u45056
+[    0.000000] Kernel command line: earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128
+[    0.000000] printk: log buffer data + meta data: 16384 + 51200 = 67584 bytes
+[    0.000000] Dentry cache hash table entries: 2048 (order: 1, 8192 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.000000] software IO TLB: area num 2.
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size roundup to 0MB
+[    0.000000] software IO TLB: mapped [mem 0x50f5b000-0x50fdb000] (0MB)
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 4096
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-1, MinObjects=0, CPUs=2, Nodes=1
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] riscv-intc: 32 local interrupts mapped
+[    0.000000] riscv-intc: 16 custom local interrupts mapped
+[    0.000000] esp-clic: 32 external slots (IDs 16-47), chained on /cpus/cpu@0/interrupt-controller
+[    0.000000] esp-intmtx: 128 sources, parent /soc/interrupt-controller@10a00000; 32 CLIC slots available, 2 windows
+[    0.000000] irq_esp_ipi: IPIs on the CPU_FROM_CPU doorbells, irq 1
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: riscv_clocksource: mask: 0xffffffffffffffff max_cycles: 0x49cd42e204, max_idle_ns: 440795202125 ns
+[    0.000000] clocksource: esp32s31-systimer: mask: 0xfffffffffffff max_cycles: 0x3b0a9be80, max_idle_ns: 440795202120 ns
+[    0.000001] sched_clock: 52 bits at 16MHz, resolution 62ns, wraps every 2199023255531ns
+[    0.000048] esp32s31-systimer: 16000000 Hz clocksource+clockevent, irq 11
+[    0.000121] Calibrating delay loop (skipped), value calculated using timer frequency.. 640.00 BogoMIPS (lpj=1280000)
+[    0.000177] pid_max: default: 4096 minimum: 301
+[    0.000358] Mount-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.000410] Mountpoint-cache hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.002219] ASID allocator disabled (0 bits)
+[    0.002439] rcu: Hierarchical SRCU implementation.
+[    0.002467] rcu: 	Max phase no-delay instances is 1000.
+[    0.003221] smp: Bringing up secondary CPUs ...
+[    0.004176] smp: Brought up 1 node, 2 CPUs
+[    0.004374] Memory: 13972K/16384K available (2784K kernel code, 144K rwdata, 441K rodata, 144K init, 107K bss, 2004K reserved, 0K cma-reserved)
+[    0.004835] devtmpfs: initialized
+[    0.010384] DMA: default coherent area is set
+[    0.010415] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+[    0.010474] posixtimers hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    0.010528] futex hash table entries: 16 (1024 bytes on 1 NUMA nodes, total 1 KiB, linear).
+[    0.010617] pinctrl core: initialized pinctrl subsystem
+[    0.012745] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.014157] esp32s31-cache: DMA cache ops registered via vendor SBI ecall
+[    0.026030] usbcore: registered new interface driver usbfs
+[    0.026120] usbcore: registered new interface driver hub
+[    0.026207] usbcore: registered new device driver usb
+[    0.026358] pps_core: LinuxPPS API ver. 1 registered
+[    0.026389] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti at linux.it>
+[    0.026451] PTP clock support registered
+[    0.028960] clocksource: Switched to clocksource esp32s31-systimer
+[    0.031979] NET: Registered PF_INET protocol family
+[    0.032406] IP idents hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.034011] tcp_listen_portaddr_hash hash table entries: 512 (order: 0, 4096 bytes, linear)
+[    0.034084] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.034136] TCP established hash table entries: 1024 (order: 0, 4096 bytes, linear)
+[    0.034234] TCP bind hash table entries: 1024 (order: 2, 16384 bytes, linear)
+[    0.034333] TCP: Hash tables configured (established 1024 bind 1024)
+[    0.034454] UDP hash table entries: 128 (order: 0, 4096 bytes, linear)
+[    0.034511] UDP-Lite hash table entries: 128 (order: 0, 4096 bytes, linear)
+[    0.034765] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.035916] workingset: timestamp_bits=30 max_order=12 bucket_order=0
+[    0.036207] io scheduler mq-deadline registered
+[    0.036238] io scheduler kyber registered
+[    0.036285] io scheduler bfq registered
+[    0.039016] esp32s31-clk 20587000.syscon:clock-controller: esp clk provider registered (22 clocks)
+[    0.039295] esp32s31-reset 20587000.syscon:reset-controller: ESP32-S31 reset provider registered
+[    0.040436] 2038a000.serial: ttyS0 at MMIO 0x2038a000 (irq = 14, base_baud = 2500000) is a ESP32S3 UART
+[    0.040509] printk: legacy console [ttyS0] enabled
+[    0.040509] printk: legacy console [ttyS0] enabled
+[    0.040567] printk: legacy bootconsole [sbi0] disabled
+[    0.040567] printk: legacy bootconsole [sbi0] disabled
+[    0.042029] physmap-flash 40b00000.flash: physmap platform flash device: [mem 0x40b00000-0x40efffff]
+[    0.045640] i2c_dev: i2c /dev entries driver
+[    0.046127] Synopsys Designware Multimedia Card Interface Driver
+[    0.046898] NET: Registered PF_PACKET protocol family
+[    0.056644] pinctrl 20582000.pinctrl: esp32s31 pinctrl ready: 62 pins
+[    0.058958] dwmac-esp32s31 20350000.ethernet: IRQ eth_wake_irq not found
+[    0.059012] dwmac-esp32s31 20350000.ethernet: IRQ eth_lpi not found
+[    0.059066] dwmac-esp32s31 20350000.ethernet: IRQ sfty not found
+[    0.059376] dwmac-esp32s31 20350000.ethernet: eFuse MAC unavailable (-22), stmmac will use a random address
+[    0.059666] dwmac-esp32s31 20350000.ethernet: Version ID not available
+[    0.059718] dwmac-esp32s31 20350000.ethernet: 	DWMAC1000
+[    0.059762] dwmac-esp32s31 20350000.ethernet: No HW DMA feature register supported
+[    0.059815] dwmac-esp32s31 20350000.ethernet: Wake-Up On Lan supported
+[    0.059976] dwmac-esp32s31 20350000.ethernet: Enhanced/Alternate descriptors
+[    0.060026] dwmac-esp32s31 20350000.ethernet: Extended descriptors not supported
+[    0.060078] dwmac-esp32s31 20350000.ethernet: Ring mode enabled
+[    0.060175] dwmac-esp32s31 20350000.ethernet: device MAC address fe:b1:33:07:89:ee
+[    0.580582] dwc2 20300000.usb: dwc2_check_params: Invalid parameter host_perio_tx_fifo_size=128
+[    0.692970] dwc2 20300000.usb: dwc2_wait_for_mode: Couldn't set host mode
+[    0.693094] dwc2 20300000.usb: DWC OTG Controller
+[    0.693159] dwc2 20300000.usb: new USB bus registered, assigned bus number 1
+[    0.693233] dwc2 20300000.usb: irq 22, io mem 0x20300000
+[    0.693591] usb usb1: New USB device found, idVendor=1d6b, idProduct=0002, bcdDevice= 6.18
+[    0.693657] usb usb1: New USB device strings: Mfr=3, Product=2, SerialNumber=1
+[    0.693715] usb usb1: Product: DWC OTG Controller
+[    0.693761] usb usb1: Manufacturer: Linux 6.18.0 dwc2_hsotg
+[    0.693810] usb usb1: SerialNumber: 20300000.usb
+[    0.694911] hub 1-0:1.0: USB hub found
+[    0.694995] hub 1-0:1.0: 1 port detected
+[    0.696687] esp-i2c 20385000.i2c: ESP I2C adapter registered at (ptrval), 100000 Hz, IRQ 24
+[    0.697426] clk: Disabling unused clocks
+[    0.697610] check access for rdinit=/init failed: -2, ignoring
+[    0.701042] dwmmc_esp32s31 20342000.mmc: IDMAC supports 32-bit address mode.
+[    0.701103] dwmmc_esp32s31 20342000.mmc: Using internal DMA controller.
+[    0.701162] dwmmc_esp32s31 20342000.mmc: Version ID is 270a
+[    0.701259] dwmmc_esp32s31 20342000.mmc: DW MMC controller at irq 26,32 bit host data width,512 deep fifo
+[    0.701628] mmc_host mmc0: card is polling.
+[    0.712970] mmc_host mmc0: Bus speed (slot 0) = 50000000Hz (slot req 400000Hz, actual 396825HZ div = 63)
+[    0.725184] cramfs: checking physical address 0x40b00000 for linear cramfs image
+[    0.725232] cramfs: linear cramfs image on mtd:rootfs appears to be 3416 KB in size
+[    0.725319] VFS: Mounted root (cramfs filesystem) readonly on device 31:0.
+[    0.725430] devtmpfs: mounted
+[    0.725522] Freeing unused kernel image (initmem) memory: 24K
+[    0.725565] This architecture does not have kernel memory protection.
+[    0.725615] Run /sbin/init as init process
+[    0.752976] mmc_host mmc0: Bus speed (slot 0) = 50000000Hz (slot req 300000Hz, actual 297619HZ div = 84)
+
+~ # [script] t=2.853s wait uart0 matched "~ #" after 2.853s
+[script] t=2.853s Uart(0, "uname -a\n")
+uname -a
+Linux esp32s31 6.18.0 #1 SMP Wed Nov 18 17:57:31 UTC 2026 riscv32 GNU/Linux
+~ # [    0.800971] mmc_host mmc0: Bus speed (slot 0) = 50000000Hz (slot req 200000Hz, actual 200000HZ div = 125)
+[    0.840971] mmc_host mmc0: Bus speed (slot 0) = 50000000Hz (slot req 100000Hz, actual 100000HZ div = 250)
+
+[emu] stop: Halted — core0 6400000000 + core1 5739171584 insns in 40.5s wall = 300.0 Minsn/s; emulated 20.000s (6400000000 cycles); 937 exceptions, 10635 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int0         58  sources [65]
+  core0 int1       4484  sources [33]
+  core0 int4          1  sources [9]
+  core0 int8        780  sources [3]
+  core1 int0        829  sources [66]
+  core1 int1       4483  sources [34]
+
+esp32s31: cycles=6400000000 flash=16384KiB CLI Machine path (ROM boot + --boot app MMU map)
+esp32s31: 35 unmodelled peripheral registers used as storage: 0x20359010=0x8 0x20359038=0x0 0x2035903c=0x0 0x20359040=0x4 0x20359044=0x0 0x20359048=0x4 0x2035904c=0xd 0x20359050=0x8 0x20359060=0x4 0x20380018=0x9 0x20504200=0x3 0x20583404=0x232 0x20583408=0x233 0x205834a0=0x206 0x205870ac=0x3 0x205870c4=0x1c11292 0x205870dc=0x11 0x205870e0=0x0 0x2058715c=0x11 0x20588000=0x500 0x20588004=0x500 0x20588008=0x500 0x2058800c=0x500 0x20588010=0x500 0x20588014=0x500 0x20588018=0x500 0x2058801c=0x580 0x20588020=0x580 0x20588024=0x580 0x20588028=0x580 0x2058802c=0x400 0x20588030=0x580 0x205883f4=0x3 0x20589024=0xc 0x205890b0=0x18f
+esp32s31: 5 peripheral registers whose model refused an access (dropped; last value written): 0x20359030x2(last write 0xe8800000) 0x20504400x1(last write 0xffff) 0x20504800x1(last write 0xff) 0x20504c00x1(last write 0xff) 0x20706c00x1(last write 0xff)
+esp32s31: GP-SPI2 0 transfers
+esp32s31: SDMMC 780 commands (720 unanswered), 0 bytes read, 0 written
+[emu] blocks: 15412 built (1 cache flushes) core0, 1671 (1) core1; jit: 0 compiled, 0 KB code

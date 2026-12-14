@@ -17,3 +17,7 @@ build them; the script verifies them, and rebuilds them when a hash does not mat
   `esp32sim-pass` and no other credentials); its bootloader and partition table are
   `s31-wifi-bootloader.bin` and `s31-hello-ptable.bin`, byte for byte. Booted by
   `wifi_softap_s31_mosaico` in `cli/tests/goldens.rs`.
+- `s31-sdmmc.bin`, `s31-sdspi.bin`, `s31-lcd.bin` (and their `s31-<fix>-merged.bin`):
+  FIXEDBIN stimulus apps from `tools/s31-{sdmmc,sdspi,lcd}`, built by
+  `tools/build-s31-fixtures.sh`; bootloader/partition table are the `s31-hello-*` set.
+  See `docs/evidence/s31-fixtures/README.md` for native boot proof and FE-cell recipes.

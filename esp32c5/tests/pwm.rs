@@ -5,8 +5,8 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     let mut m = esp32c5::machine([0; 6], 4 << 20);
     let b = &mut m.bus;
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x60096034, 1);
-    b.periph.write32(0x60096038, (1 << 22) | (3 << 20));
+    b.periph.write32(0x60096048, 1);
+    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
     b.periph.write32(0x60091038, 1 << 4);
     b.periph.write32(0x600070d0, 3);
     b.periph.write32(0x600070a0, 8 | (256 << 5) | (1 << 26));
@@ -19,26 +19,26 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     // and 256 is the software signal — it must not alias channel 0 through an 8-bit mask.
     for (flags, duty) in [(0, 16384), (1 << 9, 49151)] {
         b.periph.write32(0x6009_1ae4, flags);
-        assert_eq!(b.pwm_output(4), Some((156250.0, duty)));
+        assert_eq!(b.pwm_output(4), Some((187500.0, duty)));
     }
     b.periph.write32(0x6009_1ae4, 256);
     assert!(b.pwm_output(4).is_none(), "software signal 256 is not LEDC channel 0");
     b.periph.write32(0x6009_1ae4, 1 << 9);
-    b.periph.write32(0x60096034, 0);
+    b.periph.write32(0x60096048, 0);
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x60096034, 1);
-    b.periph.write32(0x60096038, (1 << 22) | (3 << 20));
-    assert_eq!(b.pwm_output(4), Some((156250.0, 49151)));
-    for (sel, hz) in [(1, 80_000_000.0), (2, 17_500_000.0), (3, 40_000_000.0)] {
-        b.periph.write32(0x60096038, (1 << 22) | (sel << 20));
+    b.periph.write32(0x60096048, 1);
+    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
+    assert_eq!(b.pwm_output(4), Some((187500.0, 49151)));
+    for (sel, hz) in [(2, 80_000_000.0), (1, 17_500_000.0), (0, 48_000_000.0)] { // C5 LEDC_SCLK_SEL: 2=PLL_F80M, 1=RC_FAST, 0=XTAL
+        b.periph.write32(0x6009604c, (1 << 22) | (sel << 20));
         assert_eq!(b.pwm_output(4), Some((hz / 256.0, 49151)));
     }
-    b.periph.write32(0x60096038, 3 << 20);
+    b.periph.write32(0x6009604c, 0 << 20);
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x60096038, (1 << 22) | (3 << 20));
-    b.periph.write32(0x60096034, 3);
+    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
+    b.periph.write32(0x60096048, 3);
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x60096034, 1);
+    b.periph.write32(0x60096048, 1);
     assert!(b.pwm_output(4).is_none());
 }
 
@@ -48,8 +48,8 @@ fn mcpwm_matrix_clock_reset_and_block_wiring() {
     for (base, signal, _bit) in [(0x60014000, 80, 0)] {
         let mut m = esp32c5::machine([0; 6], 4 << 20);
         let b = &mut m.bus;
-        b.periph.write32(0x6009609c, 1);
-        b.periph.write32(0x600960a0, (1 << 22) | (1 << 20));
+        b.periph.write32(0x600960a4, 1);
+        b.periph.write32(0x600960a8, (1 << 22) | (2 << 20));
         b.periph.write32(0x60091038, 1 << 4);
         for (off, value) in [(0, 15), (4, (19999 << 8) | 9), (8, 2 | (1 << 3)), (0x40, 1500), (0x50, 2 | (1 << 4))] {
             b.periph.write32(base + off, value);
@@ -62,20 +62,20 @@ fn mcpwm_matrix_clock_reset_and_block_wiring() {
         b.periph.write32(0x6009_1ae4, signal | (1 << 8));
         assert!(b.pwm_output(4).is_none(), "signal 80 + 256 is not a channel");
         b.periph.write32(0x6009_1ae4, signal | (1 << 9));
-        for (sel, hz) in [(1, 160_000_000.0), (2, 40_000_000.0), (3, 17_500_000.0)] {
-            b.periph.write32(0x600960a0, (1 << 22) | (sel << 20) | (3 << 12));
+        for (sel, hz) in [(2, 160_000_000.0), (0, 48_000_000.0), (1, 17_500_000.0)] { // C5 PWM_CLKM_SEL: 2=PLL_F160M, 0=XTAL, 1=RC_FAST
+            b.periph.write32(0x600960a8, (1 << 22) | (sel << 20) | (3 << 12));
             assert_eq!(b.pwm_output(4), Some((hz / 4.0 / 3_200_000.0, 60620)));
         }
-        b.periph.write32(0x600960a0, 1 << 20);
+        b.periph.write32(0x600960a8, 1 << 20);
         assert!(b.pwm_output(4).is_none());
-        b.periph.write32(0x600960a0, (1 << 22) | (1 << 20));
-        b.periph.write32(0x6009609c, 0);
+        b.periph.write32(0x600960a8, (1 << 22) | (2 << 20));
+        b.periph.write32(0x600960a4, 0);
         assert!(b.pwm_output(4).is_none());
-        b.periph.write32(0x6009609c, 1);
+        b.periph.write32(0x600960a4, 1);
         assert_eq!(b.pwm_output(4), Some((50.0, 60620)));
-        b.periph.write32(0x6009609c, 3);
+        b.periph.write32(0x600960a4, 3);
         assert!(b.pwm_output(4).is_none());
-        b.periph.write32(0x6009609c, 1);
+        b.periph.write32(0x600960a4, 1);
         assert!(b.pwm_output(4).is_none());
     }
 }
@@ -89,8 +89,8 @@ fn ledc_clock_gate_resumes_interrupt_after_reboot() {
         let source = 49; // C5 ETS_LEDC_INTR_SOURCE (soc/esp32c5 soc/interrupts.h; C6 test used 45)
         let mask = 1 << (source % 32);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x60096034, 0x1);
-        p.write32(0x60096038, 0x500000);
+        p.write32(0x60096048, 0x1);
+        p.write32(0x6009604c, 0x600000);
         p.write32(0x600070d0, 0x3);
         p.write32(0x600070a0, 0x4002008);
         p.write32(0x600070c8, 0x1);
@@ -98,23 +98,23 @@ fn ledc_clock_gate_resumes_interrupt_after_reboot() {
         assert_ne!(p.source_status()[source / 32] & mask, 0);
         p.write32(0x600070cc, 1);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x60096034, 0x0);
+        p.write32(0x60096048, 0x0);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x60096034, 0x1);
+        p.write32(0x60096048, 0x1);
         p.tick(4096);
         assert_ne!(p.source_status()[source / 32] & mask, 0, "clock gate must resume interrupts, boot {boot}");
         p.write32(0x600070cc, 1);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x60096038, 0x100000);
+        p.write32(0x6009604c, 0x100000);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x60096038, 0x500000);
+        p.write32(0x6009604c, 0x600000);
         p.tick(4096);
         assert_ne!(p.source_status()[source / 32] & mask, 0, "clock gate must resume interrupts, boot {boot}");
-        p.write32(0x60096034, 0x3);
+        p.write32(0x60096048, 0x3);
         assert_eq!(p.source_status()[source / 32] & mask, 0, "reset must clear cached interrupt");
-        p.write32(0x60096034, 0x1);
+        p.write32(0x60096048, 0x1);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
     }
@@ -129,8 +129,8 @@ fn mcpwm_clock_gate_resumes_interrupt_after_reboot() {
         let source = 65; // C5 ETS_MCPWM0_INTR_SOURCE (soc/esp32c5 soc/interrupts.h; C6 test used 61)
         let mask = 1 << (source % 32);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x6009609c, 0x1);
-        p.write32(0x600960a0, 0x500000);
+        p.write32(0x600960a4, 0x1);
+        p.write32(0x600960a8, 0x600000);
         p.write32(0x60014004, 0x6300);
         p.write32(0x60014008, 0xa);
         p.write32(0x60014110, 0x8);
@@ -138,23 +138,23 @@ fn mcpwm_clock_gate_resumes_interrupt_after_reboot() {
         assert_ne!(p.source_status()[source / 32] & mask, 0);
         p.write32(0x6001411c, 8);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x6009609c, 0x0);
+        p.write32(0x600960a4, 0x0);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x6009609c, 0x1);
+        p.write32(0x600960a4, 0x1);
         p.tick(4096);
         assert_ne!(p.source_status()[source / 32] & mask, 0, "clock gate must resume interrupts, boot {boot}");
         p.write32(0x6001411c, 8);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x600960a0, 0x100000);
+        p.write32(0x600960a8, 0x100000);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
-        p.write32(0x600960a0, 0x500000);
+        p.write32(0x600960a8, 0x600000);
         p.tick(4096);
         assert_ne!(p.source_status()[source / 32] & mask, 0, "clock gate must resume interrupts, boot {boot}");
-        p.write32(0x6009609c, 0x3);
+        p.write32(0x600960a4, 0x3);
         assert_eq!(p.source_status()[source / 32] & mask, 0, "reset must clear cached interrupt");
-        p.write32(0x6009609c, 0x1);
+        p.write32(0x600960a4, 0x1);
         p.tick(4096);
         assert_eq!(p.source_status()[source / 32] & mask, 0);
     }
@@ -170,14 +170,14 @@ fn reset_pwm_stays_unscheduled_with_clocks_enabled() {
         assert_eq!(p.ledc.clock(), None);
         assert_eq!(p.mcpwm.clock(), None);
         assert!(p.misc.active_optional.is_empty());
-        for addr in [0x60096034, 0x60096038, 0x6009609c, 0x600960a0] {
+        for addr in [0x60096048, 0x6009604c, 0x600960a4, 0x600960a8] {
             let reset = p.read32(addr);
             p.write32(addr, reset);
             assert!(p.misc.active_optional.is_empty());
         }
         // Exercise both gates even if the reset clock source changes.
-        for (addr, value) in [(0x60096034, 1), (0x60096038, 0x500000),
-                              (0x6009609c, 1), (0x600960a0, 0x500000)] {
+        for (addr, value) in [(0x60096048, 1), (0x6009604c, 0x500000),
+                              (0x600960a4, 1), (0x600960a8, 0x500000)] {
             p.write32(addr, value);
             assert!(p.misc.active_optional.is_empty());
         }

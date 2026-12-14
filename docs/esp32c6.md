@@ -449,7 +449,9 @@ ENERGY_SCAN_DIR=~/work/esp32/energy_scan examples/waveshare-c6-lcd147/run.sh --m
 - `esp_ieee802154_energy_detect` programs a duration, issues `ED_START` and takes the `ED_DONE`
   interrupt; the model completes the scan after the programmed symbols with a synthetic 2.4 GHz
   picture — a −93 dBm floor with the three non-overlapping WiFi channels (802.15.4 channels
-  11–14, 16–19, 21–24) sitting on it. The picture moves: every 2.5 s a network changes level or
+  11–14, 16–19, 21–24) sitting on it, the humps held at or below −76 dBm so that energy-detect
+  CCA at IDF's default −75 dBm threshold clears on every channel (a level set outright with
+  `set_channel_dbm` can still close one). The picture moves: every 2.5 s a network changes level or
   a burst lands on a channel and fades, and levels drift 1 dB per 100 ms toward their targets,
   all from one xorshift so a run is reproducible (`Ieee802154::set_channel_dbm` sets a level
   outright). ~260 scans in 8 s, 16 bars on the screen.

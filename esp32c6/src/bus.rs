@@ -779,7 +779,7 @@ impl SocBus {
     /// `esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0`), mirroring the C3 bus hook: one service
     /// opportunity drains the ADC's fixed 16-word FIFO into a stack buffer (no allocation,
     /// no work when it is empty) and scatters it streaming -- a descriptor closes when full
-    /// (IN_DONE), and IN_SUC_EOF follows when it carries SUC_EOF. Without a running
+    /// (IN_DONE), and IN_SUC_EOF follows at each EOF_NUM frame boundary. Without a running
     /// trigger-8 channel the words stay queued for a later arm.
     #[cold]
     #[inline(never)]
@@ -795,7 +795,7 @@ impl SocBus {
         if n == 0 { return; }
         let mut channel = self.periph.gdma.gdma.inp[ch];
         let mut irq_changed = false;
-        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.gdma.inp[ch] = channel;
         self.periph.gdma.gdma.refresh_adc_in_armed();
@@ -1051,7 +1051,11 @@ impl SocBus {
         // Dispatch already compares clocked sources before/after ticking, including
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
-        self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
+        // Light sleep gates the HP/APB clocks in silicon while the LP clock
+        // keeps running: deliver only the RTC-slow delta (sleep.rs,
+        // mirroring classic). One predictable branch while awake; deep sleep
+        // keeps the full tick path unchanged.
+        self.irq_dirty |= if self.sleep_mode == crate::sleep::SLEEP_LIGHT { self.periph.tick_rtc_slow(cycles as u64); false } else { esp_periph::Dispatch::tick(&mut self.periph, cycles as u64) };
         // A hardware ACK started in that tick (`ack_tx_count` moved, `tx_frame` is the ACK):
         // queue it for the host relay, without touching `tx_started`, which
         // `take_host_event` still owes a lock-step medium (`net`, `--cooja`).
@@ -1249,6 +1253,59 @@ mod parlio_dma_tests {
         assert_eq!(c.eof_desc, desc + 12);
         assert!(!c.running, "the chain ends at the null link");
         assert_eq!(bus.periph.adc.digi_fifo_len(), 0, "the FIFO drained");
+    }
+
+    /// Guest-shaped ADC continuous ring (IDF v5.5.4 adc_hal.c
+    /// `adc_hal_digi_dma_link`): every descriptor is built with
+    /// `dw0.suc_eof = 0` and `owner = 1`, linked in a circle; frame EOF
+    /// comes from the ADC's DMA_CONF.EOF_NUM (conversions per frame), not
+    /// from a descriptor SUC_EOF bit. The driver ISR keys on IN_SUC_EOF
+    /// with `eof_desc` naming the frame's last descriptor, copies the
+    /// frame out and re-owns it (`adc_hal_get_reading_result` sets
+    /// owner=1). Before this, the streaming scatter only raised
+    /// IN_SUC_EOF for suc_eof=1 descriptors the guest never writes, so
+    /// `adc_continuous_read_parse` timed out on every call (ACDIAG 263).
+    #[test]
+    fn guest_shaped_adc_ring_eofs_on_eof_num_without_suc_eof_bits() {
+        const ADC: u32 = 0x6000_e000;
+        let (desc, buf) = (SRAM_LOW + 0x100, SRAM_LOW + 0x200);
+        let mut bus = SocBus::new(1024, [0; 6]);
+        bus.periph.adc.analog.set_raw(0, 0x800);
+        bus.periph.adc.analog.set_raw(1, 0x400);
+        bus.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap(); // atten3 ch0, atten2 ch1 (unit0)
+        bus.write32(ADC, 1 << 15).unwrap(); // SAR_PATT_LEN=1 -> 2 items
+        bus.write32(ADC + 0x50, (1 << 31) | 4).unwrap(); // TRANS | EOF_NUM=4 words per frame
+        bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
+        // Three 16-byte descriptors in a circle, suc_eof=0 on all (guest shape).
+        for i in 0..3u32 {
+            bus.write32(desc + 12 * i, (1 << 31) | 16).unwrap();
+            bus.write32(desc + 12 * i + 4, buf + 16 * i).unwrap();
+            bus.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % 3)).unwrap();
+        }
+        let c = &mut bus.periph.gdma.gdma.inp[0];
+        c.peri_sel = esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0;
+        c.conf1 = 1 << 12; // CHECK_OWNER
+        c.desc = desc;
+        c.running = true;
+        bus.periph.gdma.gdma.refresh_adc_in_armed();
+        bus.tick(16); // 8 APB ticks -> 4 conversions = first frame
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i} in conversion order");
+        }
+        let c = &bus.periph.gdma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words, no suc_eof bit needed");
+        assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
+        assert!(c.running, "circular ring keeps running");
+        // ISR: copy out (modelled) and re-own the completed descriptor.
+        let dw0 = bus.read32(desc).unwrap();
+        bus.write32(desc, dw0 | (1 << 31)).unwrap();
+        bus.tick(16); // second frame into the next descriptor
+        let c = &bus.periph.gdma.gdma.inp[0];
+        assert_eq!(c.eof_desc, desc + 12, "second frame EOFs on the second descriptor");
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(bus.read32(buf + 16 + 4 * i as u32).unwrap(), *w, "second frame word {i}");
+        }
     }
 
     #[test]

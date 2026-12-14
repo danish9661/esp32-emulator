@@ -612,6 +612,30 @@ fn radio154_channel_and_pending_follow_the_c6_radio() {
     assert_eq!(chan(s3.0, 0), 0);
 }
 
+/// The C5 and H2 radios answer the same exports with the C6 codes: set_pending records
+/// (0), another channel is refused with 4, its own channel is offered-not-taken (3),
+/// and take drains nothing a fresh guest has sent. Their buses carry the identical
+/// radio154 seams (SOC_IEEE802154_SUPPORTED, esp32c5 soc_caps.h:62, esp32h2
+/// soc_caps.h:51).
+#[test]
+fn radio154_answers_on_the_c5_and_h2_like_the_c6() {
+    let frame = [0x41u8, 0xd8, 0x01, 0xcd, 0xab, 0xff, 0xff, 0x01, 0x01, 0x01, 0x00, 0x01, 0x74, 0x12, 0x00, 0x07, 0, 0, 0];
+    // SAFETY: each emulator is live and used by this thread alone; the buffers are readable for the calls.
+    let receive_ch = |e: *mut esp32sim_wasm::Emu, d: &[u8], ch: u32| unsafe { esp32sim_radio154_receive_ch(e, d.as_ptr(), d.len(), -65, 255, ch) };
+    // SAFETY: as above.
+    let set_pending = |e: *mut esp32sim_wasm::Emu, addr: u32, pending: u32| unsafe { esp32sim_radio154_set_pending(e, addr, pending) };
+    // SAFETY: as above.
+    let take = |e: *mut esp32sim_wasm::Emu| unsafe { esp32sim_radio154_take(e) };
+    for board in ["esp32c5", "esp32h2"] {
+        let e = Emu::new(board, 4, 0);
+        assert_eq!(set_pending(e.0, 7, 1), 0, "{board}: pending recorded");
+        assert_eq!(set_pending(e.0, 0x1_0000, 1), 2, "{board}: past a short address");
+        assert_eq!(receive_ch(e.0, &frame, 15), 4, "{board}: another channel refused");
+        assert_eq!(receive_ch(e.0, &frame, 11), 3, "{board}: its own channel, not listening");
+        assert_eq!(take(e.0), 0, "{board}: the guest has sent nothing");
+    }
+}
+
 /// The register-file I2C install: refused on a plain machine, accepted on a bridge
 /// machine before boot, and bad arguments (null buffer, empty/oversized contents,
 /// register width other than 1/2, out-of-range bus/address) rejected with 2.

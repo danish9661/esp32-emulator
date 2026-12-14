@@ -407,7 +407,7 @@ impl SocBus {
     /// `esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0`). One service opportunity drains the ADC's
     /// fixed 16-word FIFO into a stack buffer (no allocation, no work when it is empty) and
     /// scatters it streaming: a descriptor closes when full (IN_DONE), and IN_SUC_EOF follows
-    /// when the filled descriptor carries SUC_EOF -- the ADC driver's frame-complete signal.
+    /// at each EOF_NUM frame boundary (the guest builds descriptors with suc_eof=0).
     /// Without a running trigger-8 channel the words stay queued for a later arm.
     #[cold]
     #[inline(never)]
@@ -423,7 +423,7 @@ impl SocBus {
         if n == 0 { return; }
         let mut channel = self.periph.gdma.gdma.inp[ch];
         let mut irq_changed = false;
-        let _ = channel.receive_streaming(self, &bytes[..n * 4], Self::is_periph, &mut irq_changed);
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
         self.irq_dirty |= irq_changed;
         self.periph.gdma.gdma.inp[ch] = channel;
         self.periph.gdma.gdma.refresh_adc_in_armed();
@@ -691,7 +691,11 @@ impl SocBus {
     #[inline(always)]
     fn devices(&mut self, cycles: u32) {
         if self.periph.work_pending { self.pending_work(cycles); }
-        self.periph.tick(cycles as u64);
+        // Light sleep gates the CPU/APB clocks in silicon while the RTC slow
+        // clock keeps running: advance only the RTC-slow domain (sleep.rs,
+        // mirroring classic). One predictable branch while awake; deep sleep
+        // keeps the full tick path unchanged.
+        if self.sleep_mode == crate::sleep::SLEEP_LIGHT { self.periph.tick_rtc_slow(cycles as u64); } else { self.periph.tick(cycles as u64); }
         // DIGI conversions queued by that tick move into DRAM in the same round; an empty
         // FIFO (the common case) is one length test.
         if self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.gdma.adc_in_armed() { self.adc_dma_step(); }

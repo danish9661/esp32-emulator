@@ -1009,12 +1009,12 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
 /// ESP32-S31 bare module: 2 MiB NOR + W25Q16 JEDEC by default (IDF hello image header); the
 /// Mosaico's GD25Q128 is 16 MiB.
 fn setup_s31(o: &Opts) -> esp32s31::Machine {
-    let flash = o.flash_mb.unwrap_or(if o.board == "mosaico" { 16 } else { 2 }) << 20;
+    let flash = o.flash_mb.unwrap_or(if o.board == "mosaico" || o.board == "coreboard1" { 16 } else { 2 }) << 20;
     let mut m = esp32s31::machine(o.mac.unwrap_or([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]), flash);
     m.bus.set_flash_size(flash);
     // The Mosaico's own flash part, else a devkit W25Q whose JEDEC capacity follows --flash-mb.
     // Without board inputs the flash clock has no source and IDF aborts at start-up.
-    let inputs = if o.board == "mosaico" { esp32s31::soc::BoardInputs::mosaico_gd25q128() } else {
+    let inputs = if o.board == "mosaico" { esp32s31::soc::BoardInputs::mosaico_gd25q128() } else if o.board == "coreboard1" { esp32s31::soc::BoardInputs::function_coreboard_1() } else {
         esp32s31::soc::BoardInputs::devkit_sized(flash)
             .unwrap_or_else(|| usage_error(&format!("--flash-mb {}: 1, 2, 4, 8 or 16 on the S31", flash >> 20)))
     };
@@ -1035,7 +1035,7 @@ fn setup_s31(o: &Opts) -> esp32s31::Machine {
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
     for (flag, on) in [
-        ("--board", o.board != "atech14" && o.board != "none" && o.board != "mosaico"),
+        ("--board", o.board != "atech14" && o.board != "none" && o.board != "mosaico" && o.board != "coreboard1"),
         ("--cam-image", o.cam_image.is_some()),
         ("--cam-stream", o.cam_stream.is_some()),
         ("--cam-size", o.cam_size.is_some()),

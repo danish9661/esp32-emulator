@@ -8,20 +8,38 @@ use emu_core::{CacheOperation, ControlEvent, ControlEventKind, StepKind, StepOut
 pub use emu_core::Trap;
 
 macro_rules! ld {
-    ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $pc:expr) => {
-        match $bus.$f($addr) {
+    ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $pc:expr) => {{
+        let va = $addr;
+        let pa = if $cpu.privileged {
+            match $cpu.translate($bus, va, crate::mmu::Access::Load) {
+                Ok(p) => p,
+                Err(c) => { $cpu.trap(c, va, $pc); return Err(Trap::Exception(c)); }
+            }
+        } else { va };
+        match $bus.$f(pa) {
             Ok(v) => v,
-            Err(_) => { $cpu.trap(exc::LOAD_ACCESS_FAULT, $addr, $pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); }
+            Err(f) => {
+                let c = if $cpu.privileged { fault_cause(f, false) } else { exc::LOAD_ACCESS_FAULT };
+                $cpu.trap(c, va, $pc); return Err(Trap::Exception(c));
+            }
         }
-    };
+    }};
 }
 macro_rules! st {
-    ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $v:expr, $pc:expr) => {
-        if $bus.$f($addr, $v).is_err() {
-            $cpu.trap(exc::STORE_ACCESS_FAULT, $addr, $pc);
-            return Err(Trap::Exception(exc::STORE_ACCESS_FAULT));
+    ($cpu:expr, $bus:expr, $f:ident, $addr:expr, $v:expr, $pc:expr) => {{
+        let va = $addr;
+        let pa = if $cpu.privileged {
+            match $cpu.translate($bus, va, crate::mmu::Access::Store) {
+                Ok(p) => p,
+                Err(c) => { $cpu.trap(c, va, $pc); return Err(Trap::Exception(c)); }
+            }
+        } else { va };
+        if let Err(f) = $bus.$f(pa, $v) {
+            let c = if $cpu.privileged { fault_cause(f, true) } else { exc::STORE_ACCESS_FAULT };
+            $cpu.trap(c, va, $pc);
+            return Err(Trap::Exception(c));
         }
-    };
+    }};
 }
 
 /// Execute one instruction.
@@ -38,6 +56,14 @@ pub const CLIC_IRQ_SHV: u32 = 1 << 16;
 /// `ID - 16`. Carried through `Trap::Interrupt` so `Soc::interrupt_taken` can tell it from
 /// external line 3 (ID 19). Bit 17 is otherwise unused in the presented encoding.
 pub const CLIC_IRQ_INTERNAL: u32 = 1 << 17;
+/// The candidate is an S-mode CLIC interrupt (`clicintattr.mode` = 01): taken in S, gated by
+/// sstatus.SIE and the S level/threshold, never in M. This is bit 17 again — the same bit
+/// `CLIC_IRQ_INTERNAL` uses on the M-only profiles. The decode is per-profile and never
+/// ambiguous in practice: an S candidate is presented only to a `privileged` core (the S31
+/// SoC's `pack`), and an internal candidate only to a non-privileged one (the C5's CLINT
+/// lines), so bit 17 means SMODE exactly when `privileged` and INTERNAL otherwise. S
+/// candidates always carry an external line (CLIC ID = line + 16), never a core-local ID.
+pub const CLIC_IRQ_SMODE: u32 = 1 << 17;
 /// IDF's CPU lines 0-31 are CLIC IDs 16-47 (ESP-IDF v5.5.3 riscv/include/esp_private/interrupt_clic.h:40-41).
 pub const CLIC_EXT_OFFSET: u32 = 16;
 
@@ -82,9 +108,12 @@ fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutco
 /// Execute one slow-path event and retain its exact fetch window and trap timing.
 pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     let pc = cpu.pc;
+    if cpu.privileged {
+        if let Some(o) = priv_irq(cpu, bus, pc) { return o; }
+    }
     // The SoC's INTC decides enable/priority and hands us the line (`Core::set_irq`); the CPU
     // only gates on mstatus.MIE, or with a CLIC on MIE and its own level too.
-    if cpu.waiting || cpu.mie_enabled() {
+    if !cpu.privileged && (cpu.waiting || cpu.mie_enabled()) {
         if let Some(line) = cpu.irq {
             if cpu.clic && !cpu.clic_mode() {
                 // mtvec modes 0 and 1 (CLINT mode) on a CLIC core: what the CLIC presents (enabled, pending, above
@@ -130,12 +159,23 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     }
 
     bus.note_pc(pc);
-    let bytes = match bus.fetch(pc) {
-        Ok(b) => b,
-        Err(_) => {
-            cpu.insn_count += 1; cpu.cycle_count += 1;
-            cpu.trap(exc::INSN_ACCESS_FAULT, pc, pc);
-            return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Exception(exc::INSN_ACCESS_FAULT)), control: None };
+    let bytes = if cpu.privileged && cpu.translating(crate::mmu::Access::Fetch) {
+        match fetch_translated(cpu, bus, pc) {
+            Ok(b) => b,
+            Err((cause, tval)) => {
+                cpu.insn_count += 1; cpu.cycle_count += 1;
+                cpu.trap(cause, tval, pc);
+                return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Exception(cause)), control: None };
+            }
+        }
+    } else {
+        match bus.fetch(pc) {
+            Ok(b) => b,
+            Err(_) => {
+                cpu.insn_count += 1; cpu.cycle_count += 1;
+                cpu.trap(exc::INSN_ACCESS_FAULT, pc, pc);
+                return StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Exception(exc::INSN_ACCESS_FAULT)), control: None };
+            }
         }
     };
     let i = decode_for(cpu.isa(), pc, bytes);
@@ -149,6 +189,60 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
         Err(trap) => StepKind::TrapDuring(trap),
     };
     StepOutcome { pc, next_pc: cpu.pc, bytes: Some(bytes), length: i.len, kind, control }
+}
+
+/// Fetch through Sv32; a 32-bit instruction in the last halfword of a page takes its upper
+/// half from the next page, which may fault on its own (tval = that address).
+fn fetch_translated<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32) -> Result<[u8; 4], (u32, u32)> {
+    use crate::mmu::Access;
+    let pa = cpu.translate(bus, pc, Access::Fetch).map_err(|c| (c, pc))?;
+    let mut b = bus.fetch(pa).map_err(|_| (exc::INSN_ACCESS_FAULT, pc))?;
+    if pc & 0xfff == 0xffe && b[0] & 3 == 3 {
+        let hi = pc.wrapping_add(2);
+        let pa2 = cpu.translate(bus, hi, Access::Fetch).map_err(|c| (c, hi))?;
+        let b2 = bus.fetch(pa2).map_err(|_| (exc::INSN_ACCESS_FAULT, hi))?;
+        b[2] = b2[0]; b[3] = b2[1];
+    }
+    Ok(b)
+}
+
+/// Interrupts on a core with S and U (the S31 Linux profile). An M-mode CLIC interrupt is
+/// taken whenever the hart is below M, or in M with MIE and a level above `mil`/`mintthresh`;
+/// an S-mode one below S, or in S with SIE and a level above `sil`/`sintthresh`, never in M.
+/// Any presented candidate ends a WFI. Bit 17 of the candidate is `CLIC_IRQ_SMODE` here —
+/// the per-profile decode documented on the constant; `clic_take` below is only ever handed
+/// M candidates (bit 17 clear), so its INTERNAL decode is unreachable on this profile.
+#[inline(always)]
+fn priv_irq<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32) -> Option<StepOutcome> {
+    use crate::state::{mstatus, privilege};
+    let line = cpu.irq?;
+    cpu.waiting = false;
+    let level = (line >> CLIC_IRQ_LEVEL_SHIFT) & 0xff;
+    if line & CLIC_IRQ_SMODE != 0 {
+        let take = cpu.priv_mode < privilege::SUPERVISOR
+            || (cpu.priv_mode == privilege::SUPERVISOR && cpu.mstatus & mstatus::SIE != 0 && level > cpu.sil.max(cpu.sintthresh));
+        if !take { return None; }
+        let (l, id) = (line & 0x1f, (line & 0x1f) + CLIC_EXT_OFFSET);
+        cpu.insn_count += 1; cpu.cycle_count += 1;
+        cpu.trap_priv(0x8000_0000 | id, 0, pc, Some(true));
+        cpu.sil = level;
+        return Some(StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(l)), control: None });
+    }
+    let take = cpu.priv_mode < privilege::MACHINE
+        || (cpu.mie_enabled() && level > cpu.mil.max(cpu.mintthresh));
+    if !take { return None; }
+    let prev = cpu.priv_mode;
+    if cpu.clic_mode() {
+        let o = clic_take(cpu, bus, line, pc);
+        cpu.mstatus = (cpu.mstatus & !mstatus::MPP) | (prev << 11);
+        cpu.priv_mode = privilege::MACHINE;
+        return Some(o);
+    }
+    let l = line & 0x1f;
+    cpu.insn_count += 1; cpu.cycle_count += 1;
+    cpu.trap_priv(0x8000_0000 | (l + CLIC_EXT_OFFSET), 0, pc, Some(false));
+    cpu.mil = level;
+    Some(StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(l)), control: None })
 }
 
 #[inline]
@@ -284,10 +378,41 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
         | EspMovxWSar | EspMovxRSar | EspMovxWCfg | EspMovxRCfg | EspMovi32A => return crate::pie::exec(cpu, bus, i, pc),
         EspLpSetup | EspLpSetupi | EspLpStarti | EspLpEndi | EspLpCount | EspLpCounti => return crate::hwlp::exec(cpu, i, pc),
 
-        Ecall => { cpu.trap(exc::ECALL_M, 0, pc); return Err(Trap::Exception(exc::ECALL_M)); }
+        Ecall => {
+            // The cause names the privilege the ecall came from (privileged ISA, "Environment
+            // Call"); the M-only profiles have only M, so their cause is unchanged.
+            let c = if cpu.privileged { [exc::ECALL_U, exc::ECALL_S, exc::ECALL_S, exc::ECALL_M][cpu.priv_mode as usize & 3] } else { exc::ECALL_M };
+            cpu.trap(c, 0, pc); return Err(Trap::Exception(c));
+        }
         Ebreak => { cpu.trap(exc::BREAKPOINT, pc, pc); return Err(Trap::Ebreak(pc)); }
-        Mret => { cpu.mret(); return Ok(()); }
-        Wfi => { cpu.waiting = true; }
+        Mret => {
+            if cpu.privileged && cpu.priv_mode != crate::state::privilege::MACHINE { cpu.trap(exc::ILLEGAL_INSN, i.raw, pc); return Err(Trap::Exception(exc::ILLEGAL_INSN)); }
+            cpu.mret(); return Ok(());
+        }
+        Sret => {
+            use crate::state::{mstatus, privilege};
+            if !cpu.privileged || cpu.priv_mode == privilege::USER
+                || (cpu.priv_mode == privilege::SUPERVISOR && cpu.mstatus & mstatus::TSR != 0) {
+                cpu.trap(exc::ILLEGAL_INSN, i.raw, pc); return Err(Trap::Exception(exc::ILLEGAL_INSN));
+            }
+            cpu.sret(); return Ok(());
+        }
+        SfenceVma => {
+            use crate::state::{mstatus, privilege};
+            if !cpu.privileged || cpu.priv_mode == privilege::USER
+                || (cpu.priv_mode == privilege::SUPERVISOR && cpu.mstatus & mstatus::TVM != 0) {
+                cpu.trap(exc::ILLEGAL_INSN, i.raw, pc); return Err(Trap::Exception(exc::ILLEGAL_INSN));
+            }
+            cpu.tlb.flush();
+        }
+        Wfi => {
+            use crate::state::{mstatus, privilege};
+            if cpu.privileged && ((cpu.priv_mode == privilege::USER)
+                || (cpu.priv_mode == privilege::SUPERVISOR && cpu.mstatus & mstatus::TW != 0)) {
+                cpu.trap(exc::ILLEGAL_INSN, i.raw, pc); return Err(Trap::Exception(exc::ILLEGAL_INSN));
+            }
+            cpu.waiting = true;
+        }
 
         Csrrw | Csrrs | Csrrc | Csrrwi | Csrrsi | Csrrci => {
             let n = immu;
@@ -301,6 +426,9 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
             }
             // the loop CSRs are illegal with the hardware loops Off (ESP32-P4 TRM 2.7.1.3)
             if cpu.has_hwlp() && cpu.hwlp_state & 3 == 0 && crate::hwlp::is_loop_csr(n) { return Err(crate::hwlp::off(cpu, i.raw, pc)); }
+            if cpu.privileged && cpu.csr_illegal(n, matches!(i.op, Csrrw | Csrrwi) || i.rs1 != 0) {
+                cpu.trap(exc::ILLEGAL_INSN, i.raw, pc); return Err(Trap::Exception(exc::ILLEGAL_INSN));
+            }
             let src = if matches!(i.op, Csrrwi | Csrrsi | Csrrci) { i.rs1 as u32 } else { a };
             // A read is only skipped for csrrw with rd = x0; a write only for set/clear with a
             // zero source operand — which is how firmware reads a CSR without disturbing it.
@@ -353,5 +481,59 @@ pub fn fault_cause(f: Fault, store: bool) -> u32 {
     match f {
         Fault::Misaligned => if store { exc::STORE_MISALIGNED } else { exc::LOAD_MISALIGNED },
         _ => if store { exc::STORE_ACCESS_FAULT } else { exc::LOAD_ACCESS_FAULT },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{csr, privilege};
+    use emu_core::{FlatRam, StepKind};
+
+    /// An S-mode CLIC candidate (line 4 = CLIC id 20, level 0x40): claimed in S only above
+    /// sil/sintthresh with SIE set, completed by sret reloading sil from SPIL, and never
+    /// taken in M at all.
+    #[test]
+    fn s_mode_clic_claim_threshold_and_complete() {
+        let base = 0x4000_0000u32;
+        let mut ram = FlatRam::new(base, 0x10000);
+        ram.mem[0..4].copy_from_slice(&[0x93, 0x00, 0x10, 0x00]); // addi ra, zero, 1
+        let mut cpu = crate::state::Cpu::new_esp32s31();
+        cpu.pc = base;
+        cpu.write_csr(csr::STVEC, base + 0x1000);
+        cpu.priv_mode = privilege::SUPERVISOR;
+        cpu.mstatus |= crate::state::mstatus::SIE;
+        cpu.sintthresh = 0x50;
+        cpu.irq = Some(4 | (0x40 << CLIC_IRQ_LEVEL_SHIFT) | CLIC_IRQ_SMODE);
+        // level 0x40 <= sintthresh 0x50: not taken, the addi retires instead
+        let o = step_outcome(&mut cpu, &mut ram);
+        assert_eq!(o.kind, StepKind::Retired);
+        assert_eq!(cpu.pc, base + 4);
+        // above the threshold: claimed — scause names CLIC id 20, sil records the level
+        cpu.pc = base;
+        cpu.sintthresh = 0x30;
+        let o = step_outcome(&mut cpu, &mut ram);
+        assert_eq!(o.kind, StepKind::TrapBefore(Trap::Interrupt(4)));
+        assert_eq!(cpu.pc, base + 0x1000);
+        assert_eq!(cpu.scause & 0xfff, 20);
+        assert_ne!(cpu.scause & 0x8000_0000, 0);
+        assert_eq!((cpu.sepc, cpu.sil), (base, 0x40));
+        // complete: sret reloads sil from SPIL (the level before the claim, 0)
+        cpu.irq = None;
+        cpu.sret();
+        assert_eq!((cpu.priv_mode, cpu.pc, cpu.sil), (privilege::SUPERVISOR, base, 0));
+        // at the current sil a same-level candidate is masked
+        cpu.sil = 0x40;
+        cpu.sintthresh = 0;
+        cpu.irq = Some(4 | (0x40 << CLIC_IRQ_LEVEL_SHIFT) | CLIC_IRQ_SMODE);
+        let o = step_outcome(&mut cpu, &mut ram);
+        assert_eq!(o.kind, StepKind::Retired);
+        // and an S candidate is never taken in M, whatever the levels
+        cpu.priv_mode = privilege::MACHINE;
+        cpu.sil = 0;
+        cpu.pc = base;
+        let o = step_outcome(&mut cpu, &mut ram);
+        assert_eq!(o.kind, StepKind::Retired);
+        assert_eq!(cpu.priv_mode, privilege::MACHINE);
     }
 }

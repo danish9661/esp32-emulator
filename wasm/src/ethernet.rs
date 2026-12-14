@@ -62,6 +62,14 @@ pub unsafe extern "C" fn esp32sim_ethernet_ptr(e: *const Emu, index: usize) -> *
         .map_or(std::ptr::null(), |f| f.as_ptr())
 }
 
+/// Length of a drained frame, or zero for a bad index.
+/// # Safety
+/// `e` must be live and readable for this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_ethernet_len(e: *const Emu, index: usize) -> usize {
+    unsafe { &*e }.ethernet_out.get(index).map_or(0, Vec::len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,12 +106,4 @@ mod tests {
         // SAFETY: p3 live, uniquely owned, not subsequently used.
         unsafe { crate::esp32sim_delete(p3) };
     }
-}
-
-/// Length of a drained frame, or zero for a bad index.
-/// # Safety
-/// `e` must be live and readable for this call.
-#[no_mangle]
-pub unsafe extern "C" fn esp32sim_ethernet_len(e: *const Emu, index: usize) -> usize {
-    unsafe { &*e }.ethernet_out.get(index).map_or(0, Vec::len)
 }

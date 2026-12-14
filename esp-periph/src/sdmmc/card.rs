@@ -440,6 +440,10 @@ impl SdCard {
             }
             // Everything else, including CMD5/52/53 (SDIO, SD spec §4.7.4 "reserved for I/O
             // mode"), CMD11 (no 1.8 V) and the classes not in CCC, is illegal in SD mode.
+            // CMD58/59 fall here too: in SD mode they are the optional class-11
+            // extension-register transfers (SCR CMD_SUPPORT bits 35/34, §5.7.2),
+            // not implemented above; their READ_OCR/CRC_ON_OFF meanings are
+            // SPI-only (§7.3), and on this bus ACMD41's R3 already returns the OCR.
             _ => Err(()),
         }
     }

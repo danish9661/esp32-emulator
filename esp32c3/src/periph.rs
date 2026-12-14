@@ -426,6 +426,18 @@ impl Peripherals {
     #[inline(always)]
     pub fn tick(&mut self, cycles: u64) { Dispatch::tick(self, cycles); }
 
+    /// Light-sleep tick (sleep.rs): silicon gates the CPU/APB clocks for the
+    /// whole sleep while the RTC slow clock keeps running (IDF re-adjusts
+    /// esp_timer after wake because the APB timers stopped). Advance the
+    /// clock tree's accounting but deliver only the RTC-slow delta, to the
+    /// RTC controller alone; every APB-domain device freezes. Called only
+    /// while `sleep_mode == SLEEP_LIGHT`, so the awake path is unchanged.
+    pub fn tick_rtc_slow(&mut self, cycles: u64) {
+        let mut slow = 0u64;
+        self.clock.advance(&Self::CLOCKS, cycles, |d, t| if d == ClockDomain::RtcSlow { slow = t; });
+        if slow != 0 { Device::tick(&mut self.rtc, slow); }
+    }
+
     #[inline(always)]
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }

@@ -12,55 +12,55 @@ the unified gateway between them are described in the frontend repo.
 browser cell yet · <span style="color:red">✗</span> on this silicon but **not emulated** ·
 N/A not on this silicon
 
-| | ESP32 | S3 | C3 | C6 | SC | CAM | C5 | S31 |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| | ESP32 | S3 | C3 | C6 | SC | CAM | C5 | S31 | P4 | H2 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | **Wireless and network** |  |  |  |  |  |  |  |  |
-| CPU boot (mask ROM → bootloader → app) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ |
-| Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| Bluetooth Classic (BR/EDR) | ⏳ | N/A | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
-| Thread / 802.15.4 | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
-| Zigbee (802.15.4 app layer) | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
-| ESP-NOW | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ⏳ | ⏳ |
-| Ethernet | ⏳ | N/A | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
+| CPU boot (mask ROM → bootloader → app) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ |
+| Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | N/A | N/A |
+| Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | N/A | ⏳ |
+| Bluetooth Classic (BR/EDR) | ✅ | N/A | N/A | N/A | ✅ | ⏳ | N/A | ⏳ | N/A | N/A |
+| Thread / 802.15.4 | N/A | N/A | N/A | ✅ | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
+| Zigbee (802.15.4 app layer) | N/A | N/A | N/A | ✅ | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
+| ESP-NOW | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ⏳ | ⏳ | N/A | N/A |
+| Ethernet | ⏳ | N/A | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ | ⏳ | N/A |
 | **Buses and storage** |  |  |  |  |  |  |  |  |
-| UART · GPIO · timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| I2C master (bridge slaves + regfiles) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ |
-| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ⏳ | ⏳ |
-| SDMMC host | ⏳ | ✅ | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
-| SDIO slave/host | ⏳ | <span style="color:red">✗</span> | N/A | ⏳ | ⏳ | ⏳ | ⏳ | N/A |
-| PARLIO | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
-| USB Serial/JTAG | N/A | ⏳ | ⏳ | ⏳ | N/A | N/A | ⏳ | ⏳ |
-| USB-OTG (device) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ |
-| USB host | N/A | ⏳ | N/A | N/A | N/A | N/A | N/A | ⏳ |
+| UART · GPIO · timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ⏳ |
+| I2C master (bridge slaves + regfiles) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ⏳ |
+| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ✅ | ⏳ |
+| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ✅ | ⏳ |
+| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ⏳ | ⏳ | ⏳ |
+| SDMMC host | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | ⏳ | ⏳ | N/A |
+| SDIO slave/host | ⏳ | <span style="color:red">✗</span> | N/A | ⏳ | ⏳ | ⏳ | ⏳ | N/A | ⏳ | N/A |
+| PARLIO | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ | N/A | N/A |
+| USB Serial/JTAG | N/A | ⏳ | ⏳ | ⏳ | N/A | N/A | ⏳ | ⏳ | ⏳ | ⏳ |
+| USB-OTG (device) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ | ⏳ | N/A |
+| USB host | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ | ✅ | N/A |
 | **Timing and analog** |  |  |  |  |  |  |  |  |
-| LEDC (PWM) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| RMT TX → NeoPixel replay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| RMT RX (guest receive peripheral) | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
-| PCNT | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| MCPWM | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| I2S TX capture | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| I2S RX stimulus (host→guest) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| ADC one-shot | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| ADC continuous | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| DAC | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | ⏳ |
-| Temperature sensor | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| Touch sensor | ✅ | ⏳ | N/A | N/A | ✅ | ✅ | N/A | ⏳ |
-| TWAI (CAN) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
+| LEDC (PWM) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| RMT TX → NeoPixel replay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| RMT RX (guest receive peripheral) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| PCNT | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| MCPWM | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| I2S TX capture | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| I2S RX stimulus (host→guest) | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| ADC one-shot | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| ADC continuous | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| DAC | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | ⏳ | N/A | N/A |
+| Temperature sensor | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| Touch sensor | ✅ | ✅ | N/A | N/A | ✅ | ✅ | N/A | ⏳ | N/A | N/A |
+| TWAI (CAN) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
 | **Display and camera** |  |  |  |  |  |  |  |  |
-| Camera (DVP) | N/A | ⏳ | N/A | N/A | N/A | ✅ | N/A | ⏳ |
-| LCD (i80, RGB) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ |
+| Camera (DVP) | N/A | ✅ | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
+| LCD (i80, RGB) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ | ⏳ | N/A |
 | **Security** |  |  |  |  |  |  |  |  |
-| AES · SHA · RSA | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ |
-| Flash encryption | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| Secure Boot (V1/V2) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| ETM (event task matrix) | N/A | N/A | N/A | ✅ | N/A | N/A | ⏳ | ✅ |
+| AES · SHA · RSA | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
+| Flash encryption | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| Secure Boot (V1/V2) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| ETM (event task matrix) | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | ⏳ | ⏳ |
 | **Memory and low power** |  |  |  |  |  |  |  |  |
-| PSRAM | ✅ | ⏳ | N/A | N/A | ✅ | ✅ | ⏳ | ⏳ |
-| Sleep (light/deep, timer wake) | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
-| LP / ULP core | ⏳ | ⏳ | N/A | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| PSRAM | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ⏳ | ⏳ | ⏳ | N/A |
+| Sleep (light/deep, timer wake) | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ |
+| LP / ULP core | ⏳ | ⏳ | N/A | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | N/A |
 
 SC is the ESP32-SC board type: it boots the same classic silicon through the
 same bridge (see `tests/e2e/esp32sim-chips.spec.js`, family `openhw-esp32sc`),
@@ -101,9 +101,11 @@ cell passes there); in this repo the cells are ⏳ where modelled and red ✗ wh
 S31 silicon is not yet modelled. The crate is broad beyond that one line: APM, PMU/PMS/power policy, MWDT + RTC WDT/timer/calibration, brownout, bus monitor, cache, clock tree (+ startup clocks), Key Manager, TRNG, MSPI/SPI-NAND, modem-LP controller, pads — all modelled in-engine with register-level tests, none
 with browser cells yet. External boot proofs pass for the Wi-Fi station
 image (CONNECTED, GOT_IP, PING 5/5) and the Mosaico board image (keys,
-magnetometers, DONE). |
-| ESP32-P4 | RISC-V dual-core, 360 MHz | ⏳ Engine crate `esp32p4` (workspace member; wasm bridge-factory chip — `esp32p4`/`p4`/rev3/lcd35 names ±c6, board wrapped when bridged). Browser-proven boot to serial (FE `openhw-esp32p4`: FIXEDBIN goldens hello and the Arduino pairing `FlashSize=2M,PartitionScheme=minimal`, both exact-2 MiB images; host GPIO/I2C/SPI-slave/USB-host-peer cells are engine-proven and flip at the wasm repin — the pinned bridge predates the P4 factory, so the runner uses the plain factory today). HS DWC2 guest-as-host peer wired (`esp32sim_usb_host_peer_attach`); GP-SPI `spi_transfer_pins` slave dispatch wired. Not a matrix column yet — tracked here + the `esp32p4` crate suites. |
-| ESP32-H2 | RISC-V RV32IMA, single-core, 96 MHz | ⏳ Engine crate `esp32h2` cloned from `esp32c6` with IDF-sourced deltas (`esp32h2/H2-DELTA.md`): BLE + IEEE 802.15.4 silicon, **no Wi-Fi** (no phantom MAC modelled), no SDIO slave, no LP core, no PSRAM. Boots the rev0 mask ROM to `SPI_FAST_FLASH_BOOT` (external boot proof; banner recorded in H2-DELTA); wasm factory routing `esp32h2`/`h2` and CLI `--chip esp32h2`. FE board type registered (family routing browser-proven in the chips spec); construct/boot cells wait on the wasm repin + a hello image. Not a matrix column yet. |
+magnetometers, DONE). Stretch boot of the sbc-emu Linux image reaches a
+Linux 6.18 root shell (opt-in privileged M/S/U+Sv32 profile, S31-only;
+evidence in `docs/evidence/s31-priv-profile/`). |
+| ESP32-P4 | RISC-V dual-core, 360 MHz | ⏳ Engine crate `esp32p4` (workspace member; wasm bridge-factory chip — `esp32p4`/`p4`/rev3/lcd35 names ±c6, board wrapped when bridged). Browser-proven boot to serial (FE `openhw-esp32p4`: FIXEDBIN goldens hello and the Arduino pairing `FlashSize=2M,PartitionScheme=minimal`, both exact-2 MiB images; host GPIO/I2C/SPI-slave/USB-host-peer cells are engine-proven and flip at the wasm repin — the pinned bridge predates the P4 factory, so the runner uses the plain factory today). HS DWC2 guest-as-host peer wired (`esp32sim_usb_host_peer_attach`); GP-SPI `spi_transfer_pins` slave dispatch wired. Matrix column added; ✅ cells from sweep-5 browser evidence (boot/GPIO/I2C/SPI/slaves). |
+| ESP32-H2 | RISC-V RV32IMA, single-core, 96 MHz | ⏳ Engine crate `esp32h2` cloned from `esp32c6` with IDF-sourced deltas (`esp32h2/H2-DELTA.md`): BLE + IEEE 802.15.4 silicon, **no Wi-Fi** (no phantom MAC modelled), no SDIO slave, no LP core, no PSRAM. Boots the rev0 mask ROM to `SPI_FAST_FLASH_BOOT` (external boot proof; banner recorded in H2-DELTA); wasm factory routing `esp32h2`/`h2` and CLI `--chip esp32h2`. FE board type registered (family routing + bridge construct browser-proven); app-boot stall fixed engine-side (PCR_BUS_CLK_UPDATE self-clears) and in pin 3a8cd6c2 — browser boot/GPIO/I2C cells in reproof-2. Matrix column added (all ⏳ pending those cells). |
 
 Every chip starts the way a real chip does: mask ROM, second-stage
 bootloader, then the application. ROM images are loaded through
@@ -139,7 +141,7 @@ bootloader, then the application. ROM images are loaded through
   (`esp32c6/tests/zigbee_frame.rs`); APS/ZCL remains guest firmware.
 - **ESP-NOW**: action frames ride the shared Wi-Fi link queues
   (`espnow_tx`/`espnow_rx` in `esp-soc/src/wifi.rs`) on all Wi-Fi chips,
-  proven natively (3 tests); no browser cell yet (⏳). S31 mounts the same shared
+  proven natively (3 tests); RISC-V RX delivery (per-chip trait forwards + peer-queue tick gate) fixed engine-side — browser RX re-proof on pin f09555bf in the wireless sweep (⏳ until then). S31 mounts the same shared
   machinery (BLE/BR-EDR session, 802.15.4 radio at 0x20103000, ESP-NOW via the
   Wi-Fi link queues); its guest NimBLE/VHCI transport hook and BT modem register
   map remain unsourced seams — no BT/BLE MAC register header exists in the pinned
@@ -189,8 +191,9 @@ bootloader, then the application. ROM images are loaded through
   not folded into `irq_sources()` (no PMT enable bit in `dmain_en` -
   DMA-status latch is guest-visible). The SocBus-level `set_phy_link`
   wrapper is done (integrator, `esp32/src/eth.rs`). The Wi-Fi ethernet relay itself is also
-  proven (`set_ethernet_relay`/`take_ethernet_frames`). Browser cell
-  pending.
+  proven (`set_ethernet_relay`/`take_ethernet_frames`). Host PHY-link export
+  `esp32sim_ethernet_phy_link` is live in pin f09555bf (classic/SC/S31);
+  browser ETH cell (link-up + IP) runs in the wireless sweep.
 
 ## Buses and storage
 
@@ -320,7 +323,9 @@ and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). The SDIO s
   (`esp32sim_bridge_pwm_*`); servo/LED cells pass in the sweep.
 - **ADC**: one-shot reads take the host-solved pin voltage
   (`esp32sim_bridge_adc_set`); potentiometer cells pass on classic and
-  on S3/C3/C6 (chips spec). Continuous (DIGI) mode is modelled on the shared `SarAdc` (pattern-table
+  on S3/C3/C6 (chips spec); host stimulus (`esp32sim_bridge_adc_set`) is now
+also live on P4 (new SAR model, HP DIGI + LP one-shot) and S31 — engine-side,
+browser cells pending the next repin. Continuous (DIGI) mode is modelled on the shared `SarAdc` (pattern-table
   conversions, type2 packing into a fixed FIFO, EOF_NUM/MAX_MEAS done,
   overflow) with the GDMA ADC trigger wired on C3 and C6 (trigger 8,
   `receive_streaming` descriptor drain, EOF irq — bus-level proofs).
@@ -369,8 +374,10 @@ decode None with warn-once, listed in `bus.rs`) are modelled in `esp32s31`.
 - **Temperature/Hall sensors**: classic host seams proven natively
   (`set_temperature_celsius` → TSENS_OUT/RDY registers; `set_hall_input`
   differential ADC1 ch0−ch3 signed counts; documented inferred transfers).
-  S3 TSENS readback cell passes; the S3 host temperature seam remains a
-  named gap (fixed stub owned by the RTC lane).
+  S3 TSENS readback cell passes. Host temperature seam now exists
+  (`esp32sim_bridge_temp_set` + runner `tempC` pump; classic/S3/S31 wired,
+  C3/C5/C6/H2/P4 refuse −1 — no TSENS model there); browser temp cell
+  (37.5 °C ±1.0) runs on pin 3a8cd6c2.
 - **MCPWM**: classic MCPWM0 and MCPWM1 proven natively (timer/operator config
   → `pwm_output` duty after first wrap, counter, TEZ interrupt via DPORT,
   INT_CLR, clock-gate/reset behaviour per group).
@@ -379,7 +386,8 @@ decode None with warn-once, listed in `bus.rs`) are modelled in `esp32s31`.
   (one-shot MEAS_DONE/counts, RTC timer re-measure with a touched pad,
   channel disable). Browser touch cells PASS on classic/CAM (esp32-touch, esp32-cam-touch) via
 the bridge_touch_set host seam + runner touch pump (engine counts 300 touched /
-1000 untouched).
+1000 untouched). S3's pad-numbered enable/active mask bug (measure stuck
+at 0) is fixed engine-side; S3 browser re-proof pending on the current pin.
 
 ## Display and camera
 
@@ -389,7 +397,7 @@ the bridge_touch_set host seam + runner touch pump (engine counts 300 touched /
   `epaper-tm1637` cells.
 - **Camera (CAM)**: DVP capture path proven by `esp32-cam-*` specs
   (still/PPM output cells). S3 camera MMIO wiring proven natively
-  (PERIP_CLK_EN1 gate → CAM_CLK_SEL/CAM_START → `cam_active`, CAM_RESET); the browser SCCB-probe failure (`CAM_INIT=262`) is FIXED engine-side — esp32-camera defaults SCCB to I2C port 1 while the board registered the OV5640 only on bus 0; the sensor now registers on both controllers (native SCCB probe/ID proof on both buses). Browser re-proof (`esp32sim-camera-s3`) waits on the final repin.
+  (PERIP_CLK_EN1 gate → CAM_CLK_SEL/CAM_START → `cam_active`, CAM_RESET); the browser SCCB-probe failure (`CAM_INIT=262`) is FIXED engine-side — esp32-camera defaults SCCB to I2C port 1 while the board registered the OV5640 only on bus 0; the sensor now registers on both controllers (native SCCB probe/ID proof on both buses). Browser re-proof PASSES (`esp32sim-camera-s3`: CAM_INIT=0, frame checksum identical on b06d3b65 spot re-run). S31 has DVP silicon (lcdcam) — its cell is blocked on a FIXEDBIN stimulus fixture, not silicon absence.
 - **LCD**: S3 RGB register path proven natively (USER/CTRL gating of
   running, geometry decode, VSYNC interrupt). i80 command mode is modelled end-to-end at register+burst level
   (`LCD_CMD_VAL` 0x28 readback, USER LCD_CMD/START + 2-cycle phase,
@@ -497,8 +505,9 @@ increments, deep-sleep wake cause, SENS reg round-trip, ADC/TSENS seam values); 
 existing sleep tests still pass. Closed since: I2C opcode + RTC_I2C-block access, software FORCE_START_TOP start,
 timed DELAY (+ADC/TSENS waits), LOW_POWER_ST MAIN_STATE_IN_IDLE compose. Remaining
 named: TSENS without a host temperature traps by name (sourced dead-end; seam path
-exists), FORCE_EN-clear WAKE latches to MIN_SLP_VAL slow ticks (model choice;
-RDY_FOR_WAKEUP readback stays composed-1), live RTC_GPIO_IN on both ULP RD_REG and main-CPU MMIO paths (+0x24 RO compose;
+exists), FORCE_EN-clear WAKE latches to MIN_SLP_VAL; RDY_FOR_WAKEUP is windowed by
+deep-sleep + MIN_SLP_VAL (wake-seam fix: real IDF ulp_adc guest wakes/loops
+natively, hermetic RDY-poll tests; browser ULP cell pending next repin), live RTC_GPIO_IN on both ULP RD_REG and main-CPU MMIO paths (+0x24 RO compose;
 RTC_GPIO_OUT/ENABLE drive reflects into IN_NEXT (W1TS/W1TC fold, open-drain
 release); STATUS edge latching BLOCKED-unsourced (storage kept), PIN config
 remains RegRam storage).

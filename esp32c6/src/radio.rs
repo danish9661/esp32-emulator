@@ -573,9 +573,16 @@ impl Default for Ieee802154 { fn default() -> Self { Self::new() } }
 
 impl Ieee802154 {
     pub fn new() -> Self {
-        // WiFi channels 1, 6 and 11 overlap 802.15.4 channels 11-14, 16-19 and 21-24
+        // WiFi channels 1, 6 and 11 overlap 802.15.4 channels 11-14, 16-19 and 21-24.
+        // The default scene is a quiet room: the three WiFi humps sit at -86..-78 dBm
+        // (peaks on channels 12, 17 and 22) over the -93 floor, so every level stays
+        // at or below -76 dBm and energy-detect CCA at IDF's default -75 dBm threshold
+        // (`CONFIG_IEEE802154_CCA_THRESHOLD`, IDF 5.5.4) clears on all sixteen channels.
+        // Before this, peaks at -45..-68 dBm made ED CCA permanently busy on most
+        // channels (OpenThread forming on channel 18 repeated ChannelAccessFailure);
+        // a host that wants a loud channel sets it with `set_channel_dbm`.
         let mut level_dbm = [-93i8; 16];
-        for (i, l) in [(0, -68), (1, -52), (2, -49), (3, -66), (5, -63), (6, -47), (7, -45), (8, -60), (10, -74), (11, -56), (12, -58), (13, -71), (15, -90)] { level_dbm[i] = l; }
+        for (i, l) in [(0, -86), (1, -80), (2, -82), (3, -89), (5, -85), (6, -79), (7, -81), (8, -88), (10, -88), (11, -82), (12, -84), (13, -91), (15, -90)] { level_dbm[i] = l; }
         let mut r = Ieee802154 {
             ram: RegRam::new(), state: RadioState::Idle, events: 0, event_en: 0, freq: 3, txpower: 0, duration: 0,
             dma_tx_addr: 0, dma_rx_addr: 0, rx_length: 0, rx_abort_reason: 0, tx_abort_reason: 0,
@@ -726,11 +733,11 @@ impl Ieee802154 {
         if self.scene_ticks.is_multiple_of(25) {
             let r = self.rand();
             if r.is_multiple_of(4) {
-                let ch = (self.rand() % 16) as usize; self.target_dbm[ch] = self.target_dbm[ch].max(-50 - (self.rand() % 12) as i8); self.level_dbm[ch] = self.target_dbm[ch];
+                let ch = (self.rand() % 16) as usize; self.target_dbm[ch] = self.target_dbm[ch].max(-76 - (self.rand() % 12) as i8); self.level_dbm[ch] = self.target_dbm[ch];
             } else {
                 let base = [0usize, 5, 10][(r / 4 % 3) as usize];
-                let peak = -44 - (self.rand() % 28) as i8;
-                for (k, drop) in [(0, 6), (1, 0), (2, 2), (3, 9)] { self.target_dbm[base + k] = peak - drop; }
+                let peak = -76 - (self.rand() % 14) as i8;
+                for (k, drop) in [(0, 6), (1, 0), (2, 2), (3, 9)] { self.target_dbm[base + k] = (peak - drop).max(-93); }
             }
         }
         for i in 0..16 {
@@ -1704,6 +1711,25 @@ mod tests {
         assert_eq!(r.channel(), 26);
         r.write(0x48, 3);
         assert_eq!(r.channel(), 11);
+    }
+
+    /// The default scene is a quiet room: initial levels and every step after (WiFi
+    /// moves and bursts alike) stay at or below -76 dBm, so ED CCA programmed as IDF
+    /// defaults it (mode ED, threshold -75 dBm) clears on every channel instead of
+    /// reporting the scanner picture as a permanently busy channel. A busy channel
+    /// is still there to ask for, through `set_channel_dbm` (see `radio_thread`).
+    #[test]
+    fn default_scene_stays_below_the_idf_ed_cca_threshold() {
+        let mut r = Ieee802154::new();
+        r.write(0x54, (CCA_MODE_ED << 14) | ((-75i8) as u8 as u32));
+        for step in 0..2500 {            // 250 s of scene
+            if step > 0 { r.scene_step(); }
+            assert!(r.level_dbm.iter().chain(&r.target_dbm).all(|&l| l <= -76), "step {step}: {:?}", r.level_dbm);
+            for ch in 11..=26u8 {
+                r.freq = 3 + 5 * (ch - 11) as u32;
+                assert!(!r.cca_busy(), "channel {ch} busy at step {step}");
+            }
+        }
     }
 
     /// Tick `cycles` in scheduling rounds of 64 cycles, as the machine does.

@@ -34,14 +34,33 @@ pub(crate) fn exec<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc: u32) -> Res
     match i.op {
         Flw => {
             let ad = cpu.get(i.rs1).wrapping_add(i.imm as u32);
-            match bus.read32(ad) {
+            // Through Sv32 on the privileged profile, as exec's loads are; plain otherwise.
+            let pa = if cpu.privileged {
+                match cpu.translate(bus, ad, crate::mmu::Access::Load) {
+                    Ok(p) => p,
+                    Err(c) => { cpu.trap(c, ad, pc); return Err(Trap::Exception(c)); }
+                }
+            } else { ad };
+            match bus.read32(pa) {
                 Ok(v) => write_f(cpu, i.rd, v),
-                Err(_) => { cpu.trap(exc::LOAD_ACCESS_FAULT, ad, pc); return Err(Trap::Exception(exc::LOAD_ACCESS_FAULT)); }
+                Err(f) => {
+                    let c = if cpu.privileged { crate::exec::fault_cause(f, false) } else { exc::LOAD_ACCESS_FAULT };
+                    cpu.trap(c, ad, pc); return Err(Trap::Exception(c));
+                }
             }
         }
         Fsw => {
             let ad = cpu.get(i.rs1).wrapping_add(i.imm as u32);
-            if bus.write32(ad, b).is_err() { cpu.trap(exc::STORE_ACCESS_FAULT, ad, pc); return Err(Trap::Exception(exc::STORE_ACCESS_FAULT)); }
+            let pa = if cpu.privileged {
+                match cpu.translate(bus, ad, crate::mmu::Access::Store) {
+                    Ok(p) => p,
+                    Err(c) => { cpu.trap(c, ad, pc); return Err(Trap::Exception(c)); }
+                }
+            } else { ad };
+            if let Err(f) = bus.write32(pa, b) {
+                let c = if cpu.privileged { crate::exec::fault_cause(f, true) } else { exc::STORE_ACCESS_FAULT };
+                cpu.trap(c, ad, pc); return Err(Trap::Exception(c));
+            }
         }
         // Sign injection and the moves copy bits: no flags, NaN payloads kept.
         FsgnjS => write_f(cpu, i.rd, (a & !SIGN) | (b & SIGN)),

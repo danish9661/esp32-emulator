@@ -262,6 +262,11 @@ pub trait SocBus: Bus {
     fn analog_set(&mut self, _pin: u8, _src: esp_periph::AnalogSource) {}
     /// Set a post-attenuation 12-bit ADC input; false for unsupported pins or counts above 4095.
     fn adc_set_raw(&mut self, _pin: u8, _raw: u16) -> bool { false }
+    /// Host die-temperature input in millidegrees Celsius, stored at the chip's
+    /// TSENS model consume point so guest conversions compute from it exactly as
+    /// the silicon path does. False on chips with no consumable TSENS model
+    /// (the seam refuses rather than inventing silicon behavior).
+    fn temp_set(&mut self, _millidegrees: i32) -> bool { false }
     /// Completed conversions for an ADC pad, or None for an unsupported pin. Generation wraps at u64::MAX.
     fn adc_observation(&self, _pin: u8) -> Option<esp_periph::AdcObservation> { None }
     /// Touch or release a capacitive GPIO pad, separate from the board touch panel.

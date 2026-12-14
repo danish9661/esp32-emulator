@@ -1,13 +1,24 @@
-//! Machine-mode CPU state. Only M-mode exists on the C3, so there is no privilege stack beyond
-//! `mstatus.MPP` and no address translation.
+//! CPU privilege and CSR state. The C3/C6/P4 profiles retain their machine-mode-only behavior;
+//! the S31 Linux profile (`Cpu::privileged`, set only by `new_esp32s31`) adds M/S/U privilege,
+//! delegation and Sv32 translation (`mmu`). With `privileged` off every existing profile keeps
+//! its exact previous behavior: `priv_mode` stays M, no S CSR is special, traps go to M only.
 
 use std::collections::HashMap;
 
 pub mod csr {
     /// The F extension's CSRs (RISC-V unprivileged ISA, F, "Floating-Point Control and Status Register").
     pub const FFLAGS: u32 = 0x001; pub const FRM: u32 = 0x002; pub const FCSR: u32 = 0x003;
+    // Supervisor CSRs (RISC-V privileged ISA, "Supervisor CSRs"); the S31's are CLIC-mode
+    // shaped (stvec reads mode 3, sie/sip inactive — see `csr_illegal`).
+    pub const SSTATUS: u32 = 0x100; pub const SIE: u32 = 0x104; pub const STVEC: u32 = 0x105;
+    pub const SCOUNTEREN: u32 = 0x106; pub const SSCRATCH: u32 = 0x140; pub const SEPC: u32 = 0x141;
+    pub const SCAUSE: u32 = 0x142; pub const STVAL: u32 = 0x143; pub const SIP: u32 = 0x144;
+    pub const SATP: u32 = 0x180;
+    pub const MCOUNTEREN: u32 = 0x306; pub const MCOUNTINHIBIT: u32 = 0x320;
+    pub const TIME: u32 = 0xC01; pub const TIMEH: u32 = 0xC81;
     pub const MSTATUS: u32 = 0x300; pub const MISA: u32 = 0x301; pub const MIE: u32 = 0x304;
-    pub const MTVEC: u32 = 0x305; pub const MSCRATCH: u32 = 0x340; pub const MEPC: u32 = 0x341;
+    pub const MTVEC: u32 = 0x305; pub const MEDELEG: u32 = 0x302; pub const MIDELEG: u32 = 0x303;
+    pub const MSCRATCH: u32 = 0x340; pub const MEPC: u32 = 0x341;
     pub const MCAUSE: u32 = 0x342; pub const MTVAL: u32 = 0x343; pub const MIP: u32 = 0x344;
     pub const MCYCLE: u32 = 0xB00; pub const MINSTRET: u32 = 0xB02;
     pub const MCYCLEH: u32 = 0xB80; pub const MINSTRETH: u32 = 0xB82;
@@ -59,7 +70,15 @@ pub mod exc {
     pub const ILLEGAL_INSN: u32 = 2; pub const BREAKPOINT: u32 = 3;
     pub const LOAD_MISALIGNED: u32 = 4; pub const LOAD_ACCESS_FAULT: u32 = 5;
     pub const STORE_MISALIGNED: u32 = 6; pub const STORE_ACCESS_FAULT: u32 = 7;
-    pub const ECALL_M: u32 = 11;
+    pub const ECALL_U: u32 = 8; pub const ECALL_S: u32 = 9; pub const ECALL_M: u32 = 11;
+    pub const INSN_PAGE_FAULT: u32 = 12; pub const LOAD_PAGE_FAULT: u32 = 13;
+    pub const STORE_PAGE_FAULT: u32 = 15;
+}
+
+/// Privilege levels (RISC-V privileged ISA, "Machine-Level ISA": U=0, S=1, M=3; 2 is reserved
+/// and WARL-mapped to U where it appears in MPP).
+pub mod privilege {
+    pub const USER: u32 = 0; pub const SUPERVISOR: u32 = 1; pub const MACHINE: u32 = 3;
 }
 
 /// `mcause` in CLIC mode: the interrupt bit, MINHV (a vector-table fetch is in progress), MPP and
@@ -73,9 +92,24 @@ pub mod mcause {
 }
 
 pub mod mstatus {
+    // Bit positions per ESP-IDF v5.5.4 riscv/include/riscv/encoding.h:33-50 (MSTATUS_SIE ..
+    // MSTATUS_TSR) and :64-74 (SSTATUS_* aliases of the same bits).
+    pub const SIE: u32 = 1 << 1;
     pub const MIE: u32 = 1 << 3;
+    pub const SPIE: u32 = 1 << 5;
     pub const MPIE: u32 = 1 << 7;
+    pub const SPP: u32 = 1 << 8;
     pub const MPP: u32 = 3 << 11;
+    pub const MPRV: u32 = 1 << 17;
+    pub const SUM: u32 = 1 << 18;
+    pub const MXR: u32 = 1 << 19;
+    pub const TVM: u32 = 1 << 20;
+    pub const TW: u32 = 1 << 21;
+    pub const TSR: u32 = 1 << 22;
+    /// The bits `sstatus` exposes/writes (privileged ISA, "`sstatus` Register"): SIE, SPIE,
+    /// SPP, FS, SUM, MXR readable; XS and SD read-only alongside.
+    pub const SSTATUS_WRITE: u32 = SIE | SPIE | SPP | FS | SUM | MXR;
+    pub const SSTATUS_READ: u32 = SSTATUS_WRITE | XS | SD;
     /// FP unit status, Off/Initial/Clean/Dirty, and SD = some state Dirty (RISC-V privileged ISA
     /// v1.13, "Extension Context Status in mstatus Register"). Modelled only on a core with F.
     pub const FS: u32 = 3 << 13;
@@ -96,6 +130,9 @@ pub const MISA_RV32IMC: u32 = 0x4000_1104;
 pub const MISA_RV32IMAC: u32 = 0x4000_1105;
 /// `misa` bit F: the core decodes and executes RV32F and its compressed loads and stores.
 pub const MISA_F: u32 = 1 << 5;
+/// `misa` bits S and U (privileged ISA, "misa Register"): supervisor and user modes. Set only
+/// by the privileged S31 profile; every other profile's `misa` is unchanged.
+pub const MISA_S: u32 = 1 << 18; pub const MISA_U: u32 = 1 << 20;
 /// RV32IMAFC, the ESP32-P4's ISA without its custom extensions (ESP-IDF v5.5.3
 /// `tools/cmake/toolchain-esp32p4.cmake`). Whether silicon also sets X is not known.
 pub const MISA_RV32IMAFC: u32 = MISA_RV32IMAC | MISA_F;
@@ -110,6 +147,34 @@ pub struct Cpu {
     pub mtval: u32,
     pub mie: u32,
     pub mscratch: u32,
+    /// Current privilege (`privilege::{USER,SUPERVISOR,MACHINE}`). Older profiles stay in M:
+    /// nothing below ever changes it unless `privileged`.
+    pub priv_mode: u32,
+    /// True only for the S31 profile: enables S/U modes, delegation, Sv32 (`mmu`) and the
+    /// strict CSR-legality checks. Off (every other chip) the core is byte-identical to the
+    /// M-only core: same `misa`, same trap entry, same CSR fall-through to `csr_other`.
+    pub privileged: bool,
+    pub stvec: u32,
+    pub sepc: u32,
+    pub scause: u32,
+    pub stval: u32,
+    pub sscratch: u32,
+    pub satp: u32,
+    pub medeleg: u32,
+    pub mideleg: u32,
+    pub scounteren: u32,
+    /// Architecturally pending standard interrupts (privileged ISA, `mip`): only the S bits
+    /// (SSIP/STIP/SEIP, 0x222) are writable; ESP CLIC lines still arrive through `irq`.
+    pub mip: u32,
+    /// CLIC supervisor interrupt level, mirrored by scause.SPIL on an S-mode interrupt.
+    pub sil: u32,
+    /// sintthresh: S-mode CLIC interrupts are taken only above it (and above `sil`). Nothing
+    /// on the S31 writes it in this model (the S apertures alias the one CLIC bank), so it
+    /// stays 0 in firmware runs; the gate is unit-tested by setting the field directly.
+    pub sintthresh: u32,
+    pub mcounteren: u32,
+    /// the Sv32 TLB (`mmu`)
+    pub tlb: crate::mmu::Tlb,
     /// Host-facing scheduling work. This remains monotonic across reset and includes skipped idle
     /// cycles so existing run statistics keep their meaning.
     pub insn_count: u64,
@@ -204,6 +269,9 @@ impl Cpu {
             pc: RESET_VECTOR, x: [0; 32],
             mstatus: 0x1800,          // MPP = machine
             mtvec: 0, mepc: 0, mcause: 0, mtval: 0, mie: 0, mscratch: 0,
+            priv_mode: privilege::MACHINE, privileged: false,
+            stvec: 0, sepc: 0, scause: 0, stval: 0, sscratch: 0, satp: 0,
+            medeleg: 0, mideleg: 0, scounteren: 0, mip: 0, sil: 0, sintthresh: 0, mcounteren: 0, tlb: crate::mmu::Tlb::default(),
             insn_count: 0, retired_count: 0, cycle_count: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
             has_ext_ill: false, f: [0; 32], fcsr: 0, ext_ill: 0, ext_ill_all_fp: false, user_counters: false, clic: false, clic_std: false, vec_always: false, mintthresh: 0, mtvt: 0, hartid: 0, mil: 0, clint_levels: Vec::new(), reservation: None, boundary_bloom: 0, csr_other: HashMap::new(),
             q: [0; 8], pie_sar: 0, pie_sar_byte: 0, pie_cfg: 0, pie_state: 0,
@@ -223,8 +291,10 @@ impl Cpu {
     pub fn new_esp32p4_rev3() -> Self { let mut c = Cpu::new_esp32p4(); c.clic_std = true; c.ext_ill_all_fp = true; c }
     /// S31's RV32IMAFC subset and standard CLIC CSRs (IDF v6.1 soc_caps.h, interrupt_reg.h).
     /// A subset of PIE (Xespv2p2, `decode::ISA_PIE`) and the hardware loops (Xesploop,
-    /// `decode::ISA_HWLP`) are modelled. The SoC
-    /// supplies its own reset PC.
+    /// `decode::ISA_HWLP`) are modelled. The SoC supplies its own reset PC. This is the one
+    /// profile with `privileged`: M/S/U modes, delegation and Sv32, so OpenSBI's fw_dynamic
+    /// coldboot lottery finds an `S` hart (the M-only profile spun in `wait_for_coldboot`,
+    /// docs/evidence/s31-mpll-stretch). Every other constructor leaves `privileged` off.
     pub fn new_esp32s31() -> Self {
         // IDF v6.1 lazy-FPU applies the FLW/FSW opcode workaround only under
         // SOC_CPU_HAS_FPU_EXT_ILL_BUG && CONFIG_ESP32P4_SELECTS_REV_LESS_V3
@@ -232,7 +302,7 @@ impl Cpu {
         // EXT_ILL.FPU must be set for FP memory ops, as on P4 rev >= 3.
         // Zba/Zbb/Zbs and Zcb/Zcmp: IDF master builds the S31 with
         // -march=rv32imafcb_zicsr_zifencei_zcb_zcmp_zcmt_xesploop_xespv (Zcmt is not modelled).
-        let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC; c.isa_ext = crate::decode::ISA_ZB | crate::decode::ISA_ZC | crate::decode::ISA_PIE | crate::decode::ISA_HWLP; c.has_ext_ill = true; c.ext_ill_all_fp = true; c.user_counters = true; c.clic = true; c.clic_std = true; c
+        let mut c = Cpu::new(); c.misa = MISA_RV32IMAFC | MISA_S | MISA_U; c.isa_ext = crate::decode::ISA_ZB | crate::decode::ISA_ZC | crate::decode::ISA_PIE | crate::decode::ISA_HWLP; c.has_ext_ill = true; c.ext_ill_all_fp = true; c.user_counters = true; c.clic = true; c.clic_std = true; c.privileged = true; c
     }
 
     pub fn reset(&mut self) {
@@ -241,14 +311,14 @@ impl Cpu {
         // report a negative instruction rate). The architectural cycle counter is separately
         // monotonic and firmware reads its reset-relative value.
         let (insns, retired, cycles, misa, ext_ill, counters, clic, clic_std, hart, bloom) = (self.insn_count, self.retired_count, self.cycle_count, self.misa, self.has_ext_ill, self.user_counters, self.clic, self.clic_std, self.hartid, self.boundary_bloom);
-        let (all_fp, isa_ext, vec_always) = (self.ext_ill_all_fp, self.isa_ext, self.vec_always);
+        let (all_fp, isa_ext, vec_always, privileged) = (self.ext_ill_all_fp, self.isa_ext, self.vec_always, self.privileged);
         let mut blocks = std::mem::take(&mut self.blocks);
         blocks.flush();
         *self = Cpu::new();
         self.blocks = blocks;
         self.insn_count = insns; self.retired_count = retired; self.cycle_count = cycles;
         self.cycle_base = cycles; self.instret_base = retired;
-        self.misa = misa; self.has_ext_ill = ext_ill; self.user_counters = counters; self.clic = clic; self.clic_std = clic_std; self.hartid = hart; self.boundary_bloom = bloom; self.ext_ill_all_fp = all_fp; self.isa_ext = isa_ext; self.vec_always = vec_always;
+        self.misa = misa; self.has_ext_ill = ext_ill; self.user_counters = counters; self.clic = clic; self.clic_std = clic_std; self.hartid = hart; self.boundary_bloom = bloom; self.ext_ill_all_fp = all_fp; self.isa_ext = isa_ext; self.vec_always = vec_always; self.privileged = privileged;
     }
 
     /// The ISA word the decoder takes: `misa` and `isa_ext`.
@@ -297,6 +367,7 @@ impl Cpu {
 
     pub fn read_csr(&mut self, n: u32) -> u32 {
         use csr::*;
+        if self.privileged { if let Some(v) = self.read_priv_csr(n) { return v; } }
         match n {
             MSTATUS => self.mstatus,
             MISA => self.misa,
@@ -338,6 +409,7 @@ impl Cpu {
 
     pub fn write_csr(&mut self, n: u32, v: u32) {
         use csr::*;
+        if self.privileged && self.write_priv_csr(n, v) { return; }
         match n {
             // FS is writable and SD read-only on a core with F; without F, mstatus keeps whatever
             // was written, as it always has on the C3 and C6.
@@ -400,6 +472,13 @@ impl Cpu {
     /// mode). In CLIC mode an exception enters at the
     /// 64-byte-aligned base and records the current level in MPIL; the level does not change.
     pub fn trap(&mut self, cause: u32, tval: u32, epc: u32) {
+        if self.privileged { self.trap_priv(cause, tval, epc, None); return; }
+        self.trap_m(cause, tval, epc);
+    }
+
+    /// The machine-mode trap entry, as every profile without the privileged profile takes it
+    /// (and as the privileged profile takes a non-delegated trap).
+    fn trap_m(&mut self, cause: u32, tval: u32, epc: u32) {
         // An SC after the handler returns must not succeed over the handler's own stores; the
         // P4's IDF vectors issue no SC to break the reservation, so the trap does.
         if self.clic { self.reservation = None; }
@@ -426,11 +505,279 @@ impl Cpu {
     /// `mret`: restore the interrupt-enable bit and jump back; with a CLIC the level comes back
     /// from mcause.MPIL.
     pub fn mret(&mut self) {
+        let mpp = (self.mstatus & mstatus::MPP) >> 11;
         if self.clic_mode() { self.mil = (self.mcause & mcause::MPIL) >> mcause::MPIL_SHIFT; }
         // CLINT mode on a CLIC core keeps the level too (exec.rs), in hidden state pushed by `trap`.
         else if self.clic { if let Some(l) = self.clint_levels.pop() { self.mil = l; } }
         let mpie = self.mstatus & mstatus::MPIE != 0;
         self.mstatus = (self.mstatus & !mstatus::MIE) | if mpie { mstatus::MIE } else { 0 } | mstatus::MPIE;
+        if self.privileged {
+            // Privileged ISA, `mret`: privilege becomes MPP (the reserved 2 reads as U), MPP is
+            // cleared, and leaving M clears MPRV. The M-only profiles never reach this (their
+            // priv_mode and MPP handling above is exactly as before).
+            self.priv_mode = if mpp == 2 { privilege::USER } else { mpp };
+            self.mstatus &= !mstatus::MPP;
+            if self.priv_mode != privilege::MACHINE { self.mstatus &= !mstatus::MPRV; }
+        }
         self.pc = self.mepc;
+    }
+}
+
+/// `scause` in the S31's CLIC mode (Linux arch/riscv/include/asm/csr.h, integration/v6.18-esp32s31):
+/// the interrupt bit, SPP (28) and SPIE (27) aliasing sstatus's, SPIL (23:16), the cause (11:0).
+pub mod scause {
+    pub const SPP: u32 = 1 << 28; pub const SPIE: u32 = 1 << 27;
+    pub const SPIL_SHIFT: u32 = 16; pub const SPIL: u32 = 0xff << 16;
+}
+
+impl Cpu {
+    /// CSRs the S31 does not have: an access is an illegal instruction, which OpenSBI's
+    /// feature probing depends on (lib/sbi/sbi_hart.c `hart_detect_features`, OpenSBI
+    /// integration/v1.6-esp32s31 @ 5395e03, the pin in sbc-emu's esp32s31 docs). menvcfg absent
+    /// makes it a privileged-ISA v1.11 hart; no HPM counters, Sscofpmf, AIA, Sstc, Smstateen,
+    /// Smcntrpmf, mstatush, H; 16 PMP entries.
+    fn csr_absent(n: u32) -> bool {
+        matches!(n, 0x10a | 0x10c | 0x14d | 0x15d | 0x30a | 0x31a | 0x30c..=0x30f | 0x31c..=0x31f | 0x310
+            | 0x321 | 0x322 | 0x721 | 0x722 | 0x323..=0x33f | 0x3a4..=0x3af | 0x3c0..=0x3ef
+            | 0xb03..=0xb1f | 0xb83..=0xb9f | 0xc03..=0xc1f | 0xc83..=0xc9f | 0xda0 | 0xfb0
+            | 0x200..=0x2ff | 0x600..=0x6ff | 0xa00..=0xaff | 0xe00..=0xeff)
+    }
+
+    /// Whether this CSR access is an illegal instruction at the current privilege (only with
+    /// `privileged`; the M-only profiles accept every CSR as before). The privilege check is
+    /// the privileged ISA's CSR rules (bits 9:8 hold the minimum privilege; a read-only CSR,
+    /// bits 11:10 = 3, rejects writes); TVM/TSR-style gates are `satp`/`sret`/`sfence.vma`
+    /// in `exec`, counter gating is mcounteren/scounteren (privileged ISA, "Counters").
+    pub fn csr_illegal(&self, n: u32, write: bool) -> bool {
+        use csr::*;
+        if !self.privileged { return false; }
+        if (n >> 8) & 3 > self.priv_mode { return true; }
+        if write && n >> 10 == 3 { return true; }
+        let s = self.priv_mode == privilege::SUPERVISOR;
+        match n {
+            SATP => s && self.mstatus & mstatus::TVM != 0,
+            // sie/sip are inactive in CLIC mode; S-mode accesses trap and OpenSBI emulates them
+            // (lib/sbi/sbi_emulate_csr.c, CONFIG_SMCLIC)
+            SIE | SIP => s,
+            CYCLE | TIME | INSTRET | CYCLEH | TIMEH | INSTRETH => {
+                let bit = 1 << (n & 0x1f);
+                (self.priv_mode < privilege::MACHINE && self.mcounteren & bit == 0)
+                    || (self.priv_mode == privilege::USER && self.scounteren & bit == 0)
+            }
+            _ => Self::csr_absent(n),
+        }
+    }
+
+    fn read_priv_csr(&mut self, n: u32) -> Option<u32> {
+        use csr::*;
+        let cycles = self.cycle_count.wrapping_sub(self.cycle_base);
+        Some(match n {
+            SSTATUS => self.mstatus & mstatus::SSTATUS_READ,
+            SIE | SIP => 0,
+            STVEC => (self.stvec & !0x3f) | 3,
+            SCOUNTEREN => self.scounteren,
+            SSCRATCH => self.sscratch,
+            SEPC => self.sepc,
+            SCAUSE => self.scause | if self.mstatus & mstatus::SPP != 0 { scause::SPP } else { 0 } | if self.mstatus & mstatus::SPIE != 0 { scause::SPIE } else { 0 },
+            STVAL => self.stval,
+            SATP => self.satp,
+            MEDELEG => self.medeleg,
+            MIDELEG => self.mideleg,
+            MCOUNTEREN => self.mcounteren,
+            MIP => self.mip,
+            // the S31's mtime: the CPU clock (timebase-frequency 320 MHz in its device trees)
+            TIME | CYCLE => cycles as u32,
+            TIMEH | CYCLEH => (cycles >> 32) as u32,
+            _ => return None,
+        })
+    }
+
+    fn write_priv_csr(&mut self, n: u32, v: u32) -> bool {
+        use csr::*;
+        match n {
+            SSTATUS => {
+                let m = mstatus::SSTATUS_WRITE;
+                let w = (self.mstatus & !m) | (v & m);
+                self.write_mstatus_priv(w);
+            }
+            MSTATUS => self.write_mstatus_priv(v),
+            SIE | SIP => {}
+            STVEC => self.stvec = v & !0x3f,
+            SCOUNTEREN => self.scounteren = v,
+            SSCRATCH => self.sscratch = v,
+            SEPC => self.sepc = v & !1,
+            SCAUSE => {
+                self.scause = v & (mcause::INTERRUPT | scause::SPIL | mcause::CODE);
+                self.mstatus = (self.mstatus & !(mstatus::SPP | mstatus::SPIE))
+                    | if v & scause::SPP != 0 { mstatus::SPP } else { 0 } | if v & scause::SPIE != 0 { mstatus::SPIE } else { 0 };
+            }
+            STVAL => self.stval = v,
+            // no ASID bits (ASIDLEN = 0, satp32 layout per ESP-IDF v5.5.4 encoding.h:158-167):
+            // MODE Sv32 or Bare plus the 22-bit PPN; Linux then flushes on every switch
+            SATP => { self.satp = v & 0x803f_ffff; self.tlb.flush(); }
+            // delegatable exceptions on this hart (privileged ISA, "medeleg"): instruction
+            // misaligned/access/page faults, illegal instruction, breakpoint, load/store
+            // misaligned/access/page faults — not the ecall-from-S/M bits (10, 11)
+            MEDELEG => self.medeleg = v & 0x0004_b3ff & !(1 << 11) & !(1 << 10),
+            // SSIP | STIP | SEIP (privileged ISA, "mideleg")
+            MIDELEG => self.mideleg = v & 0x222,
+            MCOUNTEREN => self.mcounteren = v & 7,
+            MIP => self.mip = (self.mip & !0x222) | (v & 0x222),
+            TIME | TIMEH => {}
+            _ => return false,
+        }
+        true
+    }
+
+    /// mstatus as the S31 keeps it: FS/XS/SD as before, MPP WARL (the reserved 2 reads as U).
+    fn write_mstatus_priv(&mut self, v: u32) {
+        let mut v = v;
+        if v & mstatus::MPP == 2 << 11 { v &= !mstatus::MPP; }
+        let sd = if v & mstatus::FS == mstatus::FS_DIRTY { mstatus::SD } else { 0 };
+        self.mstatus = (v & !mstatus::SD) | sd;
+        if self.has_pie() || self.has_hwlp() { self.update_xs(); }
+    }
+
+    /// A trap on a core with S and U: delegated to S per medeleg/mideleg (or, for a CLIC
+    /// interrupt, per its mode, `s_irq`), otherwise taken in M as on every profile.
+    /// Delegation never applies from M itself (privileged ISA, "Trap Delegation").
+    pub fn trap_priv(&mut self, cause: u32, tval: u32, epc: u32, s_irq: Option<bool>) {
+        let irq = cause & mcause::INTERRUPT != 0;
+        let code = cause & mcause::CODE;
+        let to_s = s_irq.unwrap_or_else(|| {
+            self.priv_mode <= privilege::SUPERVISOR && code < 32
+                && ((if irq { self.mideleg } else { self.medeleg }) >> code) & 1 != 0
+        });
+        if to_s {
+            self.reservation = None;
+            self.sepc = epc;
+            self.stval = tval;
+            self.scause = (cause & (mcause::INTERRUPT | mcause::CODE)) | (self.sil << scause::SPIL_SHIFT);
+            let spie = if self.mstatus & mstatus::SIE != 0 { mstatus::SPIE } else { 0 };
+            let spp = if self.priv_mode == privilege::SUPERVISOR { mstatus::SPP } else { 0 };
+            self.mstatus = (self.mstatus & !(mstatus::SIE | mstatus::SPIE | mstatus::SPP)) | spie | spp;
+            self.priv_mode = privilege::SUPERVISOR;
+            self.pc = self.stvec & !0x3f;
+            self.waiting = false;
+        } else {
+            let prev = self.priv_mode;
+            self.trap_m(cause, tval, epc);
+            self.mstatus = (self.mstatus & !mstatus::MPP) | (prev << 11);
+            self.priv_mode = privilege::MACHINE;
+        }
+    }
+
+    /// `sret` (with the S31's CLIC: an interrupt-type scause reloads the level from SPIL).
+    pub fn sret(&mut self) {
+        let spp = self.mstatus & mstatus::SPP != 0;
+        if self.scause & mcause::INTERRUPT != 0 { self.sil = (self.scause & scause::SPIL) >> scause::SPIL_SHIFT; }
+        let sie = if self.mstatus & mstatus::SPIE != 0 { mstatus::SIE } else { 0 };
+        self.mstatus = (self.mstatus & !(mstatus::SIE | mstatus::SPP | mstatus::MPRV)) | sie | mstatus::SPIE;
+        self.priv_mode = if spp { privilege::SUPERVISOR } else { privilege::USER };
+        self.pc = self.sepc;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privileged_mret_and_sret_round_trip() {
+        let mut c = Cpu::new_esp32s31();
+        assert!(c.privileged && c.misa & MISA_S != 0 && c.misa & MISA_U != 0);
+        c.write_csr(csr::STVEC, 0x3000);
+        // M -> S by mret: privilege follows MPP, MPP clears, MPIE sets
+        c.write_csr(csr::MEPC, 0x1000);
+        c.mstatus = (c.mstatus & !mstatus::MPP) | (privilege::SUPERVISOR << 11);
+        c.mret();
+        assert_eq!((c.priv_mode, c.pc), (privilege::SUPERVISOR, 0x1000));
+        assert_eq!(c.mstatus & mstatus::MPP, 0);
+        assert_ne!(c.mstatus & mstatus::MPIE, 0);
+        // a delegated load page fault taken in S: sepc/stval/scause set, SPP records S
+        c.mstatus |= mstatus::SIE;
+        c.write_csr(csr::MEDELEG, 1 << exc::LOAD_PAGE_FAULT);
+        c.trap(exc::LOAD_PAGE_FAULT, 0xdead_0000, 0x2000);
+        assert_eq!((c.priv_mode, c.pc), (privilege::SUPERVISOR, 0x3000));
+        assert_eq!((c.sepc, c.stval), (0x2000, 0xdead_0000));
+        assert_eq!(c.scause & mcause::CODE, exc::LOAD_PAGE_FAULT);
+        assert_ne!(c.mstatus & mstatus::SPP, 0);
+        assert_ne!(c.mstatus & mstatus::SPIE, 0); // SIE was set
+        assert_eq!(c.mstatus & mstatus::SIE, 0);
+        // sret back to the faulting S instruction (SPP still S)
+        c.sret();
+        assert_eq!((c.priv_mode, c.pc), (privilege::SUPERVISOR, 0x2000));
+        assert_ne!(c.mstatus & mstatus::SIE, 0);
+        // and sret to U when SPP clears
+        c.write_csr(csr::SEPC, 0x4000);
+        c.mstatus &= !mstatus::SPP;
+        c.sret();
+        assert_eq!((c.priv_mode, c.pc), (privilege::USER, 0x4000));
+    }
+
+    #[test]
+    fn delegation_routes_only_delegated_causes_from_below_m() {
+        let mut c = Cpu::new_esp32s31();
+        c.write_csr(csr::MTVEC, 0x8000);
+        c.write_csr(csr::STVEC, 0x9000);
+        c.write_csr(csr::MEDELEG, 1 << exc::LOAD_PAGE_FAULT);
+        c.write_csr(csr::MIDELEG, 1 << 9); // SEIP
+        c.priv_mode = privilege::SUPERVISOR;
+        c.trap(exc::LOAD_PAGE_FAULT, 0x1000, 0x2000);
+        assert_eq!((c.priv_mode, c.pc), (privilege::SUPERVISOR, 0x9000));
+        // not delegated: taken in M, MPP records the previous privilege
+        c.priv_mode = privilege::SUPERVISOR;
+        c.trap(exc::LOAD_ACCESS_FAULT, 0x1000, 0x2000);
+        assert_eq!((c.priv_mode, c.pc), (privilege::MACHINE, 0x8000));
+        assert_eq!((c.mepc, c.mtval), (0x2000, 0x1000));
+        assert_eq!((c.mstatus & mstatus::MPP) >> 11, privilege::SUPERVISOR);
+        // delegation never applies from M itself
+        c.trap(exc::LOAD_PAGE_FAULT, 0x1000, 0x2000);
+        assert_eq!((c.priv_mode, c.pc), (privilege::MACHINE, 0x8000));
+        // a delegated interrupt from U goes to S with the interrupt bit in scause
+        c.priv_mode = privilege::USER;
+        c.trap(0x8000_0000 | 9, 0, 0x2100);
+        assert_eq!((c.priv_mode, c.pc), (privilege::SUPERVISOR, 0x9000));
+        assert_eq!(c.scause & (mcause::INTERRUPT | mcause::CODE), 0x8000_0000 | 9);
+    }
+
+    #[test]
+    fn profile_off_is_the_m_only_core() {
+        let mut c = Cpu::new_rv32imac();
+        assert!(!c.privileged && c.misa & MISA_S == 0 && c.misa & MISA_U == 0);
+        // S CSRs are plain csr_other storage, exactly as before the profile existed
+        c.write_csr(csr::SATP, 0x8000_1234);
+        assert_eq!(c.read_csr(csr::SATP), 0x8000_1234);
+        assert!(!c.csr_illegal(csr::SATP, true));
+        // traps always go to M and privilege never leaves it
+        c.write_csr(csr::MTVEC, 0x8000);
+        c.write_csr(csr::MEDELEG, u32::MAX);
+        c.trap(exc::LOAD_PAGE_FAULT, 0x1000, 0x2000);
+        assert_eq!((c.priv_mode, c.pc, c.sepc), (privilege::MACHINE, 0x8000, 0));
+        c.mret();
+        assert_eq!((c.priv_mode, c.pc), (privilege::MACHINE, 0x2000));
+    }
+
+    #[test]
+    fn csr_legality_follows_privilege_and_absence() {
+        let mut c = Cpu::new_esp32s31();
+        c.priv_mode = privilege::SUPERVISOR;
+        assert!(c.csr_illegal(csr::MSTATUS, false));
+        assert!(!c.csr_illegal(csr::SSTATUS, true));
+        assert!(!c.csr_illegal(csr::SATP, true));
+        c.mstatus |= mstatus::TVM;
+        assert!(c.csr_illegal(csr::SATP, true)); // TVM gates satp in S
+        c.mstatus &= !mstatus::TVM;
+        assert!(c.csr_illegal(csr::SIE, false)); // sie inactive in CLIC mode (OpenSBI emulates)
+        c.priv_mode = privilege::MACHINE;
+        assert!(c.csr_illegal(0x30a, true)); // menvcfg: absent on the S31
+        assert!(c.csr_illegal(0xb03, false)); // mhpmevent3: absent
+        assert!(!c.csr_illegal(0x3b0, true)); // pmpaddr0 exists (16 PMP entries)
+        c.priv_mode = privilege::USER;
+        assert!(c.csr_illegal(csr::SSTATUS, false));
+        assert!(c.csr_illegal(csr::TIME, false)); // mcounteren = 0
+        c.write_csr(csr::MCOUNTEREN, 7);
+        c.write_csr(csr::SCOUNTEREN, 7);
+        assert!(!c.csr_illegal(csr::TIME, false));
     }
 }

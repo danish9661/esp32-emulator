@@ -32,6 +32,7 @@ as deferred.
 | CPU clock 96 MHz + PCR readbacks | 160 MHz clone point (`PLL_F160M`), C6 `Pcr` values at C6 offsets (XTAL 40 in `SYSCLK_CONF` at +0x110, AHB seed `0x300` at +0x11c, PLL 480/FOSC 20 in `SYSCLK_FREQ_QUERY_0` at +0x124) | **96 MHz default point**: `CPU_HZ` 96 MHz (`SOC_CPU_CLK_SRC_PLL`, the 32 MHz XTAL ×3 PLL); device-set ratios reworked with it so peripheral rates are the H2 nominal ones (systimer 16 MHz ÷6 = XTAL÷2 fixed, APB 32 MHz ÷3, RTC slow ~136 kHz ÷706). PCR readbacks at the H2 offsets: `SYSCLK_CONF` +0x10c CLK_XTAL_FREQ 32 (HS_DIV_NUM keeps the guest/header default 2), `CPU_WAITI_CONF` +0x110 `\|0x5` (CPUPERIOD_SEL 1=default, PLL_FREQ_SEL 1=default), `SYSCLK_FREQ_QUERY_0` +0x120 PLL 96 / FOSC 8 (header defaults), `PLL_DIV_CLK_EN` +0x124 seeded `0x3f` (bits 0..5 each default 1), DATE `35717248`. `AHB_FREQ_CONF`: the H2 field is AHB_DIV_NUM bits[7:0] default 0, so nothing is seeded (the C6 `0x300` seed at +0x11c dropped with its offset) | `soc/esp32h2/include/soc/clk_tree_defs.h:75` (PLL_CLK 96 MHz); `soc.h:137,143` (APB/XTAL 32 MHz); `soc_caps.h:458` (systimer fixed ÷2 on XTAL); `clk_tree_defs.h:48` (RC_SLOW ≈136000); `register/soc/pcr_reg.h:1837,1846,1860,1871-1879,1960-1968,1979,2337` |
 | PCR READY bits | Not modelled (RegRam read 0; C6 ROM does not poll them) | Every modelled block's RO `*_READY` bits read 1 at their H2 conf-register offsets (UART0/1, MSPI, I2C0/1, UHCI, RMT, LEDC, TG0/TG1 (WDT bit2, TIMER0 bit3, TIMER1 bit4 — the TIMER1 bit is a reset-ready query bit kept as in the C5 row), SYSTIMER, TWAI0, I2S RX/TX, USB_DEVICE, INTMTX, PCNT, ETM, PWM, PARL_IO, SPI2, AES, SHA, RSA, ECC, DS, HMAC, ECDSA, MEM_MONITOR): `Pcr::read` ORs the sourced mask per offset, so a guest reset pulse (CLK_EN/RST_EN write) cannot clear it | `register/soc/pcr_reg.h` READY fields, e.g. UART0_READY bit2 default 1 at :32, TG0_TIMER1_READY bit4, MSPI_READY bit5, I2S_TX_READY bit3 (all IDF v5.5.4) |
 | PCR-dependent hooks (periph.rs) | LEDC reset/clock at PCR +0x34/+0x38, LEDC clock sel 1 = 80 MHz; MCPWM clock sel 1 = 160 MHz | LEDC_CONF at +0x3c / LEDC_SCLK_CONF at +0x40, sel 1 mapped to 96 MHz (the header's "80MHz" text is a stale C6 template — clk_tree_defs makes PLL_F96M the LEDC PLL source; named in deferred). MCPWM: PWM_CONF +0x9c / PWM_CLK_CONF +0xa0 (offsets unchanged from C6), sel 1 mapped to 96 MHz (header text "160MHz" likewise stale vs `MCPWM_TIMER_CLK_SRC_PLL96M` default). ETM_CONF +0x98 and the UART/I2C0 SCLK conf offsets (+0x4/+0x10 stride 12, I2C0 +0x24) verified unchanged | `pcr_reg.h` LEDC_CONF :0x3c, LEDC_SCLK_CONF :0x40, PWM_CONF :0x9c, PWM_CLK_CONF :0xa0, ETM_CONF :0x98; `clk_tree_defs.h` LEDC/MCPWM source enums (PLL_F96M) |
+| PCR BUS_CLK_UPDATE self-clear | RegRam storage: a written 1 stuck forever (the C6 clone has no `PCR_BUS_CLK_UPDATE` register at all, so nothing cleared it) | Bit 0 cleared on write at `+0x148` (`v & !1`): written 1 to apply the pending `SYSCLK_CONF`/`CPU_FREQ_CONF`/`AHB_FREQ_CONF` writes, hardware (WTC) clears it when the update lands. Without this the 2nd-stage bootloader's CPU-clock switch (`clk_ll_bus_update`) polls `PCR+0x148` bit 0 forever — the ROM→app stall (`entry 0x4083c2d0` then silence, stall pc `0x40841a2e`); see Boot proof. | `register/soc/pcr_reg.h:2237-2241` (`PCR_BUS_CLK_UPDATE_REG +0x148`, `PCR_BUS_CLOCK_UPDATE` R/W/WTC bit 0); `components/hal/esp32h2/include/hal/clk_tree_ll.h:340-343` (`clk_ll_bus_update` writes 1, polls until 0) (both IDF v5.5.4) |
 | Timer groups: one timer per group | Shared `TimerGroup` kept two timers/group (`with_wdt_int_bit(1)`; C6 caps also say 1 but the clone kept the 2-timer window) | `TimerGroup::with_timers_per_group(1, 1)` in both groups: the T1 window reads 0 / writes ignored, T1 never ticks, INT mask is T0\|WDT, ETM GPTimer tasks refuse timer 1 (bounds-checked, guest ids never index unchecked). WDT INT bit stays 1 (H2 register bit) | `soc_caps.h:470` (`SOC_TIMER_GROUP_TIMERS_PER_GROUP (1U)`); `register/soc/timer_group_reg.h:428-434` (`TIMG_WDT_INT_ENA` BIT(1), beside `TIMG_T0_INT_ENA` BIT(0)); `interrupts.h:59-62` (TG sources T0/WDT only) |
 | GPIO count | 31 pins accepted (`pin > 30` refused in `gpio_state`; `ChipPins::C6`) | 28 pins (`pin > 27`; `ChipPins::H2` additive in `esp-soc`: valid `(1<<28)-1`, IN_SEL bit 7, OUT_SEL mask 0x1ff, mux_base 4; `Gpio::with_layout(28, GpioLayout::C6)` — the canonical C6 offsets are the H2 offsets, verified register-by-register) | `soc_caps.h:211,233` (`SOC_GPIO_PIN_COUNT 28`, `SOC_GPIO_IN_RANGE_MAX 27`); `register/soc/gpio_reg.h` (ENABLE +0x20 :77, STRAP +0x38 :113, IN +0x3c :125, STATUS +0x44, PCPU_INT +0x5c, PIN0 +0x74, FUNC_IN_SEL +0x154 :2109, FUNC_OUT_SEL +0x554 :4458 — no offset differs from C6 for common registers); `io_mux_reg.h:186` (GPIO0 pad at +0x4) |
 | GPIO matrix electricals | `func_out_sel` reset fill 128, IN_SEL bit 7 | Kept, now sourced for H2: OUT_SEL default/SIG_GPIO_OUT = 128, SIGn_IN_SEL bit 7 with IN_SEL bits[5:0] | `gpio_reg.h:4458-4462` (OUT_SEL default 128), `:2109-2137` (FUNC0_IN_SEL, SIG0_IN_SEL BIT(7)); `soc/gpio_sig_map.h:253` (`SIG_GPIO_OUT_IDX 128`) |
@@ -41,6 +42,7 @@ as deferred.
 | LP UART absent | LP UART device at LP block 0xb1 +0x400, console slot 3 | **Device removed**; console slot 3 (`console_take`) is always empty (the `[lp] ` tagging, kept in shape, never fires). LPPERI interrupt_source bit 2 (LP UART) has no source | `soc_caps.h:533` (`SOC_UART_NUM (2)`, HP only; no `SOC_UART_LP_NUM`/`SOC_HAS_LP_UART` — C6 caps define both); `reg_base.h`: no LP_UART base (C6: 0x600B1400 at reg_base.h LP block) |
 | LP core / ULP absent | LP core hart pumped from the bus tick (PMU HP/LP triggers, LP timer wake), `lp_core`/`lp_peri` behaviour | **Pump disabled**: `pump_lp` never instantiates the LP hart (the LP SRAM and the always-on LP register blocks — LP_CLKRST/LP_AON/LP_TIMER/LP_WDT/PWR — stay modelled; `lp_core.rs`/`lp_peri.rs` integration tests dropped, see the commit notes). There is no LP ROM/RAM program a H2 guest can run | `soc_caps.h`: no `SOC_ULP_SUPPORTED` and no `SOC_LP_CORE_SUPPORTED` (C6: `soc_caps.h:40-41`); `soc/esp32h2/include/soc/soc_ulp.h` is 0 bytes |
 | TWAI: one controller | TWAI0+TWAI1 devices (blocks 0x0b/0x0d, sources 46/47) | Single TWAI device at `0x6000_C000` (source TWAI0=36); the second cloned instance is unmounted (block 0x0d is I2S now) | `soc_caps.h:483` (`SOC_TWAI_CONTROLLER_NUM 1U`); `reg_base.h:19` (`DR_REG_TWAI_BASE 0x6000C000`) |
+| Second HP I2C (I2C_EXT1) | Block `0x6000_5000` fell to misc RAM; board bus 1 devices were dropped at attach | Second `I2c` instance mounted at `0x6000_5000` (block 0x05, source I2C_EXT1=40), PCR I2C1_SCLK_CONF (+0x2c) clock sync and EXT1 pin sync (SDA 56/SCL 55 at CTR `0x60005004`) mirrored from EXT0; `attach_board_devices` routes bus 1 to it | `soc_caps.h:267` (`SOC_HP_I2C_NUM (2U)`); `reg_base.h:12`; `gpio_sig_map.h:105-108`; `interrupts.h:58`; `pcr_reg.h:309,330` (I2C1 conf/sclk) |
 | PARLIO interrupt split | One PARLIO source (63) | TX source wired (PARLIO_TX=51); the model asserts only its TX bit. RX source (52) named in deferred | `interrupts.h:73-74` (PARL_IO_TX/RX separate); `reg_base.h:27` (base unchanged 0x60015000); `soc_caps.h:368-372` (1 group; width 8 — deferred) |
 | Cache controller DATE | C6 extmem DATE `0x2207_0400` at +0x3fc | DATE `35680848` at +0x3fc. The five modelled operation registers (FREEZE_CTRL +0x2c, LOCK_CTRL +0x88, SYNC_CTRL +0x98, PRELOAD_CTRL +0xd8, AUTOLOAD_CTRL +0x134) verified at the same offsets on H2, DONE-bit behaviour kept (SYNC_DONE bit 4; the H2 SYNC_CTRL also carries WRITEBACK bits 2/3 under the same DONE — storage only, as on C6) | `register/soc/cache_reg.h:752,1408,1483,1831,2347,6224` |
 | Pin routing (`ChipPins::H2` / `UartPins::H2`) | `ChipPins::C6` (31 pins) and C6 native tuples at every route call site (SPI2 native CLK6/MOSI7/MISO2/CS16.., UART0 native TX16/RX17) | Additive `esp_soc` entries: `ChipPins::H2` (28 pins, mux_base 4 — see GPIO row) used at this crate's route sites with unchanged signal numbers where the sigmap agrees (RMT out0 = 71, U0TXD/U0RXD = 6, I2CEXT0 SCL/SDA = 45/46); `UartPins::H2` native (TX GPIO24, RX GPIO23, function 0); SPI2 native tuple (func 2, CLK GPIO4, MOSI GPIO5, MISO GPIO0, CS [GPIO1]) | `soc/esp32h2/include/soc/gpio_sig_map.h:21-22,85-90,105,132-133`; `soc/uart_pins.h:15-16` (`U0RXD_GPIO_NUM 23`, `U0TXD_GPIO_NUM 24`); `soc/spi_pins.h:20-25` (SPI2 MISO0/HD3/WP2/CLK4/MOSI5/CS1) |
@@ -85,7 +87,6 @@ file, so `has_psram = false` is kept as sourced parity, not a guess.
 
 | Area | Status / why deferred | Source for the real H2 value |
 |---|---|---|
-| Second HP I2C (I2C_EXT1) | Only one shared `I2c` model exists; it stays mounted at I2C_EXT0 `0x6000_4000`. The EXT1 block at `0x6000_5000` (and its PCR I2C1 conf) falls to misc RAM, so H2 firmware driving a second I2C bus or its interrupt (source 40) finds nothing. A second model instance plus the EXT1 pin signals (SCL 55/SDA 56) is follow-up work in the shared crate | `soc_caps.h:267` (`SOC_HP_I2C_NUM (2U)`); `reg_base.h:12`; `gpio_sig_map.h:105-108`; `interrupts.h:58` |
 | Clock tree / PCR remaining gaps | The 96 MHz point, the PCR readbacks at H2 offsets, the PLL_DIV_CLK_EN seed and the READY bits are applied (Applied table). Still open: (1) the LEDC/MCPWM clock-select *header texts* ("80MHz"/"160MHz") contradict clk_tree_defs (PLL_F96M is the PLL source on H2); the applied sel-1 = 96 MHz mapping follows clk_tree_defs and the header texts are treated as stale C6 templates — if the HAL actually programs a different sel encoding, LEDC/MCPWM guest clocks will be off (the fields store as written either way); (2) FOSC_FREQ reads the header default 8 while clk_tree_defs gives RC_FAST ≈8.5 MHz (the query register is MHz-granular; 8 is the sourced default); (3) the APB decrease-divider's dynamic idle-drop is not modelled (fields store as written; needs a runtime divider in the shared `ClockTree`); (4) GPTimer/UART/SPI clock-source selection (PLL_F48M defaults on H2) is not modelled — the shared devices tick on the model's nominal APB/systimer domains, as on the C6 | `pcr_reg.h` LEDC_SCLK_SEL/PWM_CLKM_SEL texts vs `clk_tree_defs.h` (LEDC/MCPWM enums); `clk_tree_defs.h:44` (RC_FAST 8.5 MHz approx); `pcr_reg.h` APB_FREQ_CONF decrease field |
 | EFUSE field layout | Only the block base is verified (unchanged). The word/bit seeding in `efuse_h2` (wafer/pkg/block-version/flash-cap, MAC words) is the C6 clone's, flagged in-code as unverified for the H2 | `reg_base.h:57` (base, verified same); remaining H2 efuse field definitions not cross-checked |
 | GPIO signal routing remaining | `ChipPins::H2`, the 28-pin count, the canonical matrix offsets, IO_MUX +0x4 pads, the 128 fill and the SPI2/UART native tuples are applied (Applied table). Still cloned: (1) individual peripheral signal numbers at route sites beyond those verified (RMT out0 71, UART0 6, I2CEXT0 45/46 verified in the sigmap; PARLIO data/clock signals — PARLIO is 8 data lines on H2 vs 16 on C6, `soc_caps.h:371-372`, so DATA8..15 routes in the cloned model have no H2 signal and the inserted I2CEXT1/CTE signals at 55..62 were not re-audited); (2) the TWAI signals are a single controller's (RX/TX 73) — the cloned two-controller routing is unmounted (Applied TWAI row) but the signal numbers at the bus sites were not re-derived | `soc_caps.h:371-378` (PARLIO width 8); `gpio_sig_map.h:89-114,132-138` (PARL/I2CEXT1/CTE/TWAI) |
@@ -127,5 +128,75 @@ file, so `has_psram = false` is kept as sourced parity, not a guess.
   `invalid header: 0xffffffff` in a loop and parks in `ets_vprintf` — with
   no app image supplied that is the expected no-firmware end state, not a
   boot failure (the banner + `SPI_FAST_FLASH_BOOT` selection are the proof).
-  No ROM-to-app test is claimed: that needs a merged H2 flash image, not
-  built here.
+- ROM-to-app: `external_h2_rom_to_app_boots_to_serial` (ignored, `external_*`)
+  needs the rev0 ROM ELF plus a merged H2 flash image in
+  `ESP32SIM_H2_MERGED_BIN` (bootloader@0x0, ptable@0x8000, app@0x10000 —
+  `default.csv` app0@0x10000, `Soc::BOOTLOADER_OFFSET` 0). Built locally
+  2026-12-14 with `arduino-cli compile --fqbn esp32:esp32:esp32h2` (core
+  3.3.10) from a sketch whose `setup()` prints `H2_HELLO_START` after a
+  500 ms delay and whose `loop()` repeats `H2_HELLO_LOOP` every second;
+  merged bin sha256
+  `af03b60168662ec3910231863be266601332d74b511fe380c559807b1cf58710`
+  (4 MiB). **Passes** (release, 0.97 s; also via the CLI `--chip esp32h2`
+  with `--flash-image` on the same merged bin: 200 Minsns in 4.7 s wall,
+  `stop: MaxInsns`, 2064 interrupts delivered). Serial verbatim
+  (deduplicated; the CLI prints UART0 twice under `--console both`):
+
+  ```
+  ESP-ROM:esp32h2-20221101
+  Build:Nov  1 2022
+  rst:0x1 (POWERON),boot:0xf (SPI_FAST_FLASH_BOOT)
+  SPIWP:0xee
+  mode:DIO, clock div:1
+  load:0x408460f0,len:0x1214
+  load:0x4083c2d0,len:0xe98
+  load:0x4083efd0,len:0x2f6c
+  entry 0x4083c2d0
+  H2_HELLO_START
+  boot ok
+  H2_HELLO_LOOP
+  H2_HELLO_LOOP
+  ```
+
+  **The stall it fixed (2026-12-14):** before the BUS_CLK_UPDATE row above,
+  the same image stopped after `entry 0x4083c2d0` (200 Minsns, 0
+  exceptions, 0 interrupts, core pc `0x40841a2e`): the bootloader's
+  CPU-clock switch writes the new `CPU_FREQ_CONF`/`AHB_FREQ_CONF`/
+  `SOC_CLK_SEL` (SPLL) values, sets `PCR+0x148` bit 0 and polls it —
+  `lw a5,328(a4); andi a5,a5,1; bnez a5,…` at `0x40841a2e` with
+  `a4 = 0x60096_000` (PCR) — and the cloned RegRam kept the written 1, so
+  the poll never exited. Clearing bit 0 on write (instantaneous updates)
+  is the whole engine fix; no other C5-class stall reproduces on H2
+  (audit below).
+  **ROM revision:** no rev-matched ROM is needed (contrast
+  `esp32c5_rev100_rom.elf`): core 3.3.10's `esp32h2.rom.ld` header states
+  "Compatible with ROM where ECO version equal or greater to 0", and all
+  268 function assigns (282 total, 14 data) in the genuine rev0 ELF
+  (sha256 `f3aa0a03…`, above) hold a `jal` at the veneer address landing
+  exactly on the symbol's `nm` address — 268/268, zero missing, zero
+  misdirected (checked 2026-12-14 over
+  `~/.espressif/tools/esp-rom-elfs/20241011/esp32h2_rev0_rom.elf`).
+  **C5 stall classes, audited on H2 (evidence decides):** (1) boot-mode
+  strap: not a divergence — `GPIO_STRAP_REG` stays at the canonical
+  `+0x38` (`register/soc/gpio_reg.h:110-114`, IDF v5.5.4) where the shared
+  GPIO model presents the seeded strap word, and the ROM selects
+  `boot:0xf (SPI_FAST_FLASH_BOOT)` above; (2) cycle counters: not needed —
+  `SOC_CPU_HAS_CSR_PC` is 1 on H2 (`soc_caps.h:168`, as on the C6; the C5
+  lacks it), so IDF's `esp_cpu_get_cycle_count` in M-mode reads
+  `CSR_PCCR_MACHINE` 0x7e2 (`components/riscv/include/riscv/rv_utils.h:43,104-112`),
+  which the model aliases to the advancing cycle count
+  (`riscv-rv32` `state.rs:33,386` MPCCR/PCCR_U) regardless of
+  `user_counters`; the bootloader entropy loop (`bootloader_random.c:52-55`)
+  therefore advances and boot completes; (3) LP_TIMER update latch: H2's
+  `LP_TIMER_MAIN_TIMER_UPDATE` is bit 28 (`register/soc/lp_timer_reg.h:49-55`,
+  as on the C6, not the C5's bit 27) and the model already latches on
+  `1 << 28` (`periph.rs:213,229` LpSys, `0xc10`); (4) interrupt-matrix routing:
+  H2 is a PLIC chip (`soc_caps.h:167` `SOC_INT_PLIC_SUPPORTED`), not a
+  CLIC chip, so there is no CLIC ID-vs-line encoding to get wrong — the
+  CLI run above delivered 2064 interrupts (core0 int5 ← source 7
+  FROM_CPU0 ×8, int8 ← source 45 SYSTIMER_T0 ×2056), i.e. the FreeRTOS
+  yield and the systimer tick both fire and the scheduler runs the main
+  task; (5) cache/MMU: the bootloader's flash segment loads and the app's
+  flash-window code runs to `setup()` (serial above) on the cloned
+  256-entry MMU. The hermetic `boot_sequence_registers_and_uart0_output`
+  test now also regression-checks the BUS_CLK_UPDATE self-clear.

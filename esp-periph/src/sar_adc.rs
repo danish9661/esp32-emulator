@@ -190,6 +190,11 @@ impl SarAdc {
         Some(v)
     }
     pub fn digi_fifo_len(&self) -> u32 { u32::from(self.fifo_len) }
+    /// DMA_CONF.EOF_NUM [15:0]: conversions per DMA frame. The guest driver
+    /// (`adc_hal_digi_dma_link`) builds descriptors with suc_eof=0 and keys
+    /// frame completion on this count, so the bus frames the FIFO stream by
+    /// it (see `GdmaInCh::receive_adc_frame`).
+    pub fn digi_eof_num(&self) -> u32 { self.ram.read(self.dma_conf_off()) & 0xffff }
     /// Sticky: a conversion was dropped (FIFO full, or shed by the per-tick cap).
     /// Cleared by stop, PATT_P_CLEAR, or DMA_CONF.RESET_FSM.
     pub fn digi_overflow(&self) -> bool { self.digi_overflow }

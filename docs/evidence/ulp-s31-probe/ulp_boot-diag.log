@@ -1,0 +1,94 @@
+   Compiling esp32 v0.4.0 (/home/alice/Documents/simulator/wt-esp32-ulpprobe/esp32)
+warning: unused import: `emu_core::core::Core`
+ --> esp32/tests/ulp_boot.rs:8:5
+  |
+8 | use emu_core::core::Core as _;
+  |     ^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `esp32` (test "ulp_boot") generated 1 warning
+    Finished `release` profile [optimized + debuginfo] target(s) in 16.84s
+     Running tests/ulp_boot.rs (/home/alice/Documents/simulator/sperte/esp32sim/target/release/build/esp32/e9eebf21cdd2548b/out/ulp_boot-e9eebf21cdd2548b)
+
+running 1 test
+chunk 0 stop=Halted cycles=480000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 1 stop=Halted cycles=960000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 2 stop=Halted cycles=1440000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 3 stop=Halted cycles=1920000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 4 stop=Halted cycles=2400000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 5 stop=Halted cycles=2880000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 6 stop=Halted cycles=3360000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 7 stop=Halted cycles=3840000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 8 stop=Halted cycles=4320000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 9 stop=Halted cycles=4800000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 10 stop=Halted cycles=5280000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 11 stop=Halted cycles=5760000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 12 stop=Halted cycles=6240000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 13 stop=Halted cycles=6720000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 14 stop=Halted cycles=7200000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 15 stop=Halted cycles=7680000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 16 stop=Halted cycles=8160000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 17 stop=Halted cycles=8640000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 18 stop=Halted cycles=9120000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 19 stop=Halted cycles=9600000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 20 stop=Halted cycles=10080000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 21 stop=Halted cycles=10560000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 22 stop=Halted cycles=11040000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 23 stop=Halted cycles=11520000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 24 stop=Halted cycles=12000000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 25 stop=Halted cycles=12480000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 26 stop=Halted cycles=12960000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 27 stop=Halted cycles=13440000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 28 stop=Halted cycles=13920000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+chunk 29 stop=Halted cycles=14400000000 reset_cause=0x1 wake=0x100000 state0=0x80200000 sample_counter=6488065 last_result=25362432 low_thr=1500 high_thr=2000 tail=["", "Entering deep sleep", "Not ULP wakeup"]
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:5196
+ho 0 tail 12 room 4
+load:0x40078000,len:15596
+load:0x40080400,len:3464
+entry 0x400805c8
+W (11) rtc_clk_init: Bogus XTAL freq: 8MHz
+W (11) rtc_clk_init: Possibly invalid CONFIG_XTAL_FREQ setting (40MHz). Detected 0MHz.
+W (30) spi_flash: Detected size(8192k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+Not ULP wakeup
+Entering deep sleep
+
+
+
+thread 'external_ulp_adc_boot_wakes_from_deep_sleep' (1093368) panicked at esp32/tests/ulp_boot.rs:68:5:
+ULP-ADC firmware never printed a ULP deep-sleep wakeup:
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:2
+load:0x3fff0030,len:5196
+ho 0 tail 12 room 4
+load:0x40078000,len:15596
+load:0x40080400,len:3464
+entry 0x400805c8
+W (11) rtc_clk_init: Bogus XTAL freq: 8MHz
+W (11) rtc_clk_init: Possibly invalid CONFIG_XTAL_FREQ setting (40MHz). Detected 0MHz.
+W (30) spi_flash: Detected size(8192k) larger than the size in the binary image header(2048k). Using the size in the binary image header.
+Not ULP wakeup
+Entering deep sleep
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test external_ulp_adc_boot_wakes_from_deep_sleep ... FAILED
+
+failures:
+
+failures:
+    external_ulp_adc_boot_wakes_from_deep_sleep
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+error: test failed, to rerun pass `-p esp32 --test ulp_boot`
