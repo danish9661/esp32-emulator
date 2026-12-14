@@ -11,7 +11,7 @@ pub(super) trait MachineApi {
     fn write_flash(&mut self, off: usize, d: &[u8]) -> Result<(), String>;
     fn boot(&mut self, app_direct: bool) -> Result<(), String>;
     fn board_name(&self) -> String;
-    /// The chip, as the `Soc` names it (`esp32s3`, `esp32c3`, `esp32c6`, `esp32c5`, `esp32`, `esp32p4`, `esp32s31`).
+    /// The chip, as the `Soc` names it (`esp32s3`, `esp32c3`, `esp32c6`, `esp32c5`, `esp32h2`, `esp32`, `esp32p4`, `esp32s31`).
     fn chip(&self) -> &'static str;
     fn web(&self) -> Option<&WebServer>;
     fn run_slice(&mut self, cycles: u32) -> u32;
@@ -219,6 +219,7 @@ pub(super) enum MachineKind {
     C3(Box<esp32c3::Machine>),
     C6(Box<esp32c6::Machine>),
     C5(Box<esp32c5::Machine>),
+    H2(Box<esp32h2::Machine>),
     Esp32(Box<esp32::Machine>),
     P4(Box<esp32p4::Machine>),
     P4Rev3(Box<esp_soc::Machine<esp32p4::P4Rev3>>),
@@ -233,17 +234,17 @@ impl MachineKind {
     }
     /// Re-run the board's device attachment after a host bridge device was added.
     ///
-    /// The P4 variants mirror `p4_machine` in `lib.rs`, which attaches the P4
-    /// board (when it has one) but never wraps it in the host bridge: the
-    /// bridge factory refuses P4 boards, so these arms are unreachable via the
-    /// bridge setters today. A co-sim's C6 has no board (`coproc_c6`), so only
-    /// its P4 bus — the machine the page sees — is re-attached.
+    /// The P4 variants mirror `p4_machine` in `lib.rs`, which wraps the P4
+    /// board (a bare machine's NoBoard when bridge_state is present) in the
+    /// host bridge and attaches it. A co-sim's C6 has no board (`coproc_c6`),
+    /// so only its P4 bus — the machine the page sees — is re-attached.
     pub(super) fn attach_devices(&mut self) {
         match self {
             Self::S3(m) => m.bus.attach_board_devices(),
             Self::C3(m) => m.bus.attach_board_devices(),
             Self::C6(m) => m.bus.attach_board_devices(),
             Self::C5(m) => m.bus.attach_board_devices(),
+            Self::H2(m) => m.bus.attach_board_devices(),
             Self::Esp32(m) => m.bus.attach_board_devices(),
             Self::P4(m) => m.bus.attach_board_devices(),
             Self::P4Rev3(m) => m.bus.attach_board_devices(),
@@ -264,6 +265,7 @@ impl MachineKind {
             Self::C3(m) => sum(m),
             Self::C6(m) => sum(m),
             Self::C5(m) => sum(m),
+            Self::H2(m) => sum(m),
             Self::Esp32(m) => sum(m),
             Self::P4(m) => sum(m),
             Self::P4Rev3(m) => sum(m),
@@ -286,14 +288,14 @@ impl MachineKind {
 impl std::ops::Deref for MachineKind {
     type Target = dyn MachineApi;
     fn deref(&self) -> &Self::Target {
-        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
+        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::H2(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
             Self::P4Rev3(m) => m.as_ref(), Self::P4C6(m) => m.as_ref(), Self::P4Rev3C6(m) => m.as_ref(), Self::S31(m) => m.as_ref() }
     }
 }
 
 impl std::ops::DerefMut for MachineKind {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
+        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::H2(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
             Self::P4Rev3(m) => m.as_mut(), Self::P4C6(m) => m.as_mut(), Self::P4Rev3C6(m) => m.as_mut(), Self::S31(m) => m.as_mut() }
     }
 }
@@ -309,3 +311,37 @@ pub(super) fn reboot<S: Soc>(machine: &mut Machine<S>) {
     }
     machine.reboot();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xtensa_lx7::bus::Bus as _;
+
+    /// `esp32sim_load` kind 8 (`LoadKind::SdCard`) reaches
+    /// `SocBus::attach_sd_card` on every machine kind: the classic and S31
+    /// overrides put the card on slot 0 and it answers CMD8 through the bus.
+    #[test]
+    fn load_kind8_attaches_an_sd_card_that_answers_cmd8() {
+        let image = vec![0u8; 1 << 20];
+        // Classic ESP32: host at 0x3ff68000 (DR_REG_SDMMC_BASE), card on slot 0.
+        let mut kind = MachineKind::Esp32(Box::new(esp32::machine([0; 6], 4 << 20)));
+        kind.load(8, &image).expect("kind 8 attaches on classic");
+        let MachineKind::Esp32(m) = &mut kind else { panic!("classic machine") };
+        assert_eq!(m.bus.periph.sdmmc.devices.len(), 1, "card attached");
+        m.bus.write32(0x3ff6_8000 + 0x28, 0x1aa).unwrap();
+        m.bus.write32(0x3ff6_8000 + 0x2c, 1 << 31 | 1 << 6 | 8).unwrap();
+        assert_eq!(m.bus.read32(0x3ff6_8000 + 0x44).unwrap(), 1 << 2, "CMD8 CMD_DONE within the write");
+        assert_eq!(m.bus.read32(0x3ff6_8000 + 0x30).unwrap(), 0x1aa, "R7 echo");
+        // ESP32-S31: host at 0x20342000 behind its HP_SYS_CLKRST gate, card on slot 0.
+        let mut kind = MachineKind::S31(Box::new(esp32s31::machine([0; 6], 8 << 20)));
+        kind.load(8, &image).expect("kind 8 attaches on S31");
+        let MachineKind::S31(m) = &mut kind else { panic!("S31 machine") };
+        assert_eq!(m.bus.inner.sdmmc.host.devices.len(), 1, "card attached");
+        m.bus.write32(esp32s31::periph::SDMMC_CLOCK, 1).unwrap();
+        m.bus.write32(0x2034_2000 + 0x28, 0x1aa).unwrap();
+        m.bus.write32(0x2034_2000 + 0x2c, 1 << 31 | 1 << 6 | 8).unwrap();
+        assert_eq!(m.bus.read32(0x2034_2000 + 0x44).unwrap(), 1 << 2, "CMD8 CMD_DONE within the write");
+        assert_eq!(m.bus.read32(0x2034_2000 + 0x30).unwrap(), 0x1aa, "R7 echo");
+    }
+}
+

@@ -179,6 +179,9 @@ pub trait SocBus: Bus {
     /// Queue a 14..=1518-byte Ethernet frame without FCS. Requires relay mode and an AP.
     /// At most 64 frames may await delivery; a full queue returns an error without changing it.
     fn receive_ethernet_frame(&mut self, _frame: &[u8]) -> Result<(), String> { Err("this chip has no Ethernet transport".into()) }
+    /// Drive the Ethernet PHY link state behind the MAC's MDIO (BMSR link bit):
+    /// the host seam for `ClassicEmac::set_phy_link`. Chips without an EMAC PHY refuse.
+    fn set_phy_link(&mut self, _up: bool) -> Result<(), String> { Err("this chip has no Ethernet PHY".into()) }
     /// Switch the packet-level RADIUS relay on or off (`StationLink::set_radius_enabled`):
     /// EAP packets from the station then queue for the host instead of being dropped.
     fn set_wifi_radius(&mut self, _enabled: bool) -> Result<(), String> { Err("this chip has no WiFi".into()) }
@@ -321,6 +324,11 @@ pub trait SocBus: Bus {
     fn attach_usb_host(&mut self, _timing: esp_periph::usb_otg::UsbTiming) -> Result<(), String> { Err("this chip has no USB-OTG device port".into()) }
     /// The cable `attach_usb_host` plugged in.
     fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { None }
+    /// Plug a downstream device function (`esp_periph::usb_otg::UsbHostPeer`) in on the
+    /// DWC2 host port at `speed`, replacing any earlier peer: the guest-as-host mirror of
+    /// `attach_usb_host` (the guest core drives the tokens, the peer answers them). A chip
+    /// whose bus mounts no DWC2 host port refuses it, leaving the port unchanged.
+    fn set_usb_host_peer(&mut self, _peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, _speed: esp_periph::usb_otg::Speed) -> Result<(), String> { Err("this chip has no DWC2 host port".into()) }
 }
 
 /// Attach and synchronize the shared host source bank without adding device-tick work.

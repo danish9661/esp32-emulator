@@ -2411,4 +2411,16 @@ mod tests {
         assert!(b.set_phy_link(true));
         assert_ne!(mdio_read(&mut b.periph, PHY_BMSR as u32) & BMSR_LINK as u32, 0, "seam raises the link");
     }
+
+    /// The `esp_soc::SocBus` trait seam the wasm host export drives: same
+    /// BMSR reflection, through the erased bus the bridge actually holds.
+    #[test]
+    fn trait_set_phy_link_drives_bmsr() {
+        use esp_soc::SocBus as _;
+        let mut b = SocBus::new(0, [0; 6]);
+        <SocBus as esp_soc::SocBus>::set_phy_link(&mut b, false).unwrap();
+        assert_eq!(mdio_read(&mut b.periph, PHY_BMSR as u32) & BMSR_LINK as u32, 0, "host-driven link down reaches guest MDIO");
+        <SocBus as esp_soc::SocBus>::set_phy_link(&mut b, true).unwrap();
+        assert_ne!(mdio_read(&mut b.periph, PHY_BMSR as u32) & BMSR_LINK as u32, 0, "host-driven link up reaches guest MDIO");
+    }
 }

@@ -1722,6 +1722,7 @@ pub unsafe extern "C" fn esp32sim_bridge_touch_set(e: *mut Emu, pin: u32, touche
 
 /// Push stereo i16le frames to an I2S input port. Returns frames accepted,
 /// or `u32::MAX` for an unsupported port or a length not divisible by four.
+/// The same seam under the RX-feed name is `esp32sim_bridge_i2s_feed` (below).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access;
@@ -1736,6 +1737,33 @@ pub unsafe extern "C" fn esp32sim_bridge_i2s_pcm(e: *mut Emu, port: u32, ptr: *c
     // SAFETY: exclusive access is the ABI contract.
     let emu = unsafe { &mut *e };
     match emu.m.bus().i2s_input(port as usize) { Some(src) => src.push(&frames) as u32, None => u32::MAX }
+}
+
+/// Feed stereo i16le PCM frames INTO a guest I2S RX port: the host-microphone seam
+/// (`onMicrophoneRequest` -> runner `i2sPcm(port, frames)` -> this export). Frames queue
+/// in the same per-controller `PcmInput` (`SocBus::i2s_input`) the GDMA-IN RX model
+/// consumes at the guest's programmed RX clock, so a guest `i2s_read` receives them in
+/// order; an unsupported RX mode simply holds the queue (esp-periph i2s rx model).
+///
+/// ABI (identical to the `i2sPcm` service, which passes a byte count):
+/// `esp32sim_bridge_i2s_feed(e, port, ptr, len) -> u32` — `len` is a byte length of
+/// little-endian i16 pairs `[L, R]` (4 bytes per stereo frame). Returns frames accepted
+/// (`<= len / 4`; the per-controller queue caps at 65536 frames), or the `u32::MAX`
+/// sentinel the FE service checks for: a null emulator, a null `ptr` with `len > 0`, a
+/// length not divisible by four, or a port the chip does not have (`i2s_input` is `None`:
+/// classic/S3/S31 ports 0-1, C3/C6/C5 port 0, P4 none modelled). This is the same seam
+/// as the pre-existing `esp32sim_bridge_i2s_pcm`, kept working for pinned callers; `_feed`
+/// is the canonical RX name at the next wasm repin.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access;
+/// `ptr` must be readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_i2s_feed(e: *mut Emu, port: u32, ptr: *const u8, len: usize) -> u32 {
+    if e.is_null() || (ptr.is_null() && len != 0) { return u32::MAX; }
+    // SAFETY: forwards the caller's emulator and buffer unchanged; the null checks above
+    // run before any dereference.
+    unsafe { esp32sim_bridge_i2s_pcm(e, port, ptr, len) }
 }
 
 /// Snapshot the engine's captured I2S TX samples (i16le, left channel of
@@ -1824,6 +1852,58 @@ pub unsafe extern "C" fn esp32sim_bridge_i2s_take(e: *mut Emu, port: u32, ptr: *
     n as u32
 }
 
+/// Guest-as-host USB: install a Rust CDC gadget peer (`esp_periph::usb_otg::CdcGadgetPeer`,
+/// the port of the JS `openhw-usb-cdc-gadget` token model) behind the chip's DWC2 host
+/// port, through the `SocBus::set_usb_host_peer` trait seam (wired on the ESP32-S3,
+/// ESP32-S31 and ESP32-P4, whose buses mount a DWC2 host port; every other chip
+/// refuses). Installing a
+/// peer alone connects nothing: the guest firmware still routes the PHY, forces host mode
+/// (`GUSBCFG.FHMOD`), powers the port and resets it, exactly as on silicon — then its own
+/// host stack enumerates the gadget (GET_DESCRIPTOR / SET_ADDRESS / SET_CONFIGURATION)
+/// and exchanges bulk data with it inside `esp32sim_run`. Unlike the other bridge exports
+/// this one does not require an `esp32sim_new_bridge` emulator: the FE runner's
+/// `startUsbHostDevice` calls it on its regular emulator.
+///
+/// ABI (the shape the FE runner `startUsbHostDevice` already calls):
+/// `esp32sim_usb_host_peer_attach(emu, vid, pid, mps0, speed) -> i32`, also exported
+/// under the host-bridge name `esp32sim_bridge_usb_host_peer_attach` with the same ABI.
+/// `vid`/`pid` are the gadget's USB vendor/product ids (0..=0xffff; the runner masks to
+/// 16 bits and defaults to the gadget component's 0x303a/0x4001), `mps0` is endpoint 0's
+/// packet size (8, 16, 32 or 64), `speed` is 1 = full speed or 2 = high speed (0 = none
+/// and anything else is refused; `Speed` has no low-speed device). A successful call
+/// replaces any peer installed before it on the port. Returns 0 on success and -1 on bad
+/// arguments (a null `emu`, checked first, a vid/pid over 0xffff, an `mps0` outside
+/// {8,16,32,64}, or a speed outside {1,2}) or when the chip has no DWC2 host port to
+/// install on (the trait default `Err`).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_usb_host_peer_attach(e: *mut Emu, vid: u32, pid: u32, mps0: u32, speed: u32) -> i32 {
+    if e.is_null() { return -1; }
+    let speed = match speed {
+        1 => esp_periph::usb_otg::Speed::Full,
+        2 => esp_periph::usb_otg::Speed::High,
+        _ => return -1,
+    };
+    if vid > 0xffff || pid > 0xffff || ![8, 16, 32, 64].contains(&mps0) { return -1; }
+    // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
+    let emu = unsafe { &mut *e };
+    let peer = Box::new(esp_periph::usb_otg::CdcGadgetPeer::new(vid as u16, pid as u16, mps0 as u8, speed));
+    match emu.m.bus().set_usb_host_peer(peer, speed) { Ok(()) => 0, Err(_) => -1 }
+}
+
+/// The host-bridge name for `esp32sim_usb_host_peer_attach` (same ABI, see there).
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_usb_host_peer_attach(e: *mut Emu, vid: u32, pid: u32, mps0: u32, speed: u32) -> i32 {
+    // SAFETY: forwards the caller's emulator and arguments unchanged; the null check
+    // inside runs before any dereference.
+    unsafe { esp32sim_usb_host_peer_attach(e, vid, pid, mps0, speed) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,6 +1919,54 @@ mod tests {
         // Zero cap and empty bank edge cases.
         assert_eq!(i2s_window(0, 0, 0, 50), (0, 0));
         assert_eq!(i2s_window(42, 10, 42, 0), (0, 0));
+    }
+
+    #[test]
+    fn i2s_feed_delivers_pcm_to_s3_guest_dma_rx() {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        // Stereo i16le frames [L, R]: the exact pattern the guest DMA buffer must hold.
+        let frames: [[i16; 2]; 4] = [[0x1234, -2345], [0x5678, 0x1111], [-30000, 30000], [-1, 1]];
+        let mut bytes = Vec::new();
+        for f in frames { for s in f { bytes.extend_from_slice(&s.to_le_bytes()); } }
+        assert_eq!(bytes.len(), 16);
+        // SAFETY: p is live and exclusively borrowed; bytes readable for len.
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 0, bytes.as_ptr(), bytes.len()) }, 4, "frames accepted");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 0, bytes.as_ptr(), bytes.len() - 1) }, u32::MAX, "length not a whole number of stereo frames");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 2, bytes.as_ptr(), bytes.len()) }, u32::MAX, "S3 has ports 0 and 1 only");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(std::ptr::null_mut(), 0, bytes.as_ptr(), bytes.len()) }, u32::MAX, "null emulator");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let bus = emu.m.bus();
+            const I2S: u32 = 0x6000_f000;
+            const DMA: u32 = 0x6003_f000;
+            const RAM: u32 = 0x3fc9_0000;
+            // Guest configures I2S0 RX standard 16-bit stereo at 8 kHz (the register
+            // sequence of cli/tests/i2s_rx.rs, mirrored): PLL240 clock divider,
+            // RX_CONF1 16-bit, TDM two slots, EOF after the four fed frames.
+            bus.write32(I2S + 0x30, (1 << 26) | (2 << 27) | 25).unwrap();
+            bus.write32(I2S + 0x28, (24 << 7) | (15 << 13) | (15 << 18) | (15 << 24)).unwrap();
+            bus.write32(I2S + 0x50, (1 << 16) | 3).unwrap();
+            bus.write32(I2S + 0x64, 16).unwrap();
+            bus.write32(RAM, 16 | (1 << 31)).unwrap();
+            bus.write32(RAM + 4, RAM + 64).unwrap();
+            bus.write32(RAM + 8, 0).unwrap();
+            bus.write32(DMA + 4, 1 << 12).unwrap();
+            bus.write32(DMA + 0x48, 3).unwrap();
+            bus.write32(DMA + 0x20, (RAM & 0xfffff) | (1 << 22)).unwrap();
+            bus.write32(DMA + 0x10, 3).unwrap();
+            bus.write32(I2S + 0x20, 4).unwrap(); // RX_START
+            for _ in 0..4 { bus.tick(30_000); } // 240 MHz / 8 kHz: one frame each
+            assert_eq!(bus.read32(DMA + 0xc).unwrap() & 3, 3, "GDMA-IN EOF + done");
+            assert_eq!(bus.read32(RAM + 64).unwrap(), 0xf6d7_1234, "frame 0 [0x1234, -2345]");
+            assert_eq!(bus.read32(RAM + 68).unwrap(), 0x1111_5678, "frame 1 [0x5678, 0x1111]");
+            assert_eq!(bus.read32(RAM + 72).unwrap(), 0x7530_8ad0, "frame 2 [-30000, 30000]");
+            assert_eq!(bus.read32(RAM + 76).unwrap(), 0x0001_ffff, "frame 3 [-1, 1]");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
     }
 
     #[test]
@@ -2320,6 +2448,371 @@ mod tests {
         unsafe { crate::esp32sim_delete(p) };
     }
 
+    // --- The virt-2 browser arrangement on C3: SCK4/MISO5/MOSI6/CS7, MFRC522 ---
+    // Arduino SPI.begin(4,5,6,7) matrix-attaches FSPI pins (CLK 63, Q-in 64,
+    // D 65, CS0 68); the sketch then toggles CS7 with digitalWrite around
+    // per-byte SPI.transfer calls. Register shape per esp32c3/tests/
+    // pin_transport.rs (IO_MUX 0x60009004+4p, OUT_SEL 0x60004554+4p, IN_SEL
+    // 0x60004254, GPIO banks 0x60004008/0c/24, SPI2 at 0x60024000).
+    const C3_SPI2: u32 = 0x6002_4000;
+
+    fn c3_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::C3(m) = &mut emu.m else { panic!("C3 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn c3_read(p: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::C3(m) = &mut emu.m else { panic!("C3 bridge machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    fn c3_byte(p: *mut Emu, mosi: u8) -> u8 {
+        c3_write(p, C3_SPI2 + 0x10, (1 << 27) | (1 << 28));
+        c3_write(p, C3_SPI2 + 0x1c, 7);
+        c3_write(p, C3_SPI2 + 0x98, u32::from(mosi));
+        c3_write(p, C3_SPI2, 1 << 24);
+        c3_read(p, C3_SPI2 + 0x98) as u8
+    }
+
+    /// virt-2's C3 bridge-SPI cell hangs at the first MFRC522 transfer in the
+    /// browser (CS=GPIO7). This fixture replays the sketch's pin arrangement
+    /// natively: CS7 starts as a software output idled high (pinMode +
+    /// digitalWrite before SPI.begin), SPI.begin matrix-attaches
+    /// 4/5/6/7, the sketch drops CS7 and clocks VersionReg read 0xEE/0xFF.
+    #[test]
+    fn spi_slave_mfrc522_c3_virt2_pins_cs7() {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32c3".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "C3 bridge factory");
+        // Three slaves on host 2 exactly as the cell wires them (CS 7/10/21):
+        // dispatch cannot use the sole-candidate fallback, so the CS mask
+        // itself must name GPIO7.
+        for (cs, kind) in [(7u32, SPI_SLAVE_MFRC522), (10, SPI_SLAVE_NRF24), (21, SPI_SLAVE_CC1101)] {
+            let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, cs, kind, [0u8; 1].as_ptr(), 0) };
+            assert_eq!(rc, 0, "slave registration cs={cs}");
+        }
+        // pinMode(7, OUTPUT) + digitalWrite(7, HIGH): software output (signal 128).
+        c3_write(p, 0x6000_9004 + 4 * 7, 1 << 12 | 1 << 9);
+        c3_write(p, 0x6000_4554 + 4 * 7, 128);
+        c3_write(p, 0x6000_4024, 1 << 7);
+        c3_write(p, 0x6000_4008, 1 << 7);
+        // SPI.begin(4,5,6,7): matrix attach CLK63->4, D65->6, CS0 68->7, Q64<-5.
+        for (pin, sig) in [(4u32, 63u32), (6, 65), (7, 68)] {
+            c3_write(p, 0x6000_9004 + 4 * pin, 1 << 12 | 1 << 9);
+            c3_write(p, 0x6000_4554 + 4 * pin, sig);
+        }
+        c3_write(p, 0x6000_9004 + 4 * 5, 1 << 12 | 1 << 9);
+        c3_write(p, 0x6000_4254, 0x40 | 5);
+        c3_write(p, C3_SPI2 + 0x20, 0x3e); // CS0 enabled, CS1..5 disabled
+        // Sketch: digitalWrite(7, LOW); transfer(0xEE); ver=transfer(0xFF); CS high.
+        c3_write(p, 0x6000_400c, 1 << 7);
+        assert_eq!(c3_byte(p, 0xEE), 0x00, "address byte clocks out");
+        assert_eq!(c3_byte(p, 0xFF), 0x92, "VersionReg answers on the second byte (no hang, right slave)");
+        c3_write(p, 0x6000_4008, 1 << 7);
+        // Second window re-arms framing on the CS release edge.
+        c3_write(p, 0x6000_400c, 1 << 7);
+        assert_eq!(c3_byte(p, 0xEE), 0x00);
+        assert_eq!(c3_byte(p, 0xFF), 0x92, "second window reads VersionReg again");
+        c3_write(p, 0x6000_4008, 1 << 7);
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    // --- The same manual-CS framing through the S31 bridge machine ---
+    // GP-SPI2 at 0x2038_f000 (esp32s31 bus.rs GPSPI2); CS is GPIO10 as a
+    // software output on the S31 pad map (IO_MUX function 1 + FUN_IE, OUT_SEL
+    // reset 256 = SIG_GPIO_OUT; ENABLE/OUT banks at GPIO+0x38/+0x08 W1TS,
+    // +0x0c W1TC — esp32s31 pads.rs). Transfers deliver synchronously on the
+    // CMD store, as on the S3 fixture above.
+    const S31_SPI2: u32 = 0x2038_f000;
+
+    fn s31_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn s31_read(p: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    /// One bare S31 bridge machine with `kind` registered on (host 2, GPIO10),
+    /// the CS pin a software output idled high.
+    fn s31_new_slave(kind: u32, cfg: &[u8]) -> *mut Emu {
+        use esp32s31::pads::{GPIO_BASE, IO_MUX_BASE};
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32s31".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "S31 bridge factory");
+        // SAFETY: p live; cfg readable for cfg.len() bytes.
+        let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, SF_CS, kind, cfg.as_ptr(), cfg.len()) };
+        assert_eq!(rc, 0, "slave registration");
+        s31_write(p, IO_MUX_BASE + 4 * SF_CS, 1 << 12 | 1 << 9); // IO_MUX: GPIO function + FUN_IE
+        s31_write(p, GPIO_BASE + 0x38, 1 << SF_CS); // ENABLE_W1TS
+        s31_write(p, GPIO_BASE + 8, 1 << SF_CS); // OUT_W1TS: CS idle high
+        p
+    }
+
+    fn s31_cs(p: *mut Emu, asserted: bool) {
+        use esp32s31::pads::GPIO_BASE;
+        // OUT_W1TC clears the latch (CS low), OUT_W1TS sets it (CS high).
+        s31_write(p, GPIO_BASE + if asserted { 12 } else { 8 }, 1 << SF_CS);
+    }
+
+    /// One guest byte: a single 8-bit GP-SPI USR transfer on SPI2, the
+    /// `sf_byte` shape above (USER MOSI|MISO, MS_DLEN 7, W0, CMD USR).
+    fn s31_byte(p: *mut Emu, mosi: u8) -> u8 {
+        s31_write(p, S31_SPI2 + 0x10, (1 << 27) | (1 << 28));
+        s31_write(p, S31_SPI2 + 0x1c, 7);
+        s31_write(p, S31_SPI2 + 0x98, u32::from(mosi));
+        s31_write(p, S31_SPI2, 1 << 24);
+        s31_read(p, S31_SPI2 + 0x98) as u8
+    }
+
+    #[test]
+    fn spi_slave_mcp3008_s31_per_byte_manual_cs_windows_rearm_framing() {
+        // cfg: vref 5.0, then ch0..ch7 volts; ch0=1.0, ch2=2.0.
+        let mut cfg = Vec::new();
+        for v in [5.0f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0] { cfg.extend_from_slice(&v.to_le_bytes()); }
+        let p = s31_new_slave(SPI_SLAVE_MCP3008, &cfg);
+        let read_ch = |first: u8| -> u16 {
+            s31_cs(p, true);
+            let b0 = s31_byte(p, first);
+            let b1 = s31_byte(p, 0xFF);
+            let b2 = s31_byte(p, 0xFF);
+            s31_cs(p, false);
+            assert_eq!(b0, 0x00);
+            (u16::from(b1) << 2) | (u16::from(b2) >> 6)
+        };
+        assert_eq!(read_ch(0x28), 409, "first window: ch2 2.0V over 5.0V -> round(2/5*1023)");
+        assert_eq!(read_ch(0x28), 409, "second window re-arms at idx 0");
+        assert_eq!(read_ch(0x08), 205, "third window decodes its own first byte: ch0 1.0V -> round(1/5*1023)");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    // --- The same manual-CS framing through the P4 machine ---
+    // GP-SPI2 at 0x500d_0000 (esp32p4 periph.rs dispatch 0x500d0); CS is
+    // GPIO10 as a software output on the P4 pad map (IO_MUX 0x500e_1000
+    // function 1 + FUN_IE, GPIO 0x500e_0000 OUT_SEL at +0x558 reset 256 =
+    // SIG_GPIO_OUT, ENABLE/OUT at +0x24/+0x08 W1TS, +0x0c W1TC —
+    // esp32p4 periph.rs GpioP4). This fixture constructs the bare machine via
+    // esp32sim_new (the internal p4_machine path, as
+    // p4_family_attach_devices_* does) and installs the bridge board + state
+    // by hand; the factory path (esp32sim_new_bridge, which now accepts P4
+    // names and wraps in p4_machine) is covered by the factory variant below.
+    const P4_SPI2: u32 = 0x500d_0000;
+
+    fn p4_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn p4_read(p: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    /// One bare P4 machine with the host bridge installed by hand (see the
+    /// note above) and `kind` registered on (host 2, GPIO10), the CS pin a
+    /// software output idled high.
+    fn p4_new_slave(kind: u32, cfg: &[u8]) -> *mut Emu {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare P4 machine constructs");
+        {
+            use crate::machine::MachineKind;
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let state = new_state();
+            emu.bridge = Some(state.clone());
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 machine") };
+            let inner = std::mem::replace(&mut m.bus.board, Box::new(esp_soc::NoBoard));
+            m.bus.board = board(inner, &state);
+        }
+        // SAFETY: p live; cfg readable for cfg.len() bytes.
+        let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, SF_CS, kind, cfg.as_ptr(), cfg.len()) };
+        assert_eq!(rc, 0, "slave registration");
+        p4_write(p, 0x500e_1004 + 4 * SF_CS, 1 << 12 | 1 << 9); // IO_MUX: GPIO function + FUN_IE
+        p4_write(p, 0x500e_0558 + 4 * SF_CS, 256); // matrix OUT_SEL: SIG_GPIO_OUT (P4 FUNCn_OUT_SEL_CFG)
+        p4_write(p, 0x500e_0024, 1 << SF_CS); // GPIO_ENABLE_W1TS
+        p4_write(p, 0x500e_0008, 1 << SF_CS); // GPIO_OUT_W1TS: CS idle high
+        p
+    }
+
+    fn p4_cs(p: *mut Emu, asserted: bool) {
+        // OUT_W1TC clears the latch (CS low), OUT_W1TS sets it (CS high).
+        p4_write(p, 0x500e_0000 + if asserted { 12 } else { 8 }, 1 << SF_CS);
+    }
+
+    /// One guest byte: a single 8-bit GP-SPI USR transfer on SPI2, the
+    /// `sf_byte` shape above (USER MOSI|MISO, MS_DLEN 7, W0, CMD USR).
+    fn p4_byte(p: *mut Emu, mosi: u8) -> u8 {
+        p4_write(p, P4_SPI2 + 0x10, (1 << 27) | (1 << 28));
+        p4_write(p, P4_SPI2 + 0x1c, 7);
+        p4_write(p, P4_SPI2 + 0x98, u32::from(mosi));
+        p4_write(p, P4_SPI2, 1 << 24);
+        p4_read(p, P4_SPI2 + 0x98) as u8
+    }
+
+    #[test]
+    fn spi_slave_mcp3008_p4_per_byte_manual_cs_windows_rearm_framing() {
+        // cfg: vref 5.0, then ch0..ch7 volts; ch0=1.0, ch2=2.0.
+        let mut cfg = Vec::new();
+        for v in [5.0f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0] { cfg.extend_from_slice(&v.to_le_bytes()); }
+        let p = p4_new_slave(SPI_SLAVE_MCP3008, &cfg);
+        let read_ch = |first: u8| -> u16 {
+            p4_cs(p, true);
+            let b0 = p4_byte(p, first);
+            let b1 = p4_byte(p, 0xFF);
+            let b2 = p4_byte(p, 0xFF);
+            p4_cs(p, false);
+            assert_eq!(b0, 0x00);
+            (u16::from(b1) << 2) | (u16::from(b2) >> 6)
+        };
+        assert_eq!(read_ch(0x28), 409, "first window: ch2 2.0V over 5.0V -> round(2/5*1023)");
+        assert_eq!(read_ch(0x28), 409, "second window re-arms at idx 0");
+        assert_eq!(read_ch(0x08), 205, "third window decodes its own first byte: ch0 1.0V -> round(1/5*1023)");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// Factory-path variant of `p4_new_slave`: `esp32sim_new_bridge` installs
+    /// the wrapped bare board, so no hand installation is needed.
+    fn p4_new_slave_factory(kind: u32, cfg: &[u8]) -> *mut Emu {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "P4 bridge factory");
+        // SAFETY: p live; cfg readable for cfg.len() bytes.
+        let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, SF_CS, kind, cfg.as_ptr(), cfg.len()) };
+        assert_eq!(rc, 0, "slave registration");
+        p4_write(p, 0x500e_1004 + 4 * SF_CS, 1 << 12 | 1 << 9); // IO_MUX: GPIO function + FUN_IE
+        p4_write(p, 0x500e_0558 + 4 * SF_CS, 256); // matrix OUT_SEL: SIG_GPIO_OUT (P4 FUNCn_OUT_SEL_CFG)
+        p4_write(p, 0x500e_0024, 1 << SF_CS); // GPIO_ENABLE_W1TS
+        p4_write(p, 0x500e_0008, 1 << SF_CS); // GPIO_OUT_W1TS: CS idle high
+        p
+    }
+
+    #[test]
+    fn spi_slave_mcp3008_p4_factory_per_byte_manual_cs_windows_rearm_framing() {
+        // cfg: vref 5.0, then ch0..ch7 volts; ch0=1.0, ch2=2.0.
+        let mut cfg = Vec::new();
+        for v in [5.0f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0] { cfg.extend_from_slice(&v.to_le_bytes()); }
+        let p = p4_new_slave_factory(SPI_SLAVE_MCP3008, &cfg);
+        let read_ch = |first: u8| -> u16 {
+            p4_cs(p, true);
+            let b0 = p4_byte(p, first);
+            let b1 = p4_byte(p, 0xFF);
+            let b2 = p4_byte(p, 0xFF);
+            p4_cs(p, false);
+            assert_eq!(b0, 0x00);
+            (u16::from(b1) << 2) | (u16::from(b2) >> 6)
+        };
+        assert_eq!(read_ch(0x28), 409, "factory window: ch2 2.0V over 5.0V -> round(2/5*1023)");
+        assert_eq!(read_ch(0x28), 409, "factory window re-arms at idx 0");
+        assert_eq!(read_ch(0x08), 205, "factory third window: ch0 1.0V -> round(1/5*1023)");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    // --- The same manual-CS framing through the C5 bridge machine ---
+    // Regression guard for the audit: esp32c5 bus.rs deliver_board_events
+    // already gates on uses_spi_pins (unlike the pre-fix S31), so this passed
+    // before the S31 wiring; it pins the end-to-end BridgeBoard dispatch on C5
+    // (esp32c5/tests/spi_routes.rs covers the chip routes with a fake board).
+    // SPI2 at 0x6008_1000, IO_MUX at 0x6009_0000, GPIO at 0x6009_1000
+    // (OUT_W1TS +0x08, OUT_W1TC +0x0c, ENABLE_W1TS +0x38).
+    const C5_SPI2: u32 = 0x6008_1000;
+
+    fn c5_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::C5(m) = &mut emu.m else { panic!("C5 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn c5_read(p: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::C5(m) = &mut emu.m else { panic!("C5 bridge machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    /// One bare C5 bridge machine with `kind` registered on (host 2, GPIO10),
+    /// the CS pin a software output idled high (OUT_SEL reset 256 on the C5).
+    fn c5_new_slave(kind: u32, cfg: &[u8]) -> *mut Emu {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32c5".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "C5 bridge factory");
+        // SAFETY: p live; cfg readable for cfg.len() bytes.
+        let rc = unsafe { esp32sim_bridge_spi_slave_set(p, 2, SF_CS, kind, cfg.as_ptr(), cfg.len()) };
+        assert_eq!(rc, 0, "slave registration");
+        c5_write(p, 0x6009_0000 + 4 * SF_CS, 1 << 12 | 1 << 9); // IO_MUX: GPIO function + FUN_IE
+        c5_write(p, 0x6009_1038, 1 << SF_CS); // ENABLE_W1TS
+        c5_write(p, 0x6009_1008, 1 << SF_CS); // OUT_W1TS: CS idle high
+        p
+    }
+
+    fn c5_cs(p: *mut Emu, asserted: bool) {
+        c5_write(p, if asserted { 0x6009_100c } else { 0x6009_1008 }, 1 << SF_CS);
+    }
+
+    fn c5_byte(p: *mut Emu, mosi: u8) -> u8 {
+        c5_write(p, C5_SPI2 + 0x10, (1 << 27) | (1 << 28));
+        c5_write(p, C5_SPI2 + 0x1c, 7);
+        c5_write(p, C5_SPI2 + 0x98, u32::from(mosi));
+        c5_write(p, C5_SPI2, 1 << 24);
+        c5_read(p, C5_SPI2 + 0x98) as u8
+    }
+
+    #[test]
+    fn spi_slave_mcp3008_c5_per_byte_manual_cs_windows_rearm_framing() {
+        let mut cfg = Vec::new();
+        for v in [5.0f32, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0] { cfg.extend_from_slice(&v.to_le_bytes()); }
+        let p = c5_new_slave(SPI_SLAVE_MCP3008, &cfg);
+        let read_ch = |first: u8| -> u16 {
+            c5_cs(p, true);
+            let b0 = c5_byte(p, first);
+            let b1 = c5_byte(p, 0xFF);
+            let b2 = c5_byte(p, 0xFF);
+            c5_cs(p, false);
+            assert_eq!(b0, 0x00);
+            (u16::from(b1) << 2) | (u16::from(b2) >> 6)
+        };
+        assert_eq!(read_ch(0x28), 409, "first window: ch2 2.0V over 5.0V -> round(2/5*1023)");
+        assert_eq!(read_ch(0x28), 409, "second window re-arms at idx 0");
+        assert_eq!(read_ch(0x08), 205, "third window: ch0 1.0V -> round(1/5*1023)");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
     #[test]
     fn spi_slave_gpio_callback_edges_release_only_the_registered_cs() {
         use esp_soc::board::NoBoard;
@@ -2354,6 +2847,341 @@ mod tests {
         // A repeated high report is not a new edge.
         board.gpio_changes(&[(CS, true)]);
         assert_eq!(idx(&state), 2, "duplicate level report does not re-release mid-frame");
+    }
+
+    // --- Guest-as-host USB peer attach (`esp32sim_usb_host_peer_attach`) ---
+    const UH_USB0: u32 = 0x6008_0000;
+    const UH_RTC_USB_CONF: u32 = 0x6000_8120;
+    const UH_BUF: u32 = 0x3FC9_0000; // DRAM, as in esp32s3/tests/dwc2_host_peer.rs
+    const UH_HZ: u64 = 240_000_000;
+
+    fn uh_wr(p: *mut Emu, off: u32, v: u32) { sf_write(p, UH_USB0 + off, v); }
+    fn uh_rd(p: *mut Emu, off: u32) -> u32 { sf_read(p, UH_USB0 + off) }
+    fn uh_hc(off: u32, ch: u32) -> u32 { off + ch * esp_periph::usb_otg::reg::HC_STRIDE }
+
+    fn uh_advance(p: *mut Emu, cycles: u64) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
+        let mut left = cycles;
+        while left > 0 {
+            let step = 24_000u64.min(left) as u32;
+            m.bus.tick(step);
+            m.bus.flush_ticks();
+            left -= u64::from(step);
+        }
+    }
+    fn uh_run_until(p: *mut Emu, max_cycles: u64, f: impl Fn(*mut Emu) -> bool) -> bool {
+        let mut spent = 0u64;
+        while spent < max_cycles {
+            if f(p) { return true; }
+            uh_advance(p, 24_000);
+            spent += 24_000;
+        }
+        f(p)
+    }
+    fn uh_put_bytes(p: *mut Emu, addr: u32, bytes: &[u8]) {
+        let mut padded = bytes.to_vec();
+        while !padded.len().is_multiple_of(4) { padded.push(0); }
+        for (i, w) in padded.as_chunks::<4>().0.iter().enumerate() {
+            sf_write(p, addr + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+    }
+    fn uh_get_bytes(p: *mut Emu, addr: u32, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len { out.extend_from_slice(&sf_read(p, addr + out.len() as u32).to_le_bytes()); }
+        out.truncate(len);
+        out
+    }
+    /// Program channel `ch` (HCDMA/HCTSIZ/HCINTMSK/HAINTMSK/HCCHAR, as usb_dwc_ll sequences
+    /// them) and enable it, after clearing the channel's sticky status bits.
+    fn uh_program_ch(p: *mut Emu, ch: u32, chr: u32, tsiz: u32, dma: u32) {
+        use esp_periph::usb_otg::{hcchar, hcint, reg};
+        uh_wr(p, uh_hc(reg::HCINT0, ch), hcint::W1C);
+        uh_wr(p, uh_hc(reg::HCDMA0, ch), dma);
+        uh_wr(p, uh_hc(reg::HCTSIZ0, ch), tsiz);
+        uh_wr(p, uh_hc(reg::HCINTMSK0, ch), hcint::W1C);
+        let m = uh_rd(p, reg::HAINTMSK);
+        uh_wr(p, reg::HAINTMSK, m | 1 << ch);
+        uh_wr(p, uh_hc(reg::HCCHAR0, ch), chr | hcchar::CHENA);
+    }
+    fn uh_wait_ch(p: *mut Emu, ch: u32, what: &str) {
+        use esp_periph::usb_otg::{hcint, reg};
+        assert!(uh_run_until(p, UH_HZ, |p| uh_rd(p, uh_hc(reg::HCINT0, ch)) & hcint::XFERCOMPL != 0),
+            "{what} completes, HCINT={:#x}", uh_rd(p, uh_hc(reg::HCINT0, ch)));
+    }
+
+    #[test]
+    fn usb_host_peer_attach_accepts_s3_s31_p4_refuses_classic_c3_and_bad_args() {
+        use crate::{esp32sim_delete, esp32sim_new_bridge};
+        // SAFETY: a null emulator is checked before any dereference, so it is safe here.
+        unsafe {
+            assert_eq!(esp32sim_usb_host_peer_attach(std::ptr::null_mut(), 0x303a, 0x4001, 64, 1), -1, "null emu");
+            assert_eq!(esp32sim_bridge_usb_host_peer_attach(std::ptr::null_mut(), 0x303a, 0x4001, 64, 1), -1, "null emu (bridge alias)");
+        }
+        // S3 bridge machine: the FE shape and the bridge alias both install (each
+        // successful call replaces the peer), bad arguments refuse.
+        // SAFETY: board literals readable for their lengths; pointers owned until delete.
+        unsafe {
+            let p = esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0);
+            assert!(!p.is_null(), "S3 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 1), 0, "S3 accepts the FE shape (full speed)");
+            assert_eq!(esp32sim_bridge_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 2), 0, "bridge alias accepts (high speed)");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x1_0000, 0x4001, 64, 1), -1, "vid over u16");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x1_0000, 64, 1), -1, "pid over u16");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 7, 1), -1, "mps0 not an EP0 size");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 0, 1), -1, "mps0 zero");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 0), -1, "speed none");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 3), -1, "speed past high");
+            esp32sim_delete(p);
+            // S31 mounts the same DWC2 host port and is wired the same way.
+            let p31 = esp32sim_new_bridge(b"esp32s31".as_ptr(), 8, 8, 0);
+            assert!(!p31.is_null(), "S31 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p31, 0x303a, 0x4001, 64, 1), 0, "S31 accepts");
+            esp32sim_delete(p31);
+            // P4 mounts the HS DWC2 (`Dwc2Config::esp32p4_hs`): both speeds of the
+            // closed `Speed` enum install, through the FE shape and the bridge alias.
+            let p4 = esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0);
+            assert!(!p4.is_null(), "P4 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p4, 0x303a, 0x4001, 64, 1), 0, "P4 accepts (full speed)");
+            assert_eq!(esp32sim_bridge_usb_host_peer_attach(p4, 0x303a, 0x4001, 64, 2), 0, "P4 bridge alias accepts (high speed)");
+            esp32sim_delete(p4);
+            // Classic ESP32 and C3 have no DWC2 host port: the trait default refuses.
+            let pc = esp32sim_new_bridge(b"esp32".as_ptr(), 5, 4, 0);
+            assert!(!pc.is_null(), "classic bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(pc, 0x303a, 0x4001, 64, 1), -1, "classic refuses");
+            esp32sim_delete(pc);
+            let p3 = esp32sim_new_bridge(b"esp32c3".as_ptr(), 7, 4, 0);
+            assert!(!p3.is_null(), "C3 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p3, 0x303a, 0x4001, 64, 1), -1, "C3 refuses");
+            esp32sim_delete(p3);
+        }
+    }
+
+    /// Enumeration and bulk echo through the installed gadget, driven exactly as
+    /// esp32s3/tests/dwc2_host_peer.rs drives its mock peer: hand the PHY to the OTG
+    /// core, force host mode, power + reset the port, then program DWC2 host channels
+    /// over MMIO with every transfer buffer in DRAM.
+    #[test]
+    fn usb_host_peer_enumerates_and_echoes_through_the_s3_bridge_machine() {
+        use crate::{esp32sim_delete, esp32sim_new_bridge};
+        use esp_periph::usb_otg::{gint, gusbcfg, hcchar, hprt, reg, GAHBCFG_DMAEN, GAHBCFG_GINT, HCTSIZ_PID_SHIFT, PKTCNT_SHIFT};
+        // SAFETY: p is live, uniquely owned, and not used after the delete below.
+        unsafe {
+            let p = esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0);
+            assert!(!p.is_null(), "S3 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 1), 0, "gadget installed");
+            sf_write(p, UH_RTC_USB_CONF, 1 << 20 | 1 << 19);
+            uh_wr(p, reg::GUSBCFG, gusbcfg::FHMOD | gusbcfg::PHYSEL | 5 << 10);
+            uh_wr(p, reg::GAHBCFG, GAHBCFG_GINT | GAHBCFG_DMAEN);
+            uh_wr(p, reg::GINTMSK, gint::PRTINT | gint::HCHINT);
+            uh_wr(p, reg::HPRT, hprt::PWR);
+            assert!(uh_run_until(p, UH_HZ / 10, |p| uh_rd(p, reg::HPRT) & hprt::CONNSTS != 0), "connect under power");
+            uh_wr(p, reg::HPRT, hprt::PWR | hprt::RST);
+            uh_advance(p, 49 * UH_HZ / 1000);
+            uh_wr(p, reg::HPRT, hprt::PWR);
+            assert!(uh_run_until(p, UH_HZ / 10, |p| uh_rd(p, reg::HPRT) & hprt::ENA != 0), "port enabled after the reset width");
+
+            // GET_DESCRIPTOR(device) at address 0: the answer carries VID/PID 0x303a/0x4001.
+            let setup = [0x80u8, 6, 0x00, 0x01, 0x00, 0x00, 18, 0];
+            uh_put_bytes(p, UH_BUF, &setup);
+            uh_program_ch(p, 0, 64, 26 | 3 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UH_BUF);
+            uh_wait_ch(p, 0, "GET_DESCRIPTOR(device)");
+            let desc = uh_get_bytes(p, UH_BUF + 8, 18);
+            assert_eq!(&desc[..8], &[18, 1, 0x00, 0x02, 0, 0, 0, 64]);
+            assert_eq!(&desc[8..12], &[0x3a, 0x30, 0x01, 0x40], "VID 0x303a / PID 0x4001 in the device descriptor");
+
+            // SET_ADDRESS(5): setup + status IN, two packets. The gadget latches 5 at
+            // the status stage, so the next transfer at 5 answers (at 0 it would not).
+            let setup = [0x00u8, 5, 5, 0x00, 0x00, 0x00, 0, 0];
+            uh_put_bytes(p, UH_BUF, &setup);
+            uh_program_ch(p, 0, 64, 8 | 2 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UH_BUF);
+            uh_wait_ch(p, 0, "SET_ADDRESS(5)");
+
+            // GET_DESCRIPTOR(config) at the new address 5: 62-byte total, CDC layout.
+            let setup = [0x80u8, 6, 0x00, 0x02, 0x00, 0x00, 64, 0];
+            uh_put_bytes(p, UH_BUF, &setup);
+            uh_program_ch(p, 0, 64 | 5 << hcchar::DEVADDR_SHIFT, 70 | 3 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UH_BUF);
+            uh_wait_ch(p, 0, "GET_DESCRIPTOR(config) at address 5");
+            let cfg = uh_get_bytes(p, UH_BUF + 8, 62);
+            assert_eq!(&cfg[..9], &[9, 2, 62, 0, 2, 1, 0, 0x80, 50]);
+            assert_eq!(&cfg[32..39], &[7, 5, 0x82, 3, 8, 0, 16], "CDC notify endpoint");
+            assert_eq!(&cfg[55..62], &[7, 5, 0x81, 2, 64, 0, 0], "CDC bulk IN endpoint");
+
+            // SET_CONFIGURATION(1) at address 5.
+            let setup = [0x00u8, 9, 1, 0x00, 0x00, 0x00, 0, 0];
+            uh_put_bytes(p, UH_BUF, &setup);
+            uh_program_ch(p, 0, 64 | 5 << hcchar::DEVADDR_SHIFT, 8 | 2 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UH_BUF);
+            uh_wait_ch(p, 0, "SET_CONFIGURATION(1)");
+
+            // Bulk echo on channel 1: OUT drains DRAM to the gadget, IN brings it back.
+            let payload = b"echo-me-dwc2".to_vec();
+            uh_put_bytes(p, UH_BUF + 0x1000, &payload);
+            uh_program_ch(p, 1, 64 | 1 << hcchar::EPNUM_SHIFT | hcchar::EPTYPE_BULK << hcchar::EPTYPE_SHIFT | 5 << hcchar::DEVADDR_SHIFT,
+                payload.len() as u32 | 1 << PKTCNT_SHIFT, UH_BUF + 0x1000);
+            uh_wait_ch(p, 1, "bulk OUT");
+            uh_program_ch(p, 1, 64 | 1 << hcchar::EPNUM_SHIFT | hcchar::EPDIR | hcchar::EPTYPE_BULK << hcchar::EPTYPE_SHIFT | 5 << hcchar::DEVADDR_SHIFT,
+                payload.len() as u32 | 1 << PKTCNT_SHIFT, UH_BUF + 0x2000);
+            uh_wait_ch(p, 1, "bulk IN (echo)");
+            assert_eq!(uh_get_bytes(p, UH_BUF + 0x2000, payload.len()), payload, "guest bytes round-trip through the gadget echo");
+            esp32sim_delete(p);
+        }
+    }
+
+    // --- Guest-as-host USB peer attach on the P4 bridge machine ---
+    // The S3 fixture above adapted: USB_OTG at 0x5000_0000 (periph.rs USB_OTG_BLOCK
+    // 0x50000, the high-speed core of `Dwc2Config::esp32p4_hs` at 360 MHz), transfer
+    // buffers in L2MEM (the P4 DWC2 DMA view reaches L2MEM/PSRAM, bus.rs `DmaView`),
+    // and no RTC_USB_CONF PHY routing: the P4 core's PHY is connected by default
+    // (`Dwc2::phy` starts true; the S3 routing register exists for its shared PHY).
+    // `sf_write`/`uh_*` are S3-locked, so the P4 machine gets its own `up_*` helpers.
+    const UP_USB0: u32 = 0x5000_0000;
+    const UP_BUF: u32 = 0x4FF4_0000; // L2MEM, as in esp32p4 bus tests
+    const UP_HZ: u64 = 360_000_000;
+
+    fn up_wr(p: *mut Emu, off: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        m.bus.write32(UP_USB0 + off, v).unwrap();
+    }
+    fn up_rd(p: *mut Emu, off: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        m.bus.read32(UP_USB0 + off).unwrap()
+    }
+    fn up_advance(p: *mut Emu, cycles: u64) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        let mut left = cycles;
+        while left > 0 {
+            let step = 24_000u64.min(left) as u32;
+            m.bus.tick(step);
+            left -= u64::from(step);
+        }
+    }
+    fn up_run_until(p: *mut Emu, max_cycles: u64, f: impl Fn(*mut Emu) -> bool) -> bool {
+        let mut spent = 0u64;
+        while spent < max_cycles {
+            if f(p) { return true; }
+            up_advance(p, 24_000);
+            spent += 24_000;
+        }
+        f(p)
+    }
+    fn up_put_bytes(p: *mut Emu, addr: u32, bytes: &[u8]) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        let mut padded = bytes.to_vec();
+        while !padded.len().is_multiple_of(4) { padded.push(0); }
+        for (i, w) in padded.as_chunks::<4>().0.iter().enumerate() {
+            m.bus.write32(addr + 4 * i as u32, u32::from_le_bytes(*w)).unwrap();
+        }
+    }
+    fn up_get_bytes(p: *mut Emu, addr: u32, len: usize) -> Vec<u8> {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len { out.extend_from_slice(&m.bus.read32(addr + out.len() as u32).unwrap().to_le_bytes()); }
+        out.truncate(len);
+        out
+    }
+    fn up_program_ch(p: *mut Emu, ch: u32, chr: u32, tsiz: u32, dma: u32) {
+        use esp_periph::usb_otg::{hcchar, hcint, reg};
+        up_wr(p, uh_hc(reg::HCINT0, ch), hcint::W1C);
+        up_wr(p, uh_hc(reg::HCDMA0, ch), dma);
+        up_wr(p, uh_hc(reg::HCTSIZ0, ch), tsiz);
+        up_wr(p, uh_hc(reg::HCINTMSK0, ch), hcint::W1C);
+        let m = up_rd(p, reg::HAINTMSK);
+        up_wr(p, reg::HAINTMSK, m | 1 << ch);
+        up_wr(p, uh_hc(reg::HCCHAR0, ch), chr | hcchar::CHENA);
+    }
+    fn up_wait_ch(p: *mut Emu, ch: u32, what: &str) {
+        use esp_periph::usb_otg::{hcint, reg};
+        assert!(up_run_until(p, UP_HZ, |p| up_rd(p, uh_hc(reg::HCINT0, ch)) & hcint::XFERCOMPL != 0),
+            "{what} completes, HCINT={:#x}", up_rd(p, uh_hc(reg::HCINT0, ch)));
+    }
+
+    /// Enumeration and bulk echo through the installed gadget on the P4 bridge
+    /// machine, sequenced as the S3 test: force host mode (UTMI+ select on the HS
+    /// core), power + reset the port, then program DWC2 host channels over MMIO
+    /// with every transfer buffer in L2MEM.
+    #[test]
+    fn usb_host_peer_enumerates_and_echoes_through_the_p4_bridge_machine() {
+        use crate::{esp32sim_delete, esp32sim_new_bridge};
+        use esp_periph::usb_otg::{gint, gusbcfg, hcchar, hprt, reg, GAHBCFG_DMAEN, GAHBCFG_GINT, HCTSIZ_PID_SHIFT, PKTCNT_SHIFT};
+        // SAFETY: p is live, uniquely owned, and not used after the delete below.
+        unsafe {
+            let p = esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0);
+            assert!(!p.is_null(), "P4 bridge factory");
+            assert_eq!(esp32sim_usb_host_peer_attach(p, 0x303a, 0x4001, 64, 1), 0, "gadget installed");
+            up_wr(p, reg::GUSBCFG, gusbcfg::FHMOD | gusbcfg::ULPI_UTMI_SEL | 5 << 10);
+            up_wr(p, reg::GAHBCFG, GAHBCFG_GINT | GAHBCFG_DMAEN);
+            up_wr(p, reg::GINTMSK, gint::PRTINT | gint::HCHINT);
+            up_wr(p, reg::HPRT, hprt::PWR);
+            assert!(up_run_until(p, UP_HZ / 10, |p| up_rd(p, reg::HPRT) & hprt::CONNSTS != 0), "connect under power");
+            up_wr(p, reg::HPRT, hprt::PWR | hprt::RST);
+            up_advance(p, 49 * UP_HZ / 1000);
+            up_wr(p, reg::HPRT, hprt::PWR);
+            assert!(up_run_until(p, UP_HZ / 10, |p| up_rd(p, reg::HPRT) & hprt::ENA != 0), "port enabled after the reset width");
+
+            // GET_DESCRIPTOR(device) at address 0: the answer carries VID/PID 0x303a/0x4001.
+            let setup = [0x80u8, 6, 0x00, 0x01, 0x00, 0x00, 18, 0];
+            up_put_bytes(p, UP_BUF, &setup);
+            up_program_ch(p, 0, 64, 26 | 3 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UP_BUF);
+            up_wait_ch(p, 0, "GET_DESCRIPTOR(device)");
+            let desc = up_get_bytes(p, UP_BUF + 8, 18);
+            assert_eq!(&desc[..8], &[18, 1, 0x00, 0x02, 0, 0, 0, 64]);
+            assert_eq!(&desc[8..12], &[0x3a, 0x30, 0x01, 0x40], "VID 0x303a / PID 0x4001 in the device descriptor");
+
+            // SET_ADDRESS(5), then GET_DESCRIPTOR(config) at the new address.
+            let setup = [0x00u8, 5, 5, 0x00, 0x00, 0x00, 0, 0];
+            up_put_bytes(p, UP_BUF, &setup);
+            up_program_ch(p, 0, 64, 8 | 2 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UP_BUF);
+            up_wait_ch(p, 0, "SET_ADDRESS(5)");
+            let setup = [0x80u8, 6, 0x00, 0x02, 0x00, 0x00, 64, 0];
+            up_put_bytes(p, UP_BUF, &setup);
+            up_program_ch(p, 0, 64 | 5 << hcchar::DEVADDR_SHIFT, 70 | 3 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UP_BUF);
+            up_wait_ch(p, 0, "GET_DESCRIPTOR(config) at address 5");
+            let cfg = up_get_bytes(p, UP_BUF + 8, 62);
+            assert_eq!(&cfg[..9], &[9, 2, 62, 0, 2, 1, 0, 0x80, 50]);
+            assert_eq!(&cfg[32..39], &[7, 5, 0x82, 3, 8, 0, 16], "CDC notify endpoint");
+            assert_eq!(&cfg[55..62], &[7, 5, 0x81, 2, 64, 0, 0], "CDC bulk IN endpoint");
+
+            // SET_CONFIGURATION(1) at address 5.
+            let setup = [0x00u8, 9, 1, 0x00, 0x00, 0x00, 0, 0];
+            up_put_bytes(p, UP_BUF, &setup);
+            up_program_ch(p, 0, 64 | 5 << hcchar::DEVADDR_SHIFT, 8 | 2 << PKTCNT_SHIFT | 3 << HCTSIZ_PID_SHIFT, UP_BUF);
+            up_wait_ch(p, 0, "SET_CONFIGURATION(1)");
+
+            // Bulk echo on channel 1: OUT drains L2MEM to the gadget, IN brings it back.
+            let payload = b"echo-me-dwc2".to_vec();
+            up_put_bytes(p, UP_BUF + 0x1000, &payload);
+            up_program_ch(p, 1, 64 | 1 << hcchar::EPNUM_SHIFT | hcchar::EPTYPE_BULK << hcchar::EPTYPE_SHIFT | 5 << hcchar::DEVADDR_SHIFT,
+                payload.len() as u32 | 1 << PKTCNT_SHIFT, UP_BUF + 0x1000);
+            up_wait_ch(p, 1, "bulk OUT");
+            up_program_ch(p, 1, 64 | 1 << hcchar::EPNUM_SHIFT | hcchar::EPDIR | hcchar::EPTYPE_BULK << hcchar::EPTYPE_SHIFT | 5 << hcchar::DEVADDR_SHIFT,
+                payload.len() as u32 | 1 << PKTCNT_SHIFT, UP_BUF + 0x2000);
+            up_wait_ch(p, 1, "bulk IN (echo)");
+            assert_eq!(up_get_bytes(p, UP_BUF + 0x2000, payload.len()), payload, "guest bytes round-trip through the gadget echo");
+            esp32sim_delete(p);
+        }
     }
 
     #[test]
@@ -2569,19 +3397,152 @@ mod tests {
     }
 
     #[test]
+    fn p4_bridge_gpio_get_set_round_trip_and_guest_edge_drain() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // P4 GPIO at 0x500e_0000 (esp32p4 periph.rs GpioP4): OUT_W1TS +0x08,
+        // OUT_W1TC +0x0c, ENABLE_W1TS +0x24, IN +0x3c; IO_MUX at 0x500e_1000,
+        // pin n at +4+4n (GPIO function 1 at bits 14:12, FUN_IE bit9, FUN_PU bit8).
+        const GPIO: u32 = 0x500e_0000;
+        const IO_MUX: u32 = 0x500e_1000;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare P4 bridge machine constructs");
+        // Bonded pins (0..=56, the model's 57) describe programmed state; 57+ refuse.
+        for pin in [0u32, 56] { assert_ne!(unsafe { esp32sim_bridge_gpio_get(p, pin) }, -1, "pin {pin}"); }
+        for pin in [57u32, 255, 256] { assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, pin) }, -1, "pin {pin}"); }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 256, 1) }, 1, "set beyond a u8 pin");
+        // Guest configures GPIO2 as a GPIO-function input (IO_MUX func=1, input enable).
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(IO_MUX + 4 + 2 * 4, 0x1200).unwrap();
+        }
+        let in2 = |p: *mut Emu| {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.read32(GPIO + 0x3c).unwrap() >> 2 & 1
+        };
+        assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 2, 1) }, 0);
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 2) }, 1, "host high: input bit only");
+        assert_eq!(in2(p), 1, "guest IN sees the host drive");
+        assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 2, 0) }, 0);
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 2) }, 0);
+        assert_eq!(in2(p), 0);
+        assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 2, 1) }, 0);
+        assert_eq!(unsafe { esp32sim_bridge_gpio_release(p, 2) }, 0);
+        // Released, the shared Gpio model floats the pin high (no pull-down
+        // programmed in its resolve), unlike the S31 pads which read low.
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 2) }, 1, "released: floating high in the Gpio model");
+        assert_eq!(in2(p), 1);
+        // A pull-up programmed in IO_MUX is reported by gpio_get bit3: pulls
+        // describe the programmed bits (`SocBus::gpio_state`), here + floating high.
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(IO_MUX + 4 + 2 * 4, 0x1200 | (1 << 8)).unwrap();
+        }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 2) }, 0b1001, "pull-up programmed + floating high");
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(IO_MUX + 4 + 2 * 4, 0x1200).unwrap();
+        }
+        // Host drives never appear as guest output edges.
+        let mut buf = [0u8; 16 * 4];
+        assert_eq!(unsafe { esp32sim_bridge_gpio_take(p, buf.as_mut_ptr(), 4) }, 0, "no guest edges yet");
+        // Guest drives GPIO5: enable (latch 0), latch high, latch low. The P4
+        // bus records visible-level (out & enable) changes, so enabling at
+        // latch 0 is no edge; the high and low changes drain.
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(IO_MUX + 4 + 5 * 4, 0x1200).unwrap();
+            m.bus.write32(GPIO + 0x24, 1 << 5).unwrap(); // ENABLE_W1TS, latch 0
+        }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 5) }, 0b0100, "enabled, driving low");
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(GPIO + 0x08, 1 << 5).unwrap(); // OUT_W1TS
+        }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 5) }, 0b0111, "enabled, latch + input high");
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.write32(GPIO + 0x0c, 1 << 5).unwrap(); // OUT_W1TC
+        }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, 5) }, 0b0100);
+        let n = unsafe { esp32sim_bridge_gpio_take(p, buf.as_mut_ptr(), 4) };
+        assert_eq!(n, 2, "high, low visible-level edges drain");
+        for (i, level) in [1u8, 0].iter().enumerate() {
+            assert_eq!(buf[i * 16 + 8], 5, "record {i} pin");
+            assert_eq!(buf[i * 16 + 9], *level, "record {i} level");
+        }
+        assert_eq!(unsafe { esp32sim_bridge_gpio_take(p, buf.as_mut_ptr(), 4) }, 0, "drained");
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn p4_bridge_boarded_waveshare_keeps_board_devices_on_i2c1() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"waveshare-p4-lcd35".as_ptr(), 18, 4, 0) };
+        assert!(!p.is_null(), "boarded P4 bridge machine constructs");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4Rev3(m) = &mut emu.m else { panic!("boarded rev3 bridge factory") };
+            assert!(m.bus.periph.i2c1.has_device(0x38), "real board wrapped: FT5x06 touch attached at create");
+            assert!(m.bus.periph.i2c1.has_device(0x18), "ES8311 codec attached at create");
+        }
+        assert_ne!(unsafe { esp32sim_bridge_gpio_get(p, 50) }, -1, "touch INT pin described");
+        assert_eq!(unsafe { esp32sim_bridge_gpio_set(p, 2, 1) }, 0);
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn p4_bridge_i2c_staging_attaches_preboot_without_reset() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare P4 bridge machine constructs");
+        let has = |addr: u8| {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(!emu.booted, "still pre-boot: no reset/boot has run");
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.periph.i2c1.has_device(addr)
+        };
+        assert!(!has(0x42), "no host device before staging");
+        let data = [0xde, 0xad];
+        assert_eq!(unsafe { esp32sim_bridge_i2c_set(p, 0, 0x42, data.as_ptr(), data.len()) }, 0, "queue staging");
+        assert!(has(0x42), "queue-mode host device attaches pre-boot on I2C1 (bus 0), without a guest reset");
+        let regs = [1u8, 2, 3];
+        assert_eq!(unsafe { esp32sim_bridge_i2c_regfile_set(p, 0, 0x43, 1, regs.as_ptr(), regs.len()) }, 0, "regfile staging");
+        assert!(has(0x43), "regfile host device attaches pre-boot, without a guest reset");
+        assert!(has(0x42), "first device survives the second attach refresh");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
     fn p4_family_attach_devices_reattaches_board_devices() {
         use crate::machine::MachineKind;
-        // The bridge factory refuses every P4 board name, and `p4_machine` never
-        // wraps the board in `host_bridge::board`, so no P4 machine can carry a
-        // bridge today (both bridge I2C setters early-return on `bridge: None`
-        // before `attach_devices`). The P4 arms therefore mirror the creation
-        // attach (`p4_machine`, the plain P4 bus for a co-sim) and are exercised
-        // here directly: clear the controller, then `attach_devices` must put
-        // the board's devices back, exactly as a guest reset's reboot does.
+        // The bridge factory accepts every P4 board name the plain factory
+        // constructs (bare, rev3, boarded and +c6 of each: the MachineKind
+        // P4/P4Rev3/P4C6/P4Rev3C6 arms) and wraps the board in
+        // `host_bridge::board` in `p4_machine`, as the S31/C6 arms do. The
+        // P4 attach arms therefore mirror the creation attach and are
+        // exercised here directly: clear the controller, then
+        // `attach_devices` must put the board's devices back, exactly as a
+        // guest reset's reboot does.
         for board in [b"esp32p4".as_slice(), b"esp32p4-rev3".as_slice(), b"waveshare-p4-lcd35".as_slice(), b"esp32p4+c6".as_slice()] {
             // SAFETY: board slice readable for its length.
             let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
-            assert!(p.is_null(), "bridge factory refuses P4 board {board:?}");
+            assert!(!p.is_null(), "bridge factory accepts P4 board {board:?}");
+            // SAFETY: p is live, uniquely owned, and not subsequently used.
+            unsafe { crate::esp32sim_delete(p) };
         }
         // Boarded rev >= 3 (plain P4Rev3): FT5x06 touch at 0x38 on I2C1.
         let p = unsafe { crate::esp32sim_new(b"waveshare-p4-lcd35".as_ptr(), 18, 4, 0) };
@@ -2635,6 +3596,22 @@ mod tests {
             // SAFETY: p is live, uniquely owned, and not subsequently used.
             unsafe { crate::esp32sim_delete(p) };
         }
+    }
+
+    #[test]
+    fn bare_h2_bridge_gpio_get_describes_valid_pins_only() {
+        // Mirror of the C6 bare test below at the H2 pin count (28): the bridge
+        // factory accepts `esp32h2`, describes GPIO0..27, and refuses names
+        // outside its allowlist (the refusal is by null return, not a panic).
+        // SAFETY: the name buffer outlives the call; ownership passes to the emulator.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32h2".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare H2 bridge machine constructs");
+        assert_ne!(unsafe { esp32sim_bridge_gpio_get(p, 27) }, -1, "last H2 pin described");
+        for pin in [28u32, 30, 255] { assert_eq!(unsafe { esp32sim_bridge_gpio_get(p, pin) }, -1, "pin {pin}"); }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        let bad = unsafe { crate::esp32sim_new_bridge(b"esp32h9".as_ptr(), 7, 4, 0) };
+        assert!(bad.is_null(), "an unknown chip name still refuses on the bridge factory");
     }
 
     #[test]

@@ -416,12 +416,13 @@ fn reboot_keeps_what_silicon_keeps() {
 }
 
 /// The PSRAM array size sets MR2's density (ESP-IDF sizes the octal PSRAM from
-/// it alone), in the bus constructor and in `set_psram_size`; 2 MB (quad PSRAM) has no octal code
-/// and keeps the reset value.
+/// it alone), in the bus constructor and in `set_psram_size`; a request with no
+/// octal density code (2 MB: no such octal chip exists) coheres up to the
+/// smallest coded chip, so MR2 never claims pages the array does not hold.
 #[test]
 fn psram_size_sets_the_mr2_density() {
     let mut m = machine();
-    assert_eq!(m.bus.periph.spi1.psram_mr[2], 0x8b, "the default 2 MB array: MR2 unchanged");
+    assert_eq!((m.bus.psram.len(), m.bus.periph.spi1.psram_mr[2]), (4 << 20, 0x89), "the default 2 MB request: a 4 MB chip, MR2 density 1");
     esp_soc::SocBus::set_psram_size(&mut m.bus, 16 << 20).unwrap();
     assert_eq!((m.bus.psram.len(), m.bus.periph.spi0.psram_mr[2], m.bus.periph.spi1.psram_mr[2]), (16 << 20, 0x8d, 0x8d));
     esp_soc::SocBus::set_psram_size(&mut m.bus, 8 << 20).unwrap();

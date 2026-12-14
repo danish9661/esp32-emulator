@@ -11,6 +11,22 @@ pub unsafe extern "C" fn esp32sim_ethernet_relay(e: *mut Emu, enabled: u32) -> u
     e.m.bus().set_ethernet_relay(enabled != 0).is_err() as u32
 }
 
+/// Drive the EMAC PHY link state (host side of the cable): nonzero = link up,
+/// zero = link down. The guest reads it back through MDIO BMSR (link bit and,
+/// with BMCR autoneg on, autoneg-complete). Returns 0 on success, 1 on error
+/// (null emulator, or a chip with no Ethernet PHY — classic ESP32 and S31 only).
+/// The PHY seeds link-up in-engine; a host that models a wired gateway drives
+/// it explicitly with this export before/while the guest negotiates.
+/// # Safety
+/// `e` must be a live emulator with exclusive access for this call.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_ethernet_phy_link(e: *mut Emu, up: u32) -> u32 {
+    if e.is_null() { return 1; }
+    // SAFETY: exclusive access is the ABI contract.
+    let e = unsafe { &mut *e };
+    e.m.bus().set_phy_link(up != 0).is_err() as u32
+}
+
 /// Inject one Ethernet frame without FCS. Returns 0 on success, 1 on rejection.
 /// # Safety
 /// `e` must be live and exclusively accessible; `ptr` must be readable for `len` bytes.
@@ -44,6 +60,44 @@ pub unsafe extern "C" fn esp32sim_ethernet_ptr(e: *const Emu, index: usize) -> *
         .ethernet_out
         .get(index)
         .map_or(std::ptr::null(), |f| f.as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::MachineKind;
+    use emu_core::Bus as _;
+
+    /// Host PHY-link drive reaches the guest's MDIO BMSR on classic: seeded
+    /// up, driven down (link bit clears), driven back up. S3 has no EMAC PHY
+    /// and refuses. EMAC_MAC at 0x3ff6a000: GMIIADDR +0x10 (reg<<6 | READ 1<<1),
+    /// GMIIDATA +0x14; BMSR is Clause-22 reg 1, link = bit 2.
+    #[test]
+    fn ethernet_phy_link_drives_guest_bmsr() {
+        // SAFETY: p live and exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32".as_ptr(), 5, 4, 0) };
+        assert!(!p.is_null(), "classic bridge factory");
+        let bmsr = |p: *mut Emu| -> u32 {
+            // SAFETY: p live; the helper borrows the bus per access.
+            let e = unsafe { &mut *p };
+            let MachineKind::Esp32(m) = &mut e.m else { panic!("classic machine") };
+            m.bus.write32(0x3ff6_a010, (1 << 6) | (1 << 1)).unwrap();
+            m.bus.read32(0x3ff6_a014).unwrap() & 0xffff
+        };
+        assert_ne!(bmsr(p) & (1 << 2), 0, "seeded link up");
+        assert_eq!(unsafe { esp32sim_ethernet_phy_link(p, 0) }, 0);
+        assert_eq!(bmsr(p) & (1 << 2), 0, "host drove the link down");
+        assert_eq!(unsafe { esp32sim_ethernet_phy_link(p, 1) }, 0);
+        assert_ne!(bmsr(p) & (1 << 2), 0, "host drove the link back up");
+        // SAFETY: p live, uniquely owned, not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+
+        let p3 = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p3.is_null(), "S3 bridge factory");
+        assert_eq!(unsafe { esp32sim_ethernet_phy_link(p3, 1) }, 1, "S3 has no Ethernet PHY");
+        // SAFETY: p3 live, uniquely owned, not subsequently used.
+        unsafe { crate::esp32sim_delete(p3) };
+    }
 }
 
 /// Length of a drained frame, or zero for a bad index.

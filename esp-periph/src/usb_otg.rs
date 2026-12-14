@@ -410,6 +410,448 @@ pub trait UsbHostPeer {
     fn token(&mut self, pid: Pid, addr: u8, ep: u8, data: &mut [u8]) -> (HostStatus, usize);
 }
 
+/// A virtual USB CDC-ACM device function behind the DWC2 host port: the Rust port of the
+/// reference JS gadget (`openhw-usb-cdc-gadget/logic.ts`, emulator branch
+/// `agent/usb-virtual-device` a05db9a), token for token. Device/config/string descriptors
+/// (VID/PID/serial parameterized, defaults 0x303a/0x4001/`USBHOSTCELL1` at construction in
+/// the wasm export), SET_ADDRESS latched until the status stage completes, SET_CONFIGURATION,
+/// CDC SET/GET_LINE_CODING and SET_CONTROL_LINE_STATE, bulk OUT echoed back on bulk IN, a
+/// wrong address answered with `None`, an unknown endpoint or a stalled control transfer
+/// with `Stall`, an empty bulk IN (or the notify endpoint) with `Nak`, and PING/split
+/// tokens acked before the address check, exactly as the JS model answers them.
+pub struct CdcGadgetPeer {
+    vid: u16, pid: u16, mps0: u8, speed: Speed, serial: String,
+    addr_now: u8, pending_addr: Option<u8>, configured: bool, config_value: u8,
+    line_coding: [u8; 7], dtr: bool, rts: bool,
+    ctrl_in: Vec<u8>, ctrl_in_pos: usize, ctrl_out_buf: Vec<u8>, ctrl_out_expect: usize,
+    ctrl_out_is_line_coding: bool, ctrl_stall: bool, ctrl_active: bool,
+    echo_buf: VecDeque<u8>, rx_count: u64, rx_tail: VecDeque<u8>,
+    last_setup: [u8; 8],
+    tokens: u64, stalls: u64, in_bytes: u64, out_bytes: u64, resets: u64,
+}
+
+fn string_desc(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + s.chars().count() * 2);
+    out.push(0); out.push(3);
+    for c in s.chars() { out.extend_from_slice(&(c as u16).to_le_bytes()); }
+    out[0] = out.len() as u8;
+    out
+}
+
+impl CdcGadgetPeer {
+    /// Bulk OUT endpoint number (CDC data interface), as in the JS gadget.
+    pub const BULK_OUT_EP: u8 = 1;
+    /// Bulk IN endpoint number (CDC data interface).
+    pub const BULK_IN_EP: u8 = 1;
+    /// Interrupt notify endpoint number (CDC comm interface, IN only).
+    pub const NOTIFY_EP: u8 = 2;
+
+    /// A gadget at device address 0, unconfigured, with the JS defaults for
+    /// serial (`USBHOSTCELL1`) and line coding (115200 8N1). `mps0` is EP0's
+    /// packet size (the wasm export admits only 8/16/32/64, as the device-mode
+    /// cable's submit_control does).
+    pub fn new(vid: u16, pid: u16, mps0: u8, speed: Speed) -> Self {
+        Self::with_serial(vid, pid, mps0, speed, "USBHOSTCELL1")
+    }
+    /// As `new`, with an explicit serial string (truncated to 32 characters, as the JS gadget).
+    pub fn with_serial(vid: u16, pid: u16, mps0: u8, speed: Speed, serial: &str) -> Self {
+        CdcGadgetPeer { vid, pid, mps0, speed, serial: serial.chars().take(32).collect(),
+            addr_now: 0, pending_addr: None, configured: false, config_value: 0,
+            line_coding: [0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08], dtr: false, rts: false,
+            ctrl_in: Vec::new(), ctrl_in_pos: 0, ctrl_out_buf: Vec::new(), ctrl_out_expect: 0,
+            ctrl_out_is_line_coding: false, ctrl_stall: false, ctrl_active: false,
+            echo_buf: VecDeque::new(), rx_count: 0, rx_tail: VecDeque::new(),
+            last_setup: [0; 8], tokens: 0, stalls: 0, in_bytes: 0, out_bytes: 0, resets: 0 }
+    }
+
+    pub fn vid(&self) -> u16 { self.vid }
+    pub fn pid(&self) -> u16 { self.pid }
+    pub fn mps0(&self) -> u8 { self.mps0 }
+    pub fn speed(&self) -> Speed { self.speed }
+    /// The device address the gadget answers at now (0 until a SET_ADDRESS status stage ends).
+    pub fn address(&self) -> u8 { self.addr_now }
+    pub fn is_configured(&self) -> bool { self.configured }
+    pub fn config_value(&self) -> u8 { self.config_value }
+    pub fn line_coding(&self) -> [u8; 7] { self.line_coding }
+    pub fn dtr(&self) -> bool { self.dtr }
+    pub fn rts(&self) -> bool { self.rts }
+    /// Bytes waiting in the bulk echo buffer for a bulk IN.
+    pub fn echo_len(&self) -> usize { self.echo_buf.len() }
+    pub fn last_setup(&self) -> [u8; 8] { self.last_setup }
+    pub fn pending_address(&self) -> Option<u8> { self.pending_addr }
+    pub fn control_active(&self) -> bool { self.ctrl_active }
+    /// Total bulk-OUT bytes received since the last configure/reset (the JS gadget's `rxCount`).
+    pub fn rx_count(&self) -> u64 { self.rx_count }
+    pub fn tokens(&self) -> u64 { self.tokens }
+    pub fn stalls(&self) -> u64 { self.stalls }
+    pub fn in_bytes(&self) -> u64 { self.in_bytes }
+    pub fn out_bytes(&self) -> u64 { self.out_bytes }
+    pub fn resets(&self) -> u64 { self.resets }
+
+    /// bDeviceDescriptor (18 bytes): USB 2.00, per-interface class, `mps0`, VID/PID,
+    /// bcdDevice 1.00, string indices 1/2/3, one configuration.
+    pub fn device_descriptor(&self) -> [u8; 18] {
+        let mut d = [0u8; 18];
+        d[0] = 18; d[1] = 1; d[3] = 0x02; d[7] = self.mps0;
+        d[8..10].copy_from_slice(&self.vid.to_le_bytes());
+        d[10..12].copy_from_slice(&self.pid.to_le_bytes());
+        d[13] = 0x01; d[14] = 1; d[15] = 2; d[16] = 3; d[17] = 1;
+        d
+    }
+
+    /// The configuration descriptor: CDC comm interface (notify EP 0x82 interrupt,
+    /// 8 bytes) and CDC data interface (bulk OUT EP1 / bulk IN EP0x81, 64 bytes),
+    /// byte-identical to the JS gadget's `configDescriptor()`.
+    pub fn config_descriptor(&self) -> Vec<u8> {
+        let ep = |addr: u8, attrs: u8, mps: u16, interval: u8, out: &mut Vec<u8>| {
+            out.extend_from_slice(&[7, 5, addr, attrs, (mps & 0xff) as u8, (mps >> 8) as u8, interval]);
+        };
+        let mut body: Vec<u8> = vec![
+            9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,
+            5, 0x24, 0x00, 0x10, 0x01,
+            4, 0x24, 0x02, 0x02,
+            5, 0x24, 0x06, 0, 1,
+        ];
+        ep(0x80 | Self::NOTIFY_EP, 3, 8, 16, &mut body);
+        body.extend_from_slice(&[9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0]);
+        ep(Self::BULK_OUT_EP, 2, 64, 0, &mut body);
+        ep(0x80 | Self::BULK_IN_EP, 2, 64, 0, &mut body);
+        let total = 9 + body.len();
+        let mut out = vec![9, 2, (total & 0xff) as u8, (total >> 8) as u8, 2, 1, 0, 0x80, 50];
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// String descriptors: 0 = en-US (0x0409), 1/2/3 = manufacturer/product/serial.
+    pub fn string_descriptor(&self, index: u8) -> Option<Vec<u8>> {
+        match index {
+            0 => Some(vec![4, 3, 0x09, 0x04]),
+            1 => Some(string_desc("OpenHW")),
+            2 => Some(string_desc("USB CDC Gadget")),
+            3 => Some(string_desc(&self.serial)),
+            _ => None,
+        }
+    }
+
+    /// Bus reset: back to address 0, unconfigured (USB 2.0 §9.1.1), as the JS gadget's
+    /// `resetDevice()`. The token seam carries no reset signal, so nothing in the engine
+    /// calls this yet; it is the parity hook a future reset notification would drive.
+    pub fn reset_device(&mut self) {
+        self.addr_now = 0; self.pending_addr = None;
+        self.configured = false; self.config_value = 0;
+        self.ctrl_in.clear(); self.ctrl_in_pos = 0;
+        self.ctrl_out_buf.clear(); self.ctrl_out_expect = 0;
+        self.ctrl_out_is_line_coding = false; self.ctrl_stall = false; self.ctrl_active = false;
+        self.echo_buf.clear(); self.rx_count = 0; self.rx_tail.clear();
+        self.resets += 1;
+    }
+
+    fn serve_in(&mut self, payload: &[u8], wlength: u16, ack_n: usize) -> (HostStatus, usize) {
+        let end = if wlength > 0 { (wlength as usize).min(payload.len()) } else { payload.len() };
+        self.ctrl_in = payload[..end].to_vec();
+        (HostStatus::Ack, ack_n)
+    }
+    fn expect_out(&mut self, n: usize, is_line_coding: bool, ack_n: usize) -> (HostStatus, usize) {
+        self.ctrl_out_expect = n; self.ctrl_out_is_line_coding = is_line_coding;
+        (HostStatus::Ack, ack_n)
+    }
+    fn stall_setup(&mut self, ack_n: usize) -> (HostStatus, usize) {
+        // The SETUP packet itself acks; the data/status stage stalls.
+        self.ctrl_stall = true;
+        (HostStatus::Ack, ack_n)
+    }
+
+    fn on_setup(&mut self, data: &[u8]) -> (HostStatus, usize) {
+        if data.len() < 8 { return (HostStatus::Stall, 0); }
+        let s: [u8; 8] = data[..8].try_into().unwrap();
+        self.last_setup = s;
+        let (rt, req) = (s[0], s[1]);
+        let wvalue = u16::from_le_bytes([s[2], s[3]]);
+        let wlength = u16::from_le_bytes([s[6], s[7]]);
+        let rtype = (rt >> 5) & 3;
+        let ack_n = data.len();
+        self.ctrl_in.clear(); self.ctrl_in_pos = 0;
+        self.ctrl_out_buf.clear(); self.ctrl_out_expect = 0;
+        self.ctrl_out_is_line_coding = false; self.ctrl_stall = false; self.ctrl_active = true;
+        if rtype == 0 { // standard requests (USB 2.0 chapter 9)
+            return match req {
+                6 => { // GET_DESCRIPTOR
+                    let (dtype, didx) = ((wvalue >> 8) as u8, (wvalue & 0xff) as u8);
+                    match dtype {
+                        1 => self.serve_in(&self.device_descriptor(), wlength, ack_n),
+                        2 => { let d = self.config_descriptor(); self.serve_in(&d, wlength, ack_n) }
+                        3 => match self.string_descriptor(didx) {
+                            Some(d) => self.serve_in(&d, wlength, ack_n),
+                            None => self.stall_setup(ack_n),
+                        }
+                        4 => self.serve_in(&[9, 4, didx, 0, 0, 0, 0, 0, 0], wlength, ack_n),
+                        _ => self.stall_setup(ack_n),
+                    }
+                }
+                5 => { self.pending_addr = Some((wvalue & 0x7f) as u8); (HostStatus::Ack, ack_n) } // SET_ADDRESS, latched
+                7 => self.stall_setup(ack_n), // SET_DESCRIPTOR unsupported
+                8 => self.serve_in(&[if self.configured { self.config_value } else { 0 }], wlength, ack_n),
+                9 => { // SET_CONFIGURATION
+                    self.configured = (wvalue & 0xff) != 0;
+                    self.config_value = (wvalue & 0xff) as u8;
+                    if self.configured { self.echo_buf.clear(); self.rx_count = 0; self.rx_tail.clear(); }
+                    (HostStatus::Ack, ack_n)
+                }
+                10 => self.serve_in(&[0], wlength, ack_n), // GET_INTERFACE
+                11 => (HostStatus::Ack, ack_n),            // SET_INTERFACE (alt 0 only)
+                0 => self.serve_in(&[0, 0], wlength, ack_n), // GET_STATUS
+                _ => self.stall_setup(ack_n),
+            };
+        }
+        if rtype == 1 { // CDC class requests
+            return match req {
+                0x20 => self.expect_out(if wlength > 0 { wlength as usize } else { 7 }, true, ack_n), // SET_LINE_CODING
+                0x21 => { let d = self.line_coding; self.serve_in(&d, wlength, ack_n) }                 // GET_LINE_CODING
+                0x22 => { self.dtr = wvalue & 1 != 0; self.rts = wvalue & 2 != 0; (HostStatus::Ack, ack_n) } // SET_CONTROL_LINE_STATE
+                0x23 => (HostStatus::Ack, ack_n), // SEND_BREAK
+                _ => self.stall_setup(ack_n),
+            };
+        }
+        self.stall_setup(ack_n)
+    }
+
+    fn end_control(&mut self) {
+        if let Some(a) = self.pending_addr.take() { self.addr_now = a; }
+        self.ctrl_active = false;
+    }
+
+    fn on_ctrl_in(&mut self, data: &mut [u8]) -> (HostStatus, usize) {
+        if self.ctrl_stall { return (HostStatus::Stall, 0); }
+        let rem = self.ctrl_in.len().saturating_sub(self.ctrl_in_pos);
+        if rem == 0 { // status stage of a control write: ack, and a latched address takes effect
+            self.end_control();
+            return (HostStatus::Ack, 0);
+        }
+        let n = rem.min(data.len());
+        data[..n].copy_from_slice(&self.ctrl_in[self.ctrl_in_pos..self.ctrl_in_pos + n]);
+        self.ctrl_in_pos += n;
+        self.in_bytes += n as u64;
+        (HostStatus::Ack, n)
+    }
+
+    fn on_ctrl_out(&mut self, data: &mut [u8]) -> (HostStatus, usize) {
+        if self.ctrl_stall { return (HostStatus::Stall, 0); }
+        if self.ctrl_out_expect > 0 || !self.ctrl_out_buf.is_empty() {
+            let cap = data.len().min(self.ctrl_out_expect.saturating_sub(self.ctrl_out_buf.len()));
+            self.ctrl_out_buf.extend_from_slice(&data[..cap]);
+            if self.ctrl_out_expect > 0 && self.ctrl_out_buf.len() >= self.ctrl_out_expect {
+                if self.ctrl_out_is_line_coding && self.ctrl_out_buf.len() >= 7 {
+                    self.line_coding.copy_from_slice(&self.ctrl_out_buf[..7]);
+                }
+                self.ctrl_out_expect = 0;
+            }
+            self.out_bytes += data.len() as u64;
+            return (HostStatus::Ack, data.len());
+        }
+        // Status stage of a control read (OUT, zero length): ack and end (latching SET_ADDRESS).
+        self.end_control();
+        (HostStatus::Ack, data.len())
+    }
+
+    fn on_bulk_out(&mut self, ep: u8, data: &[u8]) -> (HostStatus, usize) {
+        if ep != Self::BULK_OUT_EP || !self.configured { return (HostStatus::Stall, 0); }
+        self.echo_buf.extend(data.iter().copied());
+        self.rx_count += data.len() as u64;
+        self.rx_tail.extend(data.iter().copied());
+        while self.rx_tail.len() > 32 { self.rx_tail.pop_front(); }
+        self.out_bytes += data.len() as u64;
+        (HostStatus::Ack, data.len())
+    }
+
+    fn on_bulk_in(&mut self, ep: u8, data: &mut [u8]) -> (HostStatus, usize) {
+        if ep == Self::NOTIFY_EP { return (HostStatus::Nak, 0); }
+        if ep != Self::BULK_IN_EP || !self.configured { return (HostStatus::Stall, 0); }
+        if self.echo_buf.is_empty() { return (HostStatus::Nak, 0); }
+        let n = self.echo_buf.len().min(data.len());
+        for slot in data[..n].iter_mut() { *slot = self.echo_buf.pop_front().unwrap(); }
+        self.in_bytes += n as u64;
+        (HostStatus::Ack, n)
+    }
+}
+
+impl UsbHostPeer for CdcGadgetPeer {
+    fn token(&mut self, pid: Pid, addr: u8, ep: u8, data: &mut [u8]) -> (HostStatus, usize) {
+        self.tokens += 1;
+        // PING and split tokens ack before the address check, as the JS gadget answers them.
+        match pid {
+            Pid::Ping | Pid::SplitStart { .. } | Pid::SplitComplete { .. } => return (HostStatus::Ack, 0),
+            _ => {}
+        }
+        if addr & 0x7f != self.addr_now { return (HostStatus::None, 0); }
+        let r = match pid {
+            Pid::Setup if ep == 0 => self.on_setup(data),
+            Pid::In(_) if ep == 0 => self.on_ctrl_in(data),
+            Pid::Out(_) if ep == 0 => self.on_ctrl_out(data),
+            Pid::Out(_) => self.on_bulk_out(ep, data),
+            Pid::In(_) => self.on_bulk_in(ep, data),
+            _ => (HostStatus::Stall, 0),
+        };
+        if r.0 == HostStatus::Stall { self.stalls += 1; }
+        r
+    }
+}
+
+#[cfg(test)]
+mod cdc_gadget_tests {
+    use super::*;
+
+    fn gadget() -> CdcGadgetPeer { CdcGadgetPeer::new(0x303a, 0x4001, 64, Speed::Full) }
+    fn setup_pkt(rt: u8, req: u8, wvalue: u16, wlength: u16) -> [u8; 8] {
+        let mut s = [0u8; 8];
+        s[0] = rt; s[1] = req;
+        s[2..4].copy_from_slice(&wvalue.to_le_bytes());
+        s[6..8].copy_from_slice(&wlength.to_le_bytes());
+        s
+    }
+    fn do_setup(g: &mut CdcGadgetPeer, addr: u8, s: [u8; 8]) -> (HostStatus, usize) {
+        let mut buf = s;
+        g.token(Pid::Setup, addr, 0, &mut buf)
+    }
+    fn ctrl_in(g: &mut CdcGadgetPeer, addr: u8, buf: &mut [u8]) -> (HostStatus, usize) {
+        g.token(Pid::In(true), addr, 0, buf)
+    }
+    fn ctrl_out(g: &mut CdcGadgetPeer, addr: u8, data: &[u8]) -> (HostStatus, usize) {
+        let mut buf = data.to_vec();
+        g.token(Pid::Out(false), addr, 0, &mut buf)
+    }
+    /// A full control-read transfer the way the DWC2 scheduler drives it: SETUP,
+    /// DATA1 IN packets until `len` bytes arrive, then the OUT status stage.
+    fn ctrl_read(g: &mut CdcGadgetPeer, addr: u8, s: [u8; 8], len: usize) -> Vec<u8> {
+        assert_eq!(do_setup(g, addr, s), (HostStatus::Ack, 8), "SETUP acks");
+        let mut out = Vec::new();
+        while out.len() < len {
+            let mut buf = [0u8; 64];
+            let (st, n) = ctrl_in(g, addr, &mut buf);
+            assert_eq!(st, HostStatus::Ack, "data IN acks");
+            out.extend_from_slice(&buf[..n]);
+            if n == 0 { break; }
+        }
+        assert_eq!(ctrl_out(g, addr, &[]), (HostStatus::Ack, 0), "status OUT acks");
+        out
+    }
+    /// A control-write transfer with no data stage: SETUP, then the IN status stage
+    /// (which is where a latched SET_ADDRESS takes effect).
+    fn ctrl_write_no_data(g: &mut CdcGadgetPeer, addr: u8, s: [u8; 8]) {
+        assert_eq!(do_setup(g, addr, s), (HostStatus::Ack, 8), "SETUP acks");
+        let mut buf = [0u8; 8];
+        assert_eq!(ctrl_in(g, addr, &mut buf), (HostStatus::Ack, 0), "status IN acks");
+    }
+    /// Enumerate to address 5 and configure configuration 1.
+    fn enumerated(g: &mut CdcGadgetPeer) {
+        ctrl_write_no_data(g, 0, setup_pkt(0x00, 5, 5, 0));
+        assert_eq!(g.address(), 5);
+        ctrl_write_no_data(g, 5, setup_pkt(0x00, 9, 1, 0));
+        assert!(g.is_configured());
+    }
+
+    #[test]
+    fn cdc_gadget_descriptors_match_the_js_reference() {
+        let g = gadget();
+        assert_eq!(g.device_descriptor(),
+            [18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x3a, 0x30, 0x01, 0x40, 0x00, 0x01, 1, 2, 3, 1]);
+        let cfg = g.config_descriptor();
+        assert_eq!(cfg.len(), 62);
+        assert_eq!(&cfg[..9], &[9, 2, 62, 0, 2, 1, 0, 0x80, 50]);
+        assert_eq!(&cfg[32..39], &[7, 5, 0x82, 3, 8, 0, 16], "notify EP interrupt, 8 bytes, interval 16");
+        assert_eq!(&cfg[48..55], &[7, 5, 1, 2, 64, 0, 0], "bulk OUT EP1");
+        assert_eq!(&cfg[55..62], &[7, 5, 0x81, 2, 64, 0, 0], "bulk IN EP1");
+        assert_eq!(g.string_descriptor(0), Some(vec![4, 3, 0x09, 0x04]));
+        assert_eq!(g.string_descriptor(1).unwrap()[0], 14);
+        assert_eq!(g.string_descriptor(3).unwrap()[0], 2 + 12 * 2, "serial USBHOSTCELL1");
+        assert_eq!(g.string_descriptor(4), None);
+        let g8 = CdcGadgetPeer::new(0x1234, 0x5678, 8, Speed::High);
+        assert_eq!(g8.device_descriptor()[7], 8, "mps0 lands in bMaxPacketSize0");
+        assert_eq!(&g8.device_descriptor()[8..12], &[0x34, 0x12, 0x78, 0x56]);
+        assert_eq!(g8.speed(), Speed::High);
+    }
+
+    #[test]
+    fn cdc_gadget_enumeration_echo_and_stall_nak_semantics() {
+        let mut g = gadget();
+        // GET_DESCRIPTOR(device) at address 0 carries VID/PID.
+        let d = ctrl_read(&mut g, 0, setup_pkt(0x80, 6, 0x0100, 18), 18);
+        assert_eq!(&d[8..12], &[0x3a, 0x30, 0x01, 0x40]);
+        // SET_ADDRESS(5) latches only at the status stage; until then addr 5 is silent.
+        assert_eq!(do_setup(&mut g, 0, setup_pkt(0x00, 5, 5, 0)), (HostStatus::Ack, 8));
+        assert_eq!(g.address(), 0, "not latched on the SETUP packet");
+        assert_eq!(g.token(Pid::In(true), 5, 0, &mut [0u8; 4]), (HostStatus::None, 0));
+        let mut status = [0u8; 4];
+        assert_eq!(ctrl_in(&mut g, 0, &mut status), (HostStatus::Ack, 0), "status stage");
+        assert_eq!(g.address(), 5, "latched after the status stage");
+        assert_eq!(g.token(Pid::In(true), 0, 0, &mut status), (HostStatus::None, 0), "old address silent");
+        // Config descriptor now answers at 5, truncated to wLength.
+        let c = ctrl_read(&mut g, 5, setup_pkt(0x80, 6, 0x0200, 9), 9);
+        assert_eq!(&c, &[9, 2, 62, 0, 2, 1, 0, 0x80, 50]);
+        // Bulk before SET_CONFIGURATION stalls; the notify endpoint NAKs.
+        assert_eq!(g.token(Pid::Out(false), 5, 1, &mut [1, 2]), (HostStatus::Stall, 0));
+        assert_eq!(g.token(Pid::In(false), 5, 2, &mut [0u8; 4]), (HostStatus::Nak, 0));
+        ctrl_write_no_data(&mut g, 5, setup_pkt(0x00, 9, 1, 0));
+        // Empty IN NAKs, an unknown endpoint STALLs, OUT echoes back on IN.
+        let mut buf = [0u8; 16];
+        assert_eq!(g.token(Pid::In(false), 5, 1, &mut buf), (HostStatus::Nak, 0));
+        assert_eq!(g.token(Pid::Out(false), 5, 3, &mut [9]), (HostStatus::Stall, 0));
+        let mut echo = *b"echo-me";
+        assert_eq!(g.token(Pid::Out(false), 5, 1, &mut echo), (HostStatus::Ack, 7));
+        assert_eq!(g.token(Pid::In(false), 5, 1, &mut buf), (HostStatus::Ack, 7));
+        assert_eq!(&buf[..7], b"echo-me");
+        assert_eq!(g.token(Pid::In(false), 5, 1, &mut buf), (HostStatus::Nak, 0), "echo drained");
+        // Wrong address: no answer at all.
+        let mut one = [0u8; 1];
+        assert_eq!(g.token(Pid::Out(false), 9, 1, &mut one), (HostStatus::None, 0));
+    }
+
+    #[test]
+    fn cdc_gadget_line_coding_control_line_state_and_unknown_requests() {
+        let mut g = gadget();
+        enumerated(&mut g);
+        // SET_LINE_CODING (class OUT, 7 bytes at 9600 8N1) then read it back.
+        assert_eq!(do_setup(&mut g, 5, setup_pkt(0x21, 0x20, 0, 7)), (HostStatus::Ack, 8));
+        let coding = [0x80, 0x25, 0x00, 0x00, 0x00, 0x00, 0x08];
+        assert_eq!(ctrl_out(&mut g, 5, &coding), (HostStatus::Ack, 7));
+        let mut status = [0u8; 4];
+        assert_eq!(ctrl_in(&mut g, 5, &mut status), (HostStatus::Ack, 0), "status IN");
+        assert_eq!(g.line_coding(), coding);
+        let back = ctrl_read(&mut g, 5, setup_pkt(0xa1, 0x21, 0, 7), 7);
+        assert_eq!(&back[..], &coding[..]);
+        // SET_CONTROL_LINE_STATE asserts DTR+RTS from wValue bits 0/1.
+        ctrl_write_no_data(&mut g, 5, setup_pkt(0x21, 0x22, 3, 0));
+        assert!(g.dtr() && g.rts());
+        // An unknown CDC request acks its SETUP then stalls the data stage.
+        assert_eq!(do_setup(&mut g, 5, setup_pkt(0xa1, 0x99, 0, 7)), (HostStatus::Ack, 8));
+        let mut buf = [0u8; 8];
+        assert_eq!(ctrl_in(&mut g, 5, &mut buf), (HostStatus::Stall, 0));
+        // An unknown descriptor type stalls the same way.
+        assert_eq!(do_setup(&mut g, 5, setup_pkt(0x80, 6, 0x6300, 18)), (HostStatus::Ack, 8));
+        assert_eq!(ctrl_in(&mut g, 5, &mut buf), (HostStatus::Stall, 0));
+        assert!(g.stalls() >= 2);
+    }
+
+    #[test]
+    fn cdc_gadget_ping_split_setup_edges_and_reset() {
+        let mut g = gadget();
+        // PING and split tokens ack ahead of the address check, even at a foreign address.
+        assert_eq!(g.token(Pid::Ping, 99, 1, &mut []), (HostStatus::Ack, 0));
+        assert_eq!(g.token(Pid::SplitStart { hub: 1, port: 2, xactpos: 0 }, 99, 1, &mut []), (HostStatus::Ack, 0));
+        assert_eq!(g.token(Pid::SplitComplete { hub: 1, port: 2, xactpos: 3, complete: true }, 99, 1, &mut []), (HostStatus::Ack, 0));
+        // A SETUP to a non-control endpoint stalls; a short SETUP packet stalls.
+        assert_eq!(g.token(Pid::Setup, 0, 1, &mut [0u8; 8]), (HostStatus::Stall, 0));
+        assert_eq!(g.token(Pid::Setup, 0, 0, &mut [0x80, 6, 0]), (HostStatus::Stall, 0));
+        // reset_device returns to address 0, unconfigured, echo cleared.
+        enumerated(&mut g);
+        let mut xy = *b"xy";
+        assert_eq!(g.token(Pid::Out(false), 5, 1, &mut xy), (HostStatus::Ack, 2));
+        g.reset_device();
+        assert_eq!((g.address(), g.is_configured(), g.echo_len()), (0, false, 0));
+        assert_eq!(g.token(Pid::Ping, 0, 1, &mut []), (HostStatus::Ack, 0));
+        assert_eq!(do_setup(&mut g, 0, setup_pkt(0x80, 6, 0x0100, 18)).0, HostStatus::Ack);
+    }
+}
+
 /// One queued RxFIFO status word (slave mode): endpoint/channel, byte count, packet status,
 /// data PID (device: bit 15 only, 0/1 as before; host: the 2-bit DPID field, DATA1 = 2).
 #[derive(Clone, Copy, Debug)]

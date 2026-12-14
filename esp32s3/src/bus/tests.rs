@@ -969,6 +969,43 @@ fn air_rx_base_write_does_not_rewind_a_running_list() {
     assert_eq!(bus.read32(first).unwrap() >> 30 & 1, 0, "descriptor 0 was not filled a second time");
 }
 
+/// A minimal ESP-NOW action frame (vendor category 0x7f, Espressif OUI), as in
+/// `esp_soc::wifi::tests::espnow_frame`.
+fn espnow_frame(body: &[u8]) -> Vec<u8> {
+    let mut f = vec![0xd0, 0x00, 0x00, 0x00];
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+    f.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+    f.extend_from_slice(&[0x10, 0x00]);
+    f.push(0x7f);
+    f.extend_from_slice(&[0x18, 0xfe, 0x34]);
+    f.extend_from_slice(body);
+    f
+}
+
+/// ESP-NOW peer delivery with no access point or virtual station attached
+/// (pure `esp_now_init` + receive): the host seam queues the frame and the
+/// tick lands it in the guest RX ring. Before the fix both halves failed on
+/// the S3: `receive_espnow_frame` fell through to the `SocBus` default error
+/// and the tick gate `link.on_air()` never opened without an AP/station.
+#[test]
+fn espnow_peer_frame_delivers_without_an_access_point() {
+    use esp_soc::SocBus as _;
+    let mut bus = SocBus::new(1024, 1024, [0; 6]);
+    let frame = espnow_frame(&[0x01, b'h', b'i']);
+    // Guest TX drains through the same seam the wasm `espnow_take` export reads.
+    bus.periph.wifi.link.station_tx(&frame, 0);
+    assert_eq!(bus.take_espnow_frames(), vec![frame.clone()], "guest ESP-NOW TX drains at the SocBus seam");
+    // Host RX: queue a peer frame, arm one RX descriptor, run one tick round.
+    bus.receive_espnow_frame(&frame).unwrap();
+    bus.periph.wifi.rx_next = FIRST_DESC & 0xfffff;
+    arm_rx_desc(&mut bus, FIRST_DESC, FIRST_DESC + 0x200, 0);
+    wifi_air_round(&mut bus);
+    assert_eq!(bus.periph.wifi.link.rx_frames(), 1, "peer frame landed in the guest RX ring");
+    assert_eq!(bus.read8_unpriced(FIRST_DESC + 0x200 + 48).unwrap_or(0), 0xd0, "frame after the 48-byte rx_ctrl header");
+    assert_eq!(bus.read8_unpriced(FIRST_DESC + 0x200 + 48 + 24).unwrap_or(0), 0x7f, "vendor category");
+}
+
 fn read_flush(bus: &mut SocBus, cycles: u32) {
     bus.tick_budget = MAX_TICK_DEFER;
     bus.irq_dirty = false;

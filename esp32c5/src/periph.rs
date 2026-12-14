@@ -44,6 +44,43 @@ pub const CLIC_END: u32 = 0x2080_1100;
 pub const CLINT_BASE: u32 = 0x2000_0000;
 pub const CLINT_END: u32 = 0x2001_0000;
 
+/// Boot-mode strapping (IDF v5.5.4): the five boot-select pads are MTMS/GPIO2,
+/// MTDI/GPIO3, GPIO27, GPIO28 and GPIO26 (`soc/esp32c5/register/soc/io_mux_reg.h:163,169,268-279`,
+/// each annotated "Strapping: Boot Mode select"). Their latched levels appear in
+/// `GPIO_STRAP_REG` at `DR_REG_GPIO_BASE + 0x0` = 0x6009_1000 (`gpio_reg.h:17`,
+/// `reg_base.h:63`), whose defined bits are bit1=MTMS, bit2=MTDI, bit3=GPIO27,
+/// bit4=GPIO28, bit5=GPIO7 (`gpio_reg.h:18-33`); GPIO26's level is in the mode
+/// field but has no strap-reg bit. The mode table itself is at
+/// `io_mux_reg.h:284-293`: `1XXXX` SPI boot, `01XXX` UART0/USB joint download,
+/// `00XX0` UART0/SDIO download, then diag/test/analog patterns. The mask ROM
+/// (`detect`/`main` in esp32c5_rev0_rom.elf) reads this register repeatedly and
+/// branches on bit4 (SPI_FAST_FLASH_BOOT), `(S & 30) == 4` (UART0_BOOT),
+/// `(S & 31) == 0` (USB_BOOT), `(S & 24) == 8` (DOWNLOAD(USB/UART0/SPI)),
+/// `(S & 30) == 2` (SPI_DOWNLOAD_BOOT) and `(S & 30) == 6` (assert) — the decode
+/// below mirrors those masks in that order.
+pub const GPIO_STRAP_REG: u32 = 0x6009_1000;
+/// (pad, GPIO_STRAPPING bit) pairs, `gpio_reg.h:24-30` (bit0 and bits15:6 invalid).
+pub const STRAP_PINS: [(u8, u32); 5] = [(2, 1), (3, 2), (27, 3), (28, 4), (7, 5)];
+/// The strap word latched from pad levels (`input` is the GPIO model's resolved
+/// pin levels): unbonded pads retain high in this model (esp-periph gpio reset
+/// input all-ones, floating pins resolve high), which is the `1XXXX` SPI-boot
+/// row of the `io_mux_reg.h:284-293` table.
+pub fn strap_word_from_levels(input: u64) -> u32 {
+    STRAP_PINS.iter().fold(0, |w, &(pin, bit)| w | (((input >> pin) & 1) as u32) << bit)
+}
+/// Boot mode decoded from a strap word, per the mask ROM's own branches above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode { SpiFlash, Uart0Download, UsbDownload, JointDownload, SpiDownload, Invalid }
+pub fn decode_boot_mode(strap: u32) -> BootMode {
+    if strap & 16 != 0 { BootMode::SpiFlash }
+    else if strap & 30 == 4 { BootMode::Uart0Download }
+    else if strap & 31 == 0 { BootMode::UsbDownload }
+    else if strap & 24 == 8 { BootMode::JointDownload }
+    else if strap & 30 == 2 { BootMode::SpiDownload }
+    else if strap & 30 == 6 { BootMode::Invalid }
+    else { BootMode::JointDownload }
+}
+
 /// Interrupt sources, numbered by the order of the `INTERRUPT_CORE0_*_MAP_REG` registers (which
 /// is also `soc/interrupts.h`'s order on this chip). Only the sources we can assert are listed.
 /// C5 numbering (IDF v5.5.4 soc/esp32c5/include/soc/interrupts.h): the C6 clone's FROM_CPU
@@ -111,10 +148,13 @@ impl IntMatrix {
     /// The status registers are read-only: a write to them lands in register RAM that
     /// `read` shadows.
     pub fn write(&mut self, off: u32, v: u32) {
-        // The routed value is a CPU interrupt number (external line 0..31, CLIC ID = line + 16);
-        // the routing write masks 6 bits (`RV_INT_MASK`, IDF v5.5.4
-        // components/hal/include/hal/interrupt_clic_ll.h:25,46). Line 0 is ETS_INVALID_INUM
-        // (soc/esp32c5/include/soc/soc.h:230), so `refresh_lines` drops it.
+        // The routed value is the CLIC interrupt ID itself: IDF's `intr_matrix_route`
+        // writes `intr_num + RV_EXTERNAL_INT_OFFSET` (16) into the map register (IDF
+        // v5.5.4 components/riscv/interrupt_clic.c:17, include/esp_private/
+        // interrupt_clic.h:41), masked to 6 bits (`RV_INT_MASK`, components/hal/
+        // include/hal/interrupt_clic_ll.h:25,46). External lines 0..31 therefore route
+        // as IDs 16..47; 0 (`ETS_INVALID_INUM`, soc/esp32c5/include/soc/soc.h:230) is
+        // unrouted, so `refresh_lines` drops IDs below 16.
         match off { off if off < src::COUNT as u32 * 4 => self.map[(off / 4) as usize] = v & 0x3f, _ => self.ram.write(off, v) }
     }
 }
@@ -819,7 +859,7 @@ impl Device for AnaCmpr {
 /// the LP core through its own LP_INT_* registers). All of it survives a CPU reset.
 /// LP_TIMER register offsets and bits: IDF v5.5.4
 /// components/soc/esp32c5/register/soc/lp_timer_reg.h (TAR0/1 at +0x00/+0x08 with EN in TARn_HI
-/// bit 31, UPDATE +0x10 bit 28, BUF0/1 at +0x14/+0x1c, INT_* at +0x28, LP_INT_* at +0x38; alarm
+/// bit 31, UPDATE +0x10 bit 27, BUF0/1 at +0x14/+0x1c, INT_* at +0x28, LP_INT_* at +0x38; alarm
 /// bit 31, overflow bit 30 on both sides), values 48 bits wide.
 pub struct LpSys {
     pub ram: RegRam,
@@ -852,7 +892,7 @@ impl LpSys {
             0xc08 => self.tar[1] as u32, 0xc0c => ((self.tar[1] >> 32) as u32 & 0xffff) | (u32::from(self.tar_en[1]) << 31),   // TAR1
             0xc14 => self.time_latch as u32, 0xc18 => (self.time_latch >> 32) as u32,   // LP_TIMER_MAIN_BUF0
             0xc1c => self.time_latch as u32, 0xc20 => (self.time_latch >> 32) as u32,   // LP_TIMER_MAIN_BUF1 (same latch)
-            0xc10 => self.ram.read(off) & !(1 << 28),                                   // MAIN_TIMER_UPDATE self-clears
+            0xc10 => self.ram.read(off) & !(1 << 27),                                   // MAIN_TIMER_UPDATE (bit 27) self-clears
             0xc28 => self.lp_timer_hp_raw, 0xc2c => self.lp_timer_hp_raw & self.ram.read(0xc30),   // INT_RAW / INT_ST
             0xc38 => self.lp_raw, 0xc3c => self.lp_timer_st(),                          // LP_INT_RAW / LP_INT_ST
             0xc34 | 0xc44 => 0,                                                         // INT_CLR / LP_INT_CLR are write-only
@@ -868,7 +908,7 @@ impl LpSys {
             0xc08 => self.tar[1] = (self.tar[1] & !0xffff_ffff) | v as u64,
             0xc04 => { self.tar[0] = (self.tar[0] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[0] = v & (1 << 31) != 0; }
             0xc0c => { self.tar[1] = (self.tar[1] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[1] = v & (1 << 31) != 0; }
-            0xc10 => { if v & (1 << 28) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); }
+            0xc10 => { if v & (1 << 27) != 0 { self.time_latch = self.slow_ticks; } self.ram.write(off, v); } // MAIN_TIMER_UPDATE is bit 27 (lp_timer_reg.h:80-86; bit 28 is REGDMA_WORK)
             0xc34 => self.lp_timer_hp_raw &= !v,
             0xc44 => self.lp_raw &= !v,
             0xc28 | 0xc38 => {}   // raw latches are hardware-set; INT_CLR clears them
@@ -1046,13 +1086,16 @@ impl Device for LpPeri {
 }
 
 /// The C5's SPI flash controller is the shared `SpiMem` plus a few status registers of its own:
-/// the ROM's `SPI_init` waits for the AXI FIFOs to report empty (AXI_ERR_ADDR, 0x170) before
-/// touching the flash.
+/// the ROM's `SPI_init` (esp32c5_rev0_rom.elf 0x40027b00) polls bit31 of
+/// `SPI_SMEM_AXI_ADDR_CTRL` (+0x178, spi_mem_c_reg.h:2205) — ALL_AXI_TRANS_AFIFO_EMPTY,
+/// header default 1 with the five AFIFO-empty bits at [30:26] (:2208-2256) — before
+/// touching the flash. (The C6 clone this was copied from reads these bits at +0x170;
+/// on the C5 +0x170 is SPI_MEM_AXI_ERR_ADDR, default 0, :2161.)
 pub struct SpiMemC5(pub SpiMem);
 impl Device for SpiMemC5 {
     fn read(&mut self, off: u32) -> u32 {
         match off {
-            0x170 => 0xfc00_0000,                  // ALL_AXI_TRANS_AFIFO_EMPTY and every AFIFO empty/idle bit
+            0x178 => 0xfc00_0000,                  // ALL_AXI_TRANS_AFIFO_EMPTY and every AFIFO empty/idle bit
             _ => Device::read(&mut self.0, off),
         }
     }
@@ -1423,7 +1466,7 @@ impl Peripherals {
             // :6142) — `LedcLayout::C5` decodes OUT_SEL at the C5's 9 bits so 256 is not
             // LEDC channel 0. 29 pins (soc_caps.h:209,228). See C5-DELTA.md.
             // One timer per group, WDT on INT bit 2 (soc_caps.h:509; timer_group_reg.h:483-489).
-            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
+            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
             efuse: efuse_c5(mac, 0, 1, 1, 0, 3),
             // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
             // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
@@ -1676,19 +1719,24 @@ impl Peripherals {
     pub fn etm_dispatch(&mut self) -> bool {
         let mut changed = false;
         let on = self.etm.any_enabled();
+        // C5 ids (IDF v5.5.4 soc_etm_source.h): TG{g}_EVT_CNT_CMP_TIMER0 at 47 + 2g
+        // (:55-58; the TIMER1 ids 48/50 exist in the header but the model of this chip has
+        // one timer per group — soc_caps.h TIMERS_PER_GROUP=1 — so t[1] stays drained),
+        // SYSTIMER cmp at 51 + c (:59-61), MCPWM0 TEZ 57 + t / TEP 60 + t / OP TEA
+        // 63 + oper / TEB 66 + oper (:65-76; TIMER_STOP 54..56 has no counter here).
         for g in 0..2 {
             let fires = std::mem::take(&mut self.timg[g].t[0].alarm_fires);
-            self.timg[g].t[1].alarm_fires = 0;   // timer 1 has no ETM event on this chip
-            if on { for _ in 0..fires { changed |= self.etm_fire((48 + g) as u16); } }
+            self.timg[g].t[1].alarm_fires = 0;   // timer 1 not modelled on this chip (see above)
+            if on { for _ in 0..fires { changed |= self.etm_fire((47 + 2 * g) as u16); } }
         }
         let sys = std::mem::take(&mut self.systimer.etm_fires);
-        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((50 + c) as u16); } } }
+        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((51 + c) as u16); } } }
         let mp = std::mem::take(&mut self.mcpwm.etm_fires);
         if on {
             for t in 0..3 {
-                for _ in 0..mp[t] { changed |= self.etm_fire((61 + t) as u16); }
-                for _ in 0..mp[3 + t] { changed |= self.etm_fire((64 + t) as u16); }
-                for oper in 0..3 { for cmp in 0..2 { for _ in 0..mp[6 + oper * 2 + cmp] { changed |= self.etm_fire((67 + oper + 3 * cmp) as u16); } } }
+                for _ in 0..mp[t] { changed |= self.etm_fire((57 + t) as u16); }
+                for _ in 0..mp[3 + t] { changed |= self.etm_fire((60 + t) as u16); }
+                for oper in 0..3 { for cmp in 0..2 { for _ in 0..mp[6 + oper * 2 + cmp] { changed |= self.etm_fire((63 + oper + 3 * cmp) as u16); } } }
             }
         }
         // Analog-comparator zero crosses: ZERO_DET_POS0 = 25 / NEG0 = 26
@@ -1735,9 +1783,12 @@ impl Peripherals {
     }
 
     /// Refresh the interrupt matrix and present the asserted sources to the CLIC through
-    /// it; returns true if any source changed. Each source's map value is its external
-    /// line (0 = unrouted, `ETS_INVALID_INUM` soc.h:230); the CLIC ID is line + 16
-    /// (`CLIC_EXT_INTR_NUM_OFFSET`, clic_reg.h:14; lines 1..31 → IDs 17..47).
+    /// it; returns true if any source changed. Each source's map value is the CLIC ID
+    /// it routes to (IDF's `intr_matrix_route` stores external line + 16, interrupt_clic.c:17;
+    /// 0 = unrouted, `ETS_INVALID_INUM` soc.h:230), so external routes present at IDs
+    /// 16..47 exactly as stored — adding the offset again (the C6-clone line semantics)
+    /// shifted every routed source to a disabled ID and the FreeRTOS yield interrupt
+    /// never fired, parking `start_cpu0_default` after `esp_startup_start_app` returned.
     pub fn refresh_lines(&mut self) -> bool {
         let st = self.source_status();
         let mut input = 0u64;
@@ -1746,8 +1797,8 @@ impl Peripherals {
             while bits != 0 {
                 let s = w * 32 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if let Some(&line) = self.intmtx.map.get(s) {
-                    if (1..32).contains(&line) { input |= 1u64 << (16 + line); }
+                if let Some(&id) = self.intmtx.map.get(s) {
+                    if (16..48).contains(&id) { input |= 1u64 << id; }
                 }
             }
         }
@@ -1815,19 +1866,27 @@ mod intmtx_status_tests {
     #[test]
     fn refresh_lines_publishes_the_asserted_source_to_the_status_registers() {
         let mut p = Peripherals::new([0; 6]);
-        p.intmtx.map[src::FROM_CPU0] = 1;
+        // The map register holds the CLIC ID (external line 1 -> ID 17, interrupt_clic.c:17).
+        p.intmtx.map[src::FROM_CPU0] = 17;
         assert_eq!(p.read32(0x6001_0150), 0);
 
         p.write32(0x600c_5090, 1); // INTPRI_CPU_INTR_FROM_CPU_0
         assert!(p.refresh_lines());
         assert_eq!(p.read32(0x6001_0150), 1 << src::FROM_CPU0);
-        // CLIC ID = line 1 + 16 (clic_reg.h:14): the input bit, not a PLIC level bit.
+        // The stored ID is the input bit, not a PLIC level bit.
         assert_eq!(p.clic.input, 1u64 << 17);
         assert!(!p.refresh_lines());
 
         p.write32(0x600c_5090, 0);
         assert!(p.refresh_lines());
         assert_eq!(p.read32(0x6001_0150), 0);
+        assert_eq!(p.clic.input, 0);
+
+        // A map value below the external ID range is unrouted (0 is ETS_INVALID_INUM):
+        // the old line semantics presented it at ID 17 and double-shifted real routes.
+        p.intmtx.map[src::FROM_CPU0] = 1;
+        p.write32(0x600c_5090, 1);
+        assert!(p.refresh_lines());
         assert_eq!(p.clic.input, 0);
     }
 }
@@ -1923,11 +1982,34 @@ mod etm_tests {
     }
 
     #[test]
+    fn strap_decode_matches_the_mask_rom_branches() {
+        // Default (unbonded) pads resolve high -> strap bits 1..5 set -> SPI boot
+        // (io_mux_reg.h:287 `1XXXX`), and Peripherals::new seeds exactly that word.
+        let all_high = (1u64 << 29) - 1;
+        assert_eq!(strap_word_from_levels(all_high), 0x3e);
+        assert_eq!(decode_boot_mode(strap_word_from_levels(all_high)), BootMode::SpiFlash);
+        assert_eq!(Peripherals::new([0; 6]).gpio.strap, 0x3e, "seeded strap word");
+        // ROM branch masks (esp32c5_rev0 main): bit4 SPI, (S&30)==4 UART0,
+        // (S&31)==0 USB, (S&24)==8 joint DOWNLOAD, (S&30)==2 SPI download, ==6 assert.
+        assert_eq!(decode_boot_mode(0x10), BootMode::SpiFlash);
+        assert_eq!(decode_boot_mode(0x04), BootMode::Uart0Download);
+        assert_eq!(decode_boot_mode(0x00), BootMode::UsbDownload);
+        assert_eq!(decode_boot_mode(0x08), BootMode::JointDownload);
+        assert_eq!(decode_boot_mode(0x02), BootMode::SpiDownload);
+        assert_eq!(decode_boot_mode(0x06), BootMode::Invalid);
+        // Pad-level seam: pulling GPIO28 (bit4) and GPIO27/GPIO3/GPIO2 low latches
+        // the all-zero word the ROM reports as `boot:0x0 (USB_BOOT)`.
+        let usb = all_high & !((1u64 << 28) | (1u64 << 27) | (1u64 << 3) | (1u64 << 2));
+        assert_eq!(strap_word_from_levels(usb) & 0x1e, 0);
+        assert_eq!(decode_boot_mode(strap_word_from_levels(usb)), BootMode::UsbDownload);
+    }
+
+    #[test]
     fn gptimer_alarm_toggles_gpio_exact_count() {
         let mut p = Peripherals::new([0; 6]);
         alarm_timer(&mut p);
         bind_gpio_task(&mut p, 1);
-        wire(&mut p, 0, 48, 17, true);                       // TG0 alarm -> GPIO toggle ch0
+        wire(&mut p, 0, 47, 17, true);                       // TG0_EVT_CNT_CMP_TIMER0=47 -> GPIO_TASK_CH0_TOGGLE=17
         // APB stays 80 MHz at the 240 MHz point (÷3), so the same 350 steps take ×3/2 cycles.
         p.tick(24_000 * 3 + 12_000);                          // 350 steps: alarms at 100/200/300
         assert!(p.etm_dispatch());
@@ -1938,11 +2020,30 @@ mod etm_tests {
     }
 
     #[test]
-    fn disabled_channel_does_not_fire() {
+    fn tg0_alarm_fires_idf_event_47_not_48() {
+        // IDF v5.5.4 soc_etm_source.h:55-56: TG0_EVT_CNT_CMP_TIMER0 = 47, TIMER1 = 48
+        // (timer 1 is not modelled on this chip, soc_caps.h TIMERS_PER_GROUP=1), so a
+        // TG0 T0 alarm must drive event 47 channels only — wiring 48 (the C6 TIMER0 id)
+        // must stay dead. Pins the header numbering end-to-end through dispatch.
         let mut p = Peripherals::new([0; 6]);
         alarm_timer(&mut p);
         bind_gpio_task(&mut p, 1);
         wire(&mut p, 0, 48, 17, true);
+        p.tick(24_000 * 3 + 12_000);                          // 350 steps: alarms at 100/200/300
+        p.etm_dispatch();
+        assert_eq!(p.read32(GPIO + 0x04) & 2, 0, "event 48 is TG0 TIMER1 here; TG0 T0 alarms must not fire it");
+        wire(&mut p, 0, 47, 17, true);
+        p.tick(24_000);                                      // one more alarm
+        p.etm_dispatch();
+        assert_eq!(p.read32(GPIO + 0x04) & 2, 2, "event 47 is TG0_EVT_CNT_CMP_TIMER0 (soc_etm_source.h:55)");
+    }
+
+    #[test]
+    fn disabled_channel_does_not_fire() {
+        let mut p = Peripherals::new([0; 6]);
+        alarm_timer(&mut p);
+        bind_gpio_task(&mut p, 1);
+        wire(&mut p, 0, 47, 17, true);
         p.write32(ETM + 0x08, 1);                            // CH_ENA_AD0_CLR ch0
         p.tick(32_000);
         p.etm_dispatch();
@@ -1956,7 +2057,7 @@ mod etm_tests {
         p.write32(TIMG0 + 0x18, 0);
         p.write32(TIMG0 + 0x20, 0);
         p.write32(GPIO + 0xf60, 0x80);                       // event ch0 <- pin 0, enabled
-        wire(&mut p, 0, 1, 96, true);                        // rise ch0 -> TG0 capture
+        wire(&mut p, 0, 1, 85, true);                        // GPIO rise ch0=1 -> TG0_TASK_CNT_CAP_TIMER0=85
         p.tick(24_000 * 5);                                  // 500 counter steps (APB 80 MHz at ÷3)
         assert!(p.gpio.set_input(0, false));
         assert!(p.gpio.set_input(0, true));
@@ -1970,7 +2071,7 @@ mod etm_tests {
     fn systimer_compare_sets_gpio() {
         let mut p = Peripherals::new([0; 6]);
         bind_gpio_task(&mut p, 2);
-        wire(&mut p, 0, 50, 1, true);                        // SYSTIMER cmp0 -> GPIO set ch0
+        wire(&mut p, 0, 51, 1, true);                        // SYSTIMER_EVT_CNT_CMP0=51 -> GPIO_TASK_CH0_SET=1
         p.write32(SYSTIMER, (1 << 30) | (1 << 24));
         p.write32(SYSTIMER + 0x20, 1600);
         p.write32(SYSTIMER + 0x34, 0);
@@ -1989,7 +2090,7 @@ mod etm_tests {
         Device::write(&mut p.mcpwm, 0, 15);
         Device::write(&mut p.mcpwm, 4, (99 << 8) | 9);
         Device::write(&mut p.mcpwm, 8, 2 | (1 << 3));
-        wire(&mut p, 0, 61, 92, true);                       // MCPWM TEZ t0 -> TG0 stop
+        wire(&mut p, 0, 57, 83, true);                       // MCPWM0_EVT_TIMER0_TEZ=57 -> TG0_TASK_CNT_STOP_TIMER0=83
         Device::tick(&mut p.mcpwm, 16_000);                  // one wrap
         assert_ne!(p.timg[0].t[0].config & (1 << 31), 0, "still running before dispatch");
         p.etm_dispatch();
@@ -1999,9 +2100,9 @@ mod etm_tests {
     #[test]
     fn unmodelled_enabled_channel_is_flagged() {
         let mut p = Peripherals::new([0; 6]);
-        wire(&mut p, 5, 25, 17, true);                       // LEDC duty-end event: unmodelled
+        wire(&mut p, 5, 27, 17, true);                       // LEDC_EVT_DUTY_CHNG_END_CH0=27 (C5): unmodelled
         assert_eq!(p.etm.warned >> 5 & 1, 1);
-        wire(&mut p, 6, 48, 17, true);                       // modelled pair stays quiet
+        wire(&mut p, 6, 47, 17, true);                       // modelled pair (TG0 alarm 47) stays quiet
         assert_eq!(p.etm.warned >> 6 & 1, 0);
     }
 }

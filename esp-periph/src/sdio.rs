@@ -59,6 +59,19 @@
 //! SDIO-slave chapter: ch. 34 is the SD/MMC host, SLC/SLC0/SLCHOST/HINF score 0, and the only
 //! "SDIO slave" hits (3) are the host's clock-phase sampling advice in that chapter. Nothing
 //! here changes the unblock condition above.
+//!
+//! Rechecked 2026-12-14, still blocked, no new source: the ESP32-S3 TRM
+//! re-fetched from documentation.espressif.com is still Version 1.8,
+//! 1531pp (sha256 4484bf8a69035ec42a731c58c64ada6fbd1f1618c5559409f134d9ea083f444f);
+//! word-`SLC` and `SLCHOST` score 0 (the 10 substring `slc` hits are PIE
+//! `EE.SLC*` instructions, pp53-124), TOKEN registers are USB-only, and the
+//! "SDIO slave" hits remain the SDHOST chapter's clock-phase/clkdiv advice
+//! (ch.34, pp1280/1309) — no slave register catalog. IDF master is unchanged
+//! (2ef4b3a9efb42740056f535aa2ff3312f8434c38): soc/esp32s3/register/soc
+//! lists 77 files with hinf_reg.h/host_reg.h only, raw sdio_slc_reg.h,
+//! sdio_slc_struct.h, sdio_slc_host_reg.h and hal/esp32s3 sdio_slave_ll.h
+//! all 404, soc_caps.h still has no SDIO_SLAVE, and reg_base.h still gives
+//! only the bases (HINF :19, SLCHOST :26, SLC :29).
 use emu_core::Fault;
 use crate::sdmmc::{SdCmdError, SdDataError, SdResponse};
 use crate::{Device, RegRam, WriteEffect};

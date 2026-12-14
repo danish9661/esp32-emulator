@@ -10,8 +10,8 @@ fn alarm(bus: &mut SocBus) {
     s.target[0] = 10;
     s.armed[0] = true;
     s.int_ena = 1;
-    bus.periph.intmtx.map[src::SYSTIMER_T0] = 3;
-    // CLIC ID 19 (line 3 + 16): priority 1 and IE (clic_reg.h:74-110,160-166).
+    bus.periph.intmtx.map[src::SYSTIMER_T0] = 19; // CLIC ID 19 (line 3 + 16)
+    // CLIC ID 19: priority 1 and IE (clic_reg.h:74-110,160-166).
     bus.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
 }
 

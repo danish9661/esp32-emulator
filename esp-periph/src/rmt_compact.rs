@@ -22,6 +22,13 @@ impl RmtCompact {
             ram: RegRam::new(),
         }
     }
+    /// As `new`, with the chip's APB clock (see `Rmt::new_with_clock`).
+    pub fn new_with_clock(cpu_hz: u64, apb_hz: u64) -> Self {
+        RmtCompact {
+            rmt: Rmt::new_with_clock(cpu_hz, apb_hz),
+            ram: RegRam::new(),
+        }
+    }
     /// Feed routed-pin levels per RX channel (index 0 = hardware channel 2). The C3/C6 buses
     /// do not call this yet, so compact RX stays register-level there (see crate report).
     pub fn set_rx_levels(&mut self, levels: [Option<bool>; 4]) {

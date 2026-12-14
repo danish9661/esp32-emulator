@@ -36,6 +36,22 @@ pub const MMU_ENTRIES: usize = 512;
 pub const MMU_INVALID: u32 = 1 << 14;
 pub const MMU_SPIRAM: u32 = 1 << 15;
 pub const PAGE: u32 = 0x1_0000;
+/// The PSRAM array size a request sizes to, so the backing never falls short of
+/// what the guest reads from MR2: ESP-IDF sizes octal PSRAM from MR2's density
+/// alone (IDF v5.5.4 components/esp_psram/esp32s3/esp_psram_impl_octal.c:371-375),
+/// whose codes exist only for 4/8/16/32/64 MiB (APS6408L-OBMx Table 12;
+/// `esp_periph::opi_psram_density`). A nonzero request with no code — the old
+/// 2 MiB machine/front-end default, for which no octal chip exists — rounds up
+/// to the smallest coded chip; leaving MR2 at its reset density of 3 (8 MiB)
+/// over a 2 MiB array made the guest map 8 MiB and fault StoreProhibited on
+/// the first heap write past physical page 32. Zero stays absent (the SPI1
+/// engine then answers mode-register reads with 0xff and the guest's
+/// connected-check fails cleanly), and a request above the largest code keeps
+/// its size (MR2 then understates it, as before).
+pub(crate) fn coherent_psram_size(bytes: usize) -> usize {
+    if bytes == 0 { return 0; }
+    [4usize, 8, 16, 32, 64].iter().map(|mb| mb << 20).find(|&s| bytes <= s).unwrap_or(bytes)
+}
 const _: () = {
     // EX173: a generated access derives its alignment from `addr - entry.lo`, so every mapping
     // this bus can build must start at least 16-byte aligned (the widest access is a PIE vector).
@@ -216,6 +232,7 @@ impl SocBus {
 
     pub fn new(flash_size: usize, psram_size: usize, mac: [u8; 6]) -> Self { Self::with_sizes(flash_size, psram_size, mac) }
     pub fn with_sizes(flash_size: usize, psram_size: usize, mac: [u8; 6]) -> Self {
+        let psram_size = coherent_psram_size(psram_size);
         let bus_uninit = SocBus {
             ble: Default::default(),
             sram: vec![0; SRAM_SIZE], irom: vec![0; (IROM_MASK_HIGH - IROM_MASK_LOW) as usize], drom: vec![0; (DROM_MASK_HIGH - DROM_MASK_LOW) as usize],

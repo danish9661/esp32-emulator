@@ -801,6 +801,12 @@ impl S31Bus {
             self.radio154_push(frame);
         }
     }
+    /// Plug a downstream device function on the DWC2 host port (`Dwc2::set_host_peer`),
+    /// mirroring the S3 bus's inherent seam: the S31 wrapper's tick already ticks the
+    /// DWC2 unconditionally and runs its pending work, so installing the peer is enough.
+    pub fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) {
+        self.usb_otg.set_host_peer(peer, speed);
+    }
     /// Let the DWC2 move what its DMA owes, against internal SRAM and LP RAM.
     pub(crate) fn run_usb_otg(&mut self) {
         let mut dma = UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver };

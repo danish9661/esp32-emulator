@@ -24,6 +24,12 @@ pub const ETM_CHANNELS: usize = 50;
 pub enum EtmLayout {
     /// ESP32-C6 (and H2, whose soc_etm_source.h is identical): 50 channels, no status registers.
     C6,
+    /// ESP32-C5 (IDF v5.5.4): 50 channels, 8-bit id fields, and — unlike the C6 — P4-style
+    /// trigger-status words: EVT_ST0..4 at +0x1a8, TASK_ST0..4 at +0x1d0, CLK_EN at +0x1f8,
+    /// DATE at +0x1fc = 36770433 (soc_etm_reg.h:2297/4525/6843/6856-6857). Its
+    /// soc_etm_source.h numbering differs from the C6 in every non-GPIO block (see the
+    /// decode arms below), so it must not reuse the C6 layout.
+    C5,
     /// ESP32-P4: 50 channels, per-id trigger status registers, two MCPWM groups, both timers
     /// of each timer group carry ETM ids.
     P4,
@@ -77,6 +83,9 @@ pub enum EtmEvent {
     AdcDone(u8),
     /// SARADC start (S31 only): a TRIGGER_START write for the unit.
     AdcStart(u8),
+    /// C5 analog-comparator zero-detector crosses (GPIO_EVT_ZERO_DET_POS0/NEG0, comparator 0).
+    AnaCmprPos(u8),
+    AnaCmprNeg(u8),
 }
 
 /// A modelled ETM task id, decoded for one chip (`soc_etm_source.h`, IDF v5.5.4).
@@ -160,9 +169,9 @@ pub struct Etm {
 }
 impl Etm {
     pub fn new(layout: EtmLayout) -> Self {
-        // SOC_ETM_DATE defaults: 35664018 (esp32c6 soc_etm_reg.h), 36712497 (esp32p4 hw_ver3),
-        // 38801984 (esp32s31 soc_etm_reg.h:16453).
-        let date = match layout { EtmLayout::C6 => 35_664_018, EtmLayout::P4 => 36_712_497, EtmLayout::S31 => 38_801_984 };
+        // SOC_ETM_DATE defaults: 35664018 (esp32c6 soc_etm_reg.h), 36770433 (esp32c5
+        // soc_etm_reg.h:6857), 36712497 (esp32p4 hw_ver3), 38801984 (esp32s31 soc_etm_reg.h:16453).
+        let date = match layout { EtmLayout::C6 => 35_664_018, EtmLayout::C5 => 36_770_433, EtmLayout::P4 => 36_712_497, EtmLayout::S31 => 38_801_984 };
         Etm { layout, evt: [0; ETM_CHANNELS], task: [0; ETM_CHANNELS], ena: 0, evt_st: [0; 16], task_st: [0; 16], warned: 0, date, ram: RegRam::new(), dbg: false }
     }
     pub fn reset(&mut self) { *self = Self::new(self.layout); }
@@ -188,6 +197,22 @@ impl Etm {
                     64..=66 => Some(EtmEvent::McpwmTep { group: 0, timer: (id - 64) as u8 }),
                     67..=69 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 67) as u8, cmp: 0 }),
                     70..=72 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 70) as u8, cmp: 1 }),
+                    _ => None,
+                },
+                EtmLayout::C5 => match id {
+                    // GPIO_EVT_ZERO_DET_POS0/NEG0 (soc_etm_source.h:33-34).
+                    25 => Some(EtmEvent::AnaCmprPos(0)),
+                    26 => Some(EtmEvent::AnaCmprNeg(0)),
+                    // TG{g}_EVT_CNT_CMP_TIMER{t} at 47 + 2g + t (:55-58), SYSTIMER cmp at
+                    // 51..53 (:59-61), MCPWM0 TEZ 57..59 / TEP 60..62 / OP TEA 63..65 /
+                    // TEB 66..68 (:65-76). The one-shot TIMER_STOP events (54..56) stay
+                    // undecoded: the shared up-counting MCPWM model has no stop counter.
+                    47..=50 => Some(EtmEvent::GptimerAlarm { group: ((id - 47) / 2) as u8, timer: ((id - 47) % 2) as u8 }),
+                    51..=53 => Some(EtmEvent::SystimerCmp((id - 51) as u8)),
+                    57..=59 => Some(EtmEvent::McpwmTez { group: 0, timer: (id - 57) as u8 }),
+                    60..=62 => Some(EtmEvent::McpwmTep { group: 0, timer: (id - 60) as u8 }),
+                    63..=65 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 63) as u8, cmp: 0 }),
+                    66..=68 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 66) as u8, cmp: 1 }),
                     _ => None,
                 },
                 EtmLayout::P4 => match id {
@@ -316,6 +341,36 @@ impl Etm {
                     // there does not run a transfer in this emulator.
                     159..=161 => Some(EtmTask::GdmaInStart((id - 159) as u8)),
                     162..=164 => Some(EtmTask::GdmaOutStart((id - 162) as u8)),
+                    _ => None,
+                },
+                EtmLayout::C5 => match id {
+                    // TG{g}_TASK_CNT_{START,ALARM_START,STOP,RELOAD,CAP}_TIMER{t} at
+                    // 81 + 10g + 5t (soc_etm_source.h task block; TG0 T0 at 81..85).
+                    81..=100 => {
+                        let r = id - 81;
+                        let (group, timer) = ((r / 10) as u8, ((r % 10) / 5) as u8);
+                        Some(match r % 5 {
+                            0 => EtmTask::GptimerStart { group, timer },
+                            1 => EtmTask::GptimerEnAlarm { group, timer },
+                            2 => EtmTask::GptimerStop { group, timer },
+                            3 => EtmTask::GptimerReload { group, timer },
+                            _ => EtmTask::GptimerCapture { group, timer },
+                        })
+                    }
+                    // MCPWM0_TASK_CMPR{o}_{A,B}_UP (101 + o / 104 + o), TIMER{t}_SYN
+                    // (108 + t), TIMER{t}_PERIOD_UP (111 + t); GEN_STOP (107) unmodelled.
+                    101..=103 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 101) as u8, cmp: 0 }),
+                    104..=106 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 104) as u8, cmp: 1 }),
+                    108..=110 => Some(EtmTask::McpwmSync { group: 0, timer: (id - 108) as u8 }),
+                    111..=113 => Some(EtmTask::McpwmPeriodUp { group: 0, timer: (id - 111) as u8 }),
+                    // ADC_TASK_{SAMPLE0,SAMPLE1,START0,STOP0} (123..126).
+                    123 => Some(EtmTask::AdcSample(0)),
+                    124 => Some(EtmTask::AdcSample(1)),
+                    125 => Some(EtmTask::AdcStart(0)),
+                    126 => Some(EtmTask::AdcStop(0)),
+                    // GDMA_TASK_{IN,OUT}_START_CH{c} (143..148).
+                    143..=145 => Some(EtmTask::GdmaInStart((id - 143) as u8)),
+                    146..=148 => Some(EtmTask::GdmaOutStart((id - 146) as u8)),
                     _ => None,
                 },
                 EtmLayout::P4 => match id {
@@ -488,6 +543,16 @@ impl Device for Etm {
                 0x224 => self.date,
                 _ => self.ram.read(off),
             },
+            _ if self.layout == EtmLayout::C5 => match off {
+                // EVT_ST0..4 at +0x1a8 (5 words, CLR interleaved), TASK_ST0..4 at +0x1d0
+                // (soc_etm_reg.h:2297/4525), CLK_EN +0x1f8 falls to storage, DATE +0x1fc.
+                0x1a8..=0x1f7 => {
+                    let r = off - 0x1a8;
+                    if r % 8 == 4 { 0 } else if r < 0x28 { self.evt_st[(r / 8) as usize] } else { self.task_st[((r - 0x28) / 8) as usize] }
+                }
+                0x1fc => self.date,
+                _ => self.ram.read(off),
+            },
             _ if self.layout == EtmLayout::S31 => match off {
                 // EVT_ST0..12 at +0x1a8 (13 words, CLR interleaved), TASK_ST0..11 at
                 // +0x210 (12 words), CLK_EN +0x270 falls to storage, DATE +0x274.
@@ -523,11 +588,16 @@ impl Device for Etm {
                 let r = off - 0x1a8;
                 if r < 0x40 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x40) / 8) as usize] &= !v; }
             }
+            _ if self.layout == EtmLayout::C5 && (0x1a8..=0x1f7).contains(&off) && (off - 0x1a8) % 8 == 4 => {
+                let r = off - 0x1a8;
+                if r < 0x28 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x28) / 8) as usize] &= !v; }
+            }
             _ if self.layout == EtmLayout::S31 && (0x1a8..=0x26f).contains(&off) && (off - 0x1a8) % 8 == 4 => {
                 let r = off - 0x1a8;
                 if r < 0x68 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x68) / 8) as usize] &= !v; }
             }
             0x1ac if self.layout == EtmLayout::C6 => self.date = v & 0x0fff_ffff,
+            0x1fc if self.layout == EtmLayout::C5 => self.date = v & 0x0fff_ffff,
             0x224 if self.layout == EtmLayout::P4 => self.date = v & 0x0fff_ffff,
             0x274 if self.layout == EtmLayout::S31 => self.date = v & 0x0fff_ffff,
             _ => { self.ram.write(off, v); }
@@ -608,6 +678,53 @@ mod tests {
         assert_eq!(p4.decode_event(25), None);
         assert_eq!(p4.decode_event(63), Some(EtmEvent::McpwmTez { group: 0, timer: 0 }));
         assert_eq!(p4.decode_event(99), Some(EtmEvent::McpwmTez { group: 1, timer: 0 }));
+    }
+
+    #[test]
+    fn c5_ids_status_and_date_match_headers() {
+        // IDF v5.5.4 esp32c5 soc_etm_source.h: ZERO_DET 25/26 (:33-34), TG alarms 47..50
+        // (:55-58), systimer 51..53 (:59-61), MCPWM0 TEZ 57 / TEP 60 / OP0 TEA 63 / TEB 66;
+        // tasks TG0 T0 start/stop/cap 81/83/85, MCPWM cmpr/sync/period 101/108/111,
+        // ADC 123..126, GDMA starts 143/146.
+        let mut e = Etm::new(EtmLayout::C5);
+        assert_eq!(e.decode_event(25), Some(EtmEvent::AnaCmprPos(0)));
+        assert_eq!(e.decode_event(26), Some(EtmEvent::AnaCmprNeg(0)));
+        assert_eq!(e.decode_event(47), Some(EtmEvent::GptimerAlarm { group: 0, timer: 0 }));
+        assert_eq!(e.decode_event(48), Some(EtmEvent::GptimerAlarm { group: 0, timer: 1 }));
+        assert_eq!(e.decode_event(49), Some(EtmEvent::GptimerAlarm { group: 1, timer: 0 }));
+        assert_eq!(e.decode_event(50), Some(EtmEvent::GptimerAlarm { group: 1, timer: 1 }));
+        assert_eq!(e.decode_event(51), Some(EtmEvent::SystimerCmp(0)));
+        assert_eq!(e.decode_event(53), Some(EtmEvent::SystimerCmp(2)));
+        assert_eq!(e.decode_event(54), None, "MCPWM TIMER_STOP has no counter in the shared up-counting model");
+        assert_eq!(e.decode_event(57), Some(EtmEvent::McpwmTez { group: 0, timer: 0 }));
+        assert_eq!(e.decode_event(60), Some(EtmEvent::McpwmTep { group: 0, timer: 0 }));
+        assert_eq!(e.decode_event(63), Some(EtmEvent::McpwmCmp { group: 0, oper: 0, cmp: 0 }));
+        assert_eq!(e.decode_event(66), Some(EtmEvent::McpwmCmp { group: 0, oper: 0, cmp: 1 }));
+        assert_eq!(e.decode_task(81), Some(EtmTask::GptimerStart { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(83), Some(EtmTask::GptimerStop { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(85), Some(EtmTask::GptimerCapture { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(86), Some(EtmTask::GptimerStart { group: 0, timer: 1 }));
+        assert_eq!(e.decode_task(91), Some(EtmTask::GptimerStart { group: 1, timer: 0 }));
+        assert_eq!(e.decode_task(100), Some(EtmTask::GptimerCapture { group: 1, timer: 1 }));
+        assert_eq!(e.decode_task(101), Some(EtmTask::McpwmCmprUp { group: 0, oper: 0, cmp: 0 }));
+        assert_eq!(e.decode_task(107), None, "MCPWM GEN_STOP stays unmodelled");
+        assert_eq!(e.decode_task(108), Some(EtmTask::McpwmSync { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(111), Some(EtmTask::McpwmPeriodUp { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(123), Some(EtmTask::AdcSample(0)));
+        assert_eq!(e.decode_task(125), Some(EtmTask::AdcStart(0)));
+        assert_eq!(e.decode_task(143), Some(EtmTask::GdmaInStart(0)));
+        assert_eq!(e.decode_task(146), Some(EtmTask::GdmaOutStart(0)));
+        // Status words + DATE (soc_etm_reg.h: EVT_ST0 +0x1a8, TASK_ST0 +0x1d0, DATE +0x1fc
+        // default 36770433 :6857): evt 47 in EVT_ST1 bit 15, task 85 in TASK_ST2 bit 21.
+        assert_eq!(e.read(0x1fc), 36_770_433);
+        wire(&mut e, 1, 47, 85);
+        let _ = e.take_tasks(47);
+        assert_eq!(e.read(0x1b0) & (1 << 15), 1 << 15, "evt 47 in EVT_ST1");
+        assert_eq!(e.read(0x1e0) & (1 << 21), 1 << 21, "task 85 in TASK_ST2");
+        e.write(0x1b4, 1 << 15);
+        assert_eq!(e.read(0x1b0), 0);
+        e.write(0x1e4, 1 << 21);
+        assert_eq!(e.read(0x1e0), 0);
     }
 
     #[test]

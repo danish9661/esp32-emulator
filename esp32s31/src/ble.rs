@@ -63,6 +63,23 @@
 //! directory (its `*_bt.c` files are IPMI block transfer) and no ESP
 //! machine model.
 //!
+//! Rechecked 2026-12-14, still blocked, no new source: the S31 TRM fetched
+//! again is bit-identical to the audit above (Pre-release v0.2,
+//! 2026-11-18, 1332pp, sha256
+//! 87cc211d102691e054ceb091b06d437e4d09b913b83761402992deafcaf016a9); its
+//! chapter list still ends at ch.59 Analog Voltage Comparator with no
+//! Bluetooth/BLE/Wi-Fi/802.15.4 chapter (`802.15.4` 0 hits — the 10 `15.4`
+//! hits are section 15.4 HMAC; `radio`/`wireless`/`modem` 0; the 7 word-`HCI`
+//! hits are still the UHCI UART packet encoding, pp765-837; `bluetooth`
+//! extracts to the trademark line only, p1332, in this extraction). IDF
+//! master is unchanged (2ef4b3a9efb42740056f535aa2ff3312f8434c38):
+//! soc/esp32s31/register/soc still lists 201 files with no BT/BLE MAC or
+//! baseband header (only `emac_mac_struct.h`), hal/esp32s31/include/hal
+//! lists 15 files with only the modem_syscon/lpcon/etm `_ll.h` helpers,
+//! soc/esp32s31/include/modem still holds the same 8 files and its
+//! reg_base.h (25 lines) still defines no BT/BLE window, and raw bt_ll.h /
+//! ble_ll.h / bt_reg.h / ble_reg.h at the hal/soc paths all 404.
+//!
 //! Nor is the S31 guest transport the C6's NimBLE shape to copy. S31's
 //! `components/bt/controller/esp32s31/bt.c` (369 lines at the pin) is a
 //! BTDM port: `esp_bt_controller_init` runs `btdm_osal_elem_mempool_init`

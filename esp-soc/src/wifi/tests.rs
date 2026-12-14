@@ -2337,6 +2337,7 @@ fn espnow_peer_frame_is_delivered_on_the_guest_receive_path() {
     let mut link = StationLink::default();
     assert!(link.receive_espnow_frame(&frame[..23]).is_err(), "shorter than a MAC header");
     link.receive_espnow_frame(&frame).unwrap();
+    assert!(link.on_air(), "a queued ESP-NOW frame puts the link on the air (peer-only receive, no AP/station)");
     assert!(!link.nothing_due(1_000_000), "a queued ESP-NOW frame is due at once");
     assert_eq!(link.next_rx(1_000_000, false), Some(frame));
     assert!(link.next_rx(1_000_400, false).is_none(), "delivered once, in order");

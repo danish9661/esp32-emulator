@@ -8,8 +8,8 @@ const RECV_PKT: u32 = 1 << 2;
 
 fn queued_packet() -> esp32c5::Machine {
     let mut m = esp32c5::machine([0; 6], 1024);
-    m.bus.periph.intmtx.map[src::USB_SERIAL_JTAG] = 3;
-    // CLIC ID 19 (line 3 + 16): CTL priority 1 (byte bits 7:5) and IE
+    m.bus.periph.intmtx.map[src::USB_SERIAL_JTAG] = 19; // CLIC ID 19 (line 3 + 16)
+    // CLIC ID 19: CTL priority 1 (byte bits 7:5) and IE
     // (IDF v5.5.4 soc/esp32c5/include/soc/clic_reg.h:74-110,160-166).
     m.bus.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
     // IDF v5.5.4 components/soc/esp32c5/register/soc/usb_serial_jtag_reg.h:

@@ -283,6 +283,20 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// model to reuse. Generating FIFO words now would invent (d) and (e), so
 /// TRANS stays accepted-but-inert and PDMA_EMPTY never raises, until a TRM
 /// DAC chapter or an ll helper sources the depth and the EMPTY level.
+///
+/// Rechecked 2026-12-14, still blocked, no new source: the S31 TRM fetched
+/// again from documentation.espressif.com is bit-identical to the audit
+/// above (Pre-release v0.2, 2026-11-18, 1332pp, sha256
+/// 87cc211d102691e054ceb091b06d437e4d09b913b83761402992deafcaf016a9), so
+/// ch.58 is still "[to be added later]" at 90% (Release Status, p4) with no
+/// DAC chapter body; `PDMA_EMPTY` and `DAC.*FIFO` score 0 hits, and the 22
+/// word-`DAC` hits are the base map (0x2081_A000, p322) and the unrelated
+/// I2S PDM/DAC output mode. IDF master is likewise unchanged
+/// (2ef4b3a9efb42740056f535aa2ff3312f8434c38, the rev above):
+/// esp_hal_ana_conv/esp32s31/include/hal/dac_ll.h (579 lines) still exposes
+/// only dac_ll_dma_reset_fifo for the FIFO (its last helper, :567-573), no
+/// depth/empty helper; soc_caps.h FIFO lengths are UART/LP-UART only
+/// (:512-513); dac_reg.h PDMA_EMPTY is still "need_des" (:396-406).
 pub struct DacS31 {
     ram: RegRam,
     raw_int: u32,

@@ -133,15 +133,39 @@ fn a_handled_signal_still_writes_the_flash_file() {
 
 /// A signal the run was started with ignored stays ignored (`trap '' TERM`, as `nohup` does for HUP):
 /// it would not have stopped the run without a flash file either. The other one still saves.
+/// The child's dispositions are set in `pre_exec`, not by a shell `trap`: a
+/// `setsid cargo test ... &` launch from a non-interactive shell (the gates
+/// runner) starts the whole chain with SIGINT ignored (async job, no job
+/// control), and a shell cannot reset a signal ignored on entry for the
+/// process it execs, so the old `trap '' TERM` layer also delivered SIGINT
+/// ignored -- which the run correctly preserves, like TERM, leaving this
+/// test waiting out the 600s budget. `signal()` is async-signal-safe, the
+/// only call the post-fork/pre-exec closure makes besides returning.
 #[cfg(unix)]
 #[test]
 fn a_signal_the_run_inherits_as_ignored_stays_ignored() {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let app = app_image();
     let flash = tmp("ignored.bin");
-    let mut cmd = vec!["-c", "trap '' TERM; exec \"$0\" \"$@\"", BIN];
-    cmd.extend(args(&app, &["--flash-file", flash.to_str().unwrap(), "--max-seconds", "600"]));
-    let mut child = Command::new("sh").args(&cmd).current_dir(root()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    // `SIG_DFL` is 0 and `SIG_IGN` is 1 in every libc we build against, as in
+    // the CLI's own `interrupt` module (cli/src/lib.rs).
+    extern "C" { fn signal(signum: i32, handler: usize) -> usize; }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    let mut cmd = Command::new(BIN);
+    cmd.args(args(&app, &["--flash-file", flash.to_str().unwrap(), "--max-seconds", "600"]))
+        .current_dir(root()).stdout(Stdio::null()).stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTERM, SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1200));
     assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
     std::thread::sleep(std::time::Duration::from_millis(800));

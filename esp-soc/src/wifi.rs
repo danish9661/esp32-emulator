@@ -1307,9 +1307,11 @@ impl StationLink {
     fn sta_relayed(&self) -> bool { self.relay && self.aps.is_empty() }
     /// The virtual station of `attach_station`, if there is one.
     pub fn station(&self) -> Option<&sta::VirtualSta> { self.sta.as_ref() }
-    /// Something on the air for the chip's MAC to hear: an access point, or a virtual station.
+    /// Something on the air for the chip's MAC to hear: an access point, a virtual station,
+    /// or a queued ESP-NOW peer frame (peer-only receive attaches neither, so the queue
+    /// itself must open the tick gate the buses check before `wifi_air_step`).
     #[inline]
-    pub fn on_air(&self) -> bool { self.air }
+    pub fn on_air(&self) -> bool { self.air || !self.espnow_rx.is_empty() }
     /// A network to step (`net_step`): the access point's, or the NAT behind the virtual station.
     #[inline]
     pub fn has_net(&self) -> bool {

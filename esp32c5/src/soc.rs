@@ -30,6 +30,14 @@ impl Soc for C5 {
         let mut c = Cpu::new_rv32imac();
         c.clic = true;
         c.clic_std = true;
+        // The 2nd-stage bootloader polls `rdcycle` for its entropy delay
+        // (`bootloader_fill_random`: spin until the cycle delta passes the
+        // threshold, IDF v5.5.4 bootloader_support/src/bootloader_random.c:52-55
+        // via `esp_cpu_get_cycle_count` -> CSR cycle, rv_utils.h:106-108), so
+        // the C5 core must expose the user cycle/instret counters like the
+        // P4/S31 cores do (`Cpu::new_esp32p4`); with them off `rdcycle` reads
+        // 0 and the bootloader spins forever in that loop.
+        c.user_counters = true;
         c
     }
     fn function_hooks(bus: &SocBus) -> &[u32] { &bus.ble.hooks }
@@ -146,6 +154,12 @@ impl esp_soc::SocBus for SocBus {
     fn set_wifi_radius_client(&mut self, client: esp_soc::wifi::radius::RadiusClient) -> Result<(), String> {
         self.periph.wifi_mac.link.set_radius_client(Some(client))
     }
+    fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> {
+        self.periph.wifi_mac.link.take_espnow_frames()
+    }
+    fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.periph.wifi_mac.link.receive_espnow_frame(frame)
+    }
     fn set_mac(&mut self, mac: [u8; 6]) {
         // BLK1 words 0x44/0x48 hold the factory MAC (esp_periph::Efuse::new layout); keep the
         // rest of word 0x48 (MAC_EXT, efuse_c5). The HW RNG is seeded from the MAC at
@@ -251,7 +265,12 @@ impl esp_soc::SocBus for SocBus {
         p.spi0.0.psram_mr[2] = old.spi0.0.psram_mr[2];
         p.spi1.0.psram_mr[2] = old.spi1.0.psram_mr[2];
         p.gpio.restore_external(&old.gpio);
-        p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
+        // Strapping pins are board wiring, not chip state: re-latch the strap word
+        // from the restored pad levels (host/board drives carried by
+        // restore_external; undriven pads keep their reset-high level, the
+        // io_mux_reg.h `1XXXX` SPI-boot row). A host set_strap drives the same
+        // pads (below), so both seams agree across a reset.
+        p.gpio.strap = periph::strap_word_from_levels(p.gpio.input);
         // The access point and the network behind it are the world outside the chip.
         p.wifi_mac.link = old.wifi_mac.link.surviving_reboot();
         self.mmu = [0; MMU_ENTRIES];
@@ -329,7 +348,13 @@ impl esp_soc::SocBus for SocBus {
     /// PSRAM"), delegating to the inherent sizing in `bus.rs` — the array, both engines'
     /// `has_psram` presence and their MR2 density (mirrors esp32s3 soc.rs trait impl).
     fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> { SocBus::set_psram_size(self, bytes) }
-    fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
+    fn set_strap(&mut self, v: u32) {
+        // Host strap seam (the `--strap` CLI value): store the word the ROM will
+        // read at GPIO_STRAP_REG and drive the strap pads to match, so a later
+        // reboot re-latches the same word from pad levels (see reboot()).
+        self.periph.gpio.strap = v;
+        for &(pin, bit) in &periph::STRAP_PINS { self.periph.gpio.set_input(pin, v & (1 << bit) != 0); }
+    }
     fn set_reset_cause(&mut self, c: u32) { self.periph.lpsys.reset_cause = c; }
     fn set_debug(&mut self, f: &esp_soc::DebugFlags) {
         self.debug = f.clone();
@@ -365,7 +390,9 @@ impl esp_soc::SocBus for SocBus {
     fn audio(&self) -> (&[i16], u32) { let a = &self.periph.optional.i2s0; (&a.pcm, a.sample_rate) }
     fn audio_frames(&self) -> u64 { self.periph.optional.i2s0.frames_out }
     fn keep_audio(&mut self) { self.periph.optional.i2s0.keep_pcm = true; }
-    fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intmtx.map[s] == line).collect() }
+    // The map register holds the CLIC ID (line + 16, interrupt_clic.c:17), so the sources
+    // behind a bare external line are those routed to ID line + 16 (as on P4/S31).
+    fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intmtx.map[s] == line + esp_periph::clic::CLIC_EXT_OFFSET).collect() }
     fn report(&self) -> String {
         let mut r = Vec::new();
         if self.periph.spi2.transfers > 0 { r.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }
@@ -377,5 +404,27 @@ impl esp_soc::SocBus for SocBus {
         if !wifi.is_empty() { r.push(wifi); }
         r.extend(self.periph.usb.report());
         r.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SocBus;
+    use esp_soc::SocBus as _;
+
+    /// ESP-NOW host seam on the C5 (same missing forwarding as S3/C3/C6).
+    #[test]
+    fn espnow_seam_queues_peer_and_drains_guest_tx() {
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[0x10, 0x00, 0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        bus.periph.wifi_mac.link.station_tx(&frame, 0);
+        assert_eq!(bus.take_espnow_frames(), vec![frame.clone()]);
+        bus.receive_espnow_frame(&frame).unwrap();
+        assert!(bus.periph.wifi_mac.link.on_air(), "queued peer frame opens the tick gate");
+        assert_eq!(bus.periph.wifi_mac.link.next_rx(1_000_000, false), Some(frame));
     }
 }

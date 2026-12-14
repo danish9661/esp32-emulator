@@ -10,7 +10,8 @@ use xtensa_lx7::Cpu;
 pub struct S3;
 pub type Machine = esp_soc::Machine<S3>;
 
-/// A machine with the default 8 MB flash / 2 MB PSRAM and no board (`bus.board` selects one).
+/// A machine with the default 8 MB flash / 2 MB requested PSRAM and no board (`bus.board` selects one);
+/// the request coheres to the smallest coded octal chip (4 MB), see `bus::coherent_psram_size`.
 pub fn machine(mac: [u8; 6]) -> Machine { let mut m = Machine::new(mac, SocBus::new(8 << 20, 2 << 20, mac)); m.set_debug(&esp_soc::DebugFlags::from_env()); m }
 
 impl Soc for S3 {
@@ -147,6 +148,14 @@ impl esp_soc::SocBus for SocBus {
     fn set_wifi_radius_client(&mut self, client: esp_soc::wifi::radius::RadiusClient) -> Result<(), String> {
         self.flush_ticks();
         self.periph.wifi.link.set_radius_client(Some(client))
+    }
+    fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> {
+        self.flush_ticks();
+        self.periph.wifi.link.take_espnow_frames()
+    }
+    fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.flush_ticks();
+        self.periph.wifi.link.receive_espnow_frame(frame)
     }
     fn set_mac(&mut self, mac: [u8; 6]) {
         // BLK1 words 0x44/0x48 hold the factory MAC (esp_periph::Efuse::new layout); keep the
@@ -329,6 +338,7 @@ impl esp_soc::SocBus for SocBus {
     /// The array, and the octal PSRAM's MR2 density with it (ESP-IDF sizes the
     /// PSRAM from MR2 alone).
     fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> {
+        let bytes = crate::bus::coherent_psram_size(bytes);
         self.psram = vec![0; bytes];
         self.periph.spi0.set_psram_size(bytes); self.periph.spi1.set_psram_size(bytes);
         self.rebuild_page_table();
@@ -419,6 +429,12 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { self.expire_tick_budget(); self.periph.usb_otg.link.as_deref_mut() }
+    /// The downstream device function on the DWC2 host port: delegates to the inherent
+    /// `bus::SocBus::set_usb_host_peer` (flush, install, tick-backstop flag, IRQ/budget refresh).
+    fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) -> Result<(), String> {
+        self.set_usb_host_peer(peer, speed);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -459,18 +475,41 @@ mod tests {
         let mut bus = SocBus::new(1024, 1024, [0; 6]);
         assert!(esp_soc::SocBus::has_touch_pad(&bus, 1) && esp_soc::SocBus::has_touch_pad(&bus, 14));
         assert!(!esp_soc::SocBus::has_touch_pad(&bus, 0) && !esp_soc::SocBus::has_touch_pad(&bus, 15));
-        bus.write32(0x6000_8110, 1 << 10).unwrap(); // TOUCH_SCAN_CTRL.SCAN_PAD_MAP pad1
-        bus.write32(0x6000_885c, 1).unwrap(); // SENS SAR_TOUCH_CONF.OUTEN pad1
+        bus.write32(0x6000_8110, 1 << 11).unwrap(); // TOUCH_SCAN_CTRL.SCAN_PAD_MAP BIT(1) = pad1
+        bus.write32(0x6000_885c, 1 << 1).unwrap(); // SENS SAR_TOUCH_CONF.OUTEN BIT(1)
         esp_soc::SocBus::set_touch_input(&mut bus, 1, true);
         bus.write32(0x6000_810c, 1 << 15).unwrap(); bus.write32(0x6000_810c, 0).unwrap(); // START_EN pulse
         assert_ne!(bus.read32(0x6000_889c).unwrap() & (1 << 31), 0, "TOUCH_MEAS_DONE");
-        assert_eq!(bus.read32(0x6000_889c).unwrap() & 1, 1, "PAD_ACTIVE pad1");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & (1 << 1), 1 << 1, "PAD_ACTIVE BIT(1)");
         assert_eq!(bus.read32(0x6000_88a4).unwrap() & 0x3f_ffff, 300, "touched PAD1_DATA");
         esp_soc::SocBus::set_touch_input(&mut bus, 1, false);
         bus.write32(0x6000_810c, 1 << 15).unwrap();
         assert_eq!(bus.read32(0x6000_88a4).unwrap() & 0x3f_ffff, 1000, "untouched PAD1_DATA");
-        assert_eq!(bus.read32(0x6000_889c).unwrap() & 1, 0, "PAD_ACTIVE clears");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & (1 << 1), 0, "PAD_ACTIVE clears");
         assert!(!bus.periph.rtc.set_touch_input(0, true) && !bus.periph.rtc.set_touch_input(15, true));
+    }
+
+    /// The virt-2 browser arrangement: `touchRead(14)` on GPIO14. IDF enables
+    /// pad N with mask BIT(N) (`touch_ll_enable_channel_mask`: "TOUCH_PAD_NUM1
+    /// -> BIT(1)"; `TOUCH_PAD_GPIO14_CHANNEL` = 14), so SCAN_PAD_MAP holds
+    /// bit 14 and OUTEN holds bit 14, while the count lands in
+    /// `sar_touch_status[13]` (PAD14_DATA). The model indexed the mask by
+    /// pad-1, so GPIO14 (and every pad) measured 0 in both wiper states.
+    #[test]
+    fn sens_touch_gpio14_measures_touched_and_untouched() {
+        use xtensa_lx7::bus::Bus as _;
+        let mut bus = SocBus::new(1024, 1024, [0; 6]);
+        bus.write32(0x6000_8110, 1 << (10 + 14)).unwrap(); // SCAN_PAD_MAP BIT(14)
+        bus.write32(0x6000_885c, 1 << 14).unwrap();        // OUTEN BIT(14)
+        esp_soc::SocBus::set_touch_input(&mut bus, 14, true);
+        bus.write32(0x6000_810c, 1 << 15).unwrap(); bus.write32(0x6000_810c, 0).unwrap(); // START_EN pulse
+        assert_ne!(bus.read32(0x6000_889c).unwrap() & (1 << 31), 0, "TOUCH_MEAS_DONE");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & (1 << 14), 1 << 14, "PAD_ACTIVE BIT(14)");
+        assert_eq!(bus.read32(0x6000_88d8).unwrap() & 0x3f_ffff, 300, "touched PAD14_DATA");
+        esp_soc::SocBus::set_touch_input(&mut bus, 14, false);
+        bus.write32(0x6000_810c, 1 << 15).unwrap();
+        assert_eq!(bus.read32(0x6000_88d8).unwrap() & 0x3f_ffff, 1000, "untouched PAD14_DATA");
+        assert_eq!(bus.read32(0x6000_889c).unwrap() & (1 << 14), 0, "PAD_ACTIVE clears");
     }
 
     #[test]

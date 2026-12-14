@@ -16,20 +16,20 @@ N/A not on this silicon
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | **Wireless and network** |  |  |  |  |  |  |  |  |
 | CPU boot (mask ROM → bootloader → app) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ |
-| Wi-Fi (2.4 GHz) | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ⏳ | ⏳ |
-| Bluetooth LE | ✅ | ⏳ | ✅ | ⏳ | ✅ | ✅ | ⏳ | ⏳ |
+| Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
+| Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
 | Bluetooth Classic (BR/EDR) | ⏳ | N/A | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
 | Thread / 802.15.4 | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
 | Zigbee (802.15.4 app layer) | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
-| ESP-NOW | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
+| ESP-NOW | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ✅ | ⏳ | ⏳ |
 | Ethernet | ⏳ | N/A | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
 | **Buses and storage** |  |  |  |  |  |  |  |  |
 | UART · GPIO · timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
 | I2C master (bridge slaves + regfiles) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ |
 | SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| SD card over SPI | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ |
-| SDMMC host | ⏳ | ⏳ | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
+| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
+| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ⏳ | ⏳ |
+| SDMMC host | ⏳ | ✅ | N/A | N/A | ⏳ | ⏳ | N/A | ⏳ |
 | SDIO slave/host | ⏳ | <span style="color:red">✗</span> | N/A | ⏳ | ⏳ | ⏳ | ⏳ | N/A |
 | PARLIO | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
 | USB Serial/JTAG | N/A | ⏳ | ⏳ | ⏳ | N/A | N/A | ⏳ | ⏳ |
@@ -37,28 +37,28 @@ N/A not on this silicon
 | USB host | N/A | ⏳ | N/A | N/A | N/A | N/A | N/A | ⏳ |
 | **Timing and analog** |  |  |  |  |  |  |  |  |
 | LEDC (PWM) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
-| RMT TX → NeoPixel replay | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
+| RMT TX → NeoPixel replay | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
 | RMT RX (guest receive peripheral) | ⏳ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
-| PCNT | ✅ | ⏳ | N/A | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
-| MCPWM | ⏳ | ⏳ | N/A | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| I2S TX capture | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
+| PCNT | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ |
+| MCPWM | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ⏳ | ⏳ |
+| I2S TX capture | ✅ | ✅ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
 | I2S RX stimulus (host→guest) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
 | ADC one-shot | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
 | ADC continuous | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
 | DAC | ✅ | N/A | N/A | N/A | ✅ | ✅ | N/A | ⏳ |
 | Temperature sensor | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| Touch sensor | ✅ | ⏳ | N/A | N/A | ⏳ | ✅ | N/A | ⏳ |
-| TWAI (CAN) | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
+| Touch sensor | ✅ | ⏳ | N/A | N/A | ✅ | ✅ | N/A | ⏳ |
+| TWAI (CAN) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ |
 | **Display and camera** |  |  |  |  |  |  |  |  |
 | Camera (DVP) | N/A | ⏳ | N/A | N/A | N/A | ✅ | N/A | ⏳ |
-| LCD (i80, RGB) | N/A | ⏳ | N/A | N/A | N/A | N/A | N/A | ⏳ |
+| LCD (i80, RGB) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ⏳ |
 | **Security** |  |  |  |  |  |  |  |  |
-| AES · SHA · RSA | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
+| AES · SHA · RSA | ✅ | ✅ | ✅ | ✅ | ✅ | ⏳ | ⏳ | ⏳ |
 | Flash encryption | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
 | Secure Boot (V1/V2) | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
-| ETM (event task matrix) | N/A | N/A | N/A | ⏳ | N/A | N/A | ⏳ | ⏳ |
+| ETM (event task matrix) | N/A | N/A | N/A | ✅ | N/A | N/A | ⏳ | ✅ |
 | **Memory and low power** |  |  |  |  |  |  |  |  |
-| PSRAM | ⏳ | ⏳ | N/A | N/A | ⏳ | ⏳ | ⏳ | ⏳ |
+| PSRAM | ✅ | ⏳ | N/A | N/A | ✅ | ✅ | ⏳ | ⏳ |
 | Sleep (light/deep, timer wake) | ✅ | ⏳ | ⏳ | ⏳ | ✅ | ⏳ | ⏳ | ⏳ |
 | LP / ULP core | ⏳ | ⏳ | N/A | ⏳ | ⏳ | ⏳ | ⏳ | ⏳ |
 
@@ -90,13 +90,20 @@ cells yet: no browser-cell evidence exists for C5 in this repo's suites.
 | ESP32-C6 | RISC-V RV32IMAC + LP core, 160 MHz | Wi-Fi 6 and 802.15.4 models present in `esp32c6`; browser cells pending. No DAC. |
 | ESP32-SC | Xtensa LX6 (classic) | Same engine silicon as ESP32 classic via the `openhw-esp32sc` board type. |
 | ESP32-CAM | Xtensa LX6 (classic) + camera | DVP camera DMA/FIFO models (`camera_dma`, `camera_fifo`) plus SD-over-SPI; proven by the `esp32-cam-*` specs. |
-| ESP32-C5 | RISC-V RV32IMAC, single-core | ⏳ Crate `esp32c5` cloned from `esp32c6` (workspace member; wasm `esp32c5`/`c5` routing incl. board creation; CLI `--chip c5` + `esp32sim-c5` binary). IDF v5.5.4-sourced deltas applied: 384 KiB HP SRAM + ROM stack, 32 MiB flash window with 512-entry fixed-64K MMU (valid bit 10), interrupt renumbering (status at +0x150), EFUSE at 0x600B4800 (`reg_base.h:107`), 29 GPIO, 6 ADC channels. CLIC delivery PASS (standard CLIC at 0x2080_0000 replaces the cloned PLIC; claim/threshold/edge tests pass). Clock PARTIAL→applied subset: 240 MHz default point, HS_DIV follows SOC_CLK_SEL, BUS_CLK_UPDATE self-clears, all PCR READY bits read 1, PLL_DIV_CLK_EN seeded 0x1ff, EFUSE_XTAL_48M_SEL seeded (remaining: APB decrease-divider dynamic idle-drop needs a runtime ClockTree divider; FOSC kept 20 with header-template justification in DELTA). Wi-Fi 5 GHz PASS (esp-soc band/freq derivation in channel parsers + C5 ModemBb stored band/freq; ch36→5180 MHz). PSRAM PASS (backing store + sizing API, MMU bit-9 resolve, SPI1 CS1 execution; trait sizing + reboot re-arm and GDMA window buffers PASS (descriptor chains whose LINK addresses point into the window remain a named gap)). Pin routing PASS (`ChipPins::C5` with C5 signal numbers; Gpio C5 layout: matrix +0x2d4/+0xad4, IO_MUX pads +0x0, reset fill 256 with 9-bit LEDC OUT_SEL decode so 256 no longer aliases ch0; deferred: low GPIO offsets ENABLE/IN/STATUS/PINn stay canonical, C5 gamma-write intercepts off (no GAMMA_WR regs), `UartPins::C6` native pins). Proofs: lib tests, hermetic `boot_proof`, cloned integration suites pass; mask-ROM boot reaches the UART banner (`external_*` test passes with the ROM elf; no C5 flash image exists for the bootloader stage) — matrix cells are ⏳ where modelled and red ✗ where C5 silicon is not yet modelled (no browser cells yet). |
+| ESP32-C5 | RISC-V RV32IMAC, single-core | ⏳ Crate `esp32c5` cloned from `esp32c6` (workspace member; wasm `esp32c5`/`c5` routing incl. board creation; CLI `--chip c5` + `esp32sim-c5` binary). IDF v5.5.4-sourced deltas applied: 384 KiB HP SRAM + ROM stack, 32 MiB flash window with 512-entry fixed-64K MMU (valid bit 10), interrupt renumbering (status at +0x150), EFUSE at 0x600B4800 (`reg_base.h:107`), 29 GPIO, 6 ADC channels. CLIC delivery PASS (standard CLIC at 0x2080_0000 replaces the cloned PLIC; claim/threshold/edge tests pass). Clock PARTIAL→applied subset: 240 MHz default point, HS_DIV follows SOC_CLK_SEL, BUS_CLK_UPDATE self-clears, all PCR READY bits read 1, PLL_DIV_CLK_EN seeded 0x1ff, EFUSE_XTAL_48M_SEL seeded (remaining: APB decrease-divider dynamic idle-drop needs a runtime ClockTree divider; FOSC kept 20 with header-template justification in DELTA). Wi-Fi 5 GHz PASS (esp-soc band/freq derivation in channel parsers + C5 ModemBb stored band/freq; ch36→5180 MHz). PSRAM PASS (backing store + sizing API, MMU bit-9 resolve, SPI1 CS1 execution; trait sizing + reboot re-arm and GDMA window buffers PASS (descriptor chains whose LINK addresses point into the window remain a named gap)). Pin routing PASS (`ChipPins::C5` with C5 signal numbers; Gpio C5 layout: matrix +0x2d4/+0xad4, IO_MUX pads +0x0, reset fill 256 with 9-bit LEDC OUT_SEL decode so 256 no longer aliases ch0; deferred: low GPIO offsets ENABLE/IN/STATUS/PINn stay canonical, C5 gamma-write intercepts off (no GAMMA_WR regs), `UartPins::C6` native pins). Proofs: lib tests, hermetic `boot_proof`, cloned integration suites pass; mask-ROM banner boots in browser (FE board registered; bridge constructs at
+240 MHz); ROM→app boot FIXED engine-side (loader skips vaddr-0 PT_LOAD; boot-mode
+strapping modelled; rev100/eco2 ROM ELF sourced — matches bootloader veneers
+326/326 — plus rdcycle/LP_TIMER-update and CLIC interrupt-matrix ID fixes;
+external ROM→app test prints BOOT_C5) — matrix cells are ⏳ where modelled and red ✗ where C5 silicon is not
+yet modelled. |
 | ESP32-S31 | RISC-V RV32IMAFC, dual-core | ⏳ Engine crate present (`esp32s31`, workspace member, wasm board routing `esp32s31`/`s31`, CLI `--chip s31`). Native proof: mask-ROM hello passes under the standalone CLI via the committed hello_golden firmware+ROM. A frontend board type is registered in the frontend repo (boot-to-serial browser
 cell passes there); in this repo the cells are ⏳ where modelled and red ✗ where
 S31 silicon is not yet modelled. The crate is broad beyond that one line: APM, PMU/PMS/power policy, MWDT + RTC WDT/timer/calibration, brownout, bus monitor, cache, clock tree (+ startup clocks), Key Manager, TRNG, MSPI/SPI-NAND, modem-LP controller, pads — all modelled in-engine with register-level tests, none
 with browser cells yet. External boot proofs pass for the Wi-Fi station
 image (CONNECTED, GOT_IP, PING 5/5) and the Mosaico board image (keys,
 magnetometers, DONE). |
+| ESP32-P4 | RISC-V dual-core, 360 MHz | ⏳ Engine crate `esp32p4` (workspace member; wasm bridge-factory chip — `esp32p4`/`p4`/rev3/lcd35 names ±c6, board wrapped when bridged). Browser-proven boot to serial (FE `openhw-esp32p4`: FIXEDBIN goldens hello and the Arduino pairing `FlashSize=2M,PartitionScheme=minimal`, both exact-2 MiB images; host GPIO/I2C/SPI-slave/USB-host-peer cells are engine-proven and flip at the wasm repin — the pinned bridge predates the P4 factory, so the runner uses the plain factory today). HS DWC2 guest-as-host peer wired (`esp32sim_usb_host_peer_attach`); GP-SPI `spi_transfer_pins` slave dispatch wired. Not a matrix column yet — tracked here + the `esp32p4` crate suites. |
+| ESP32-H2 | RISC-V RV32IMA, single-core, 96 MHz | ⏳ Engine crate `esp32h2` cloned from `esp32c6` with IDF-sourced deltas (`esp32h2/H2-DELTA.md`): BLE + IEEE 802.15.4 silicon, **no Wi-Fi** (no phantom MAC modelled), no SDIO slave, no LP core, no PSRAM. Boots the rev0 mask ROM to `SPI_FAST_FLASH_BOOT` (external boot proof; banner recorded in H2-DELTA); wasm factory routing `esp32h2`/`h2` and CLI `--chip esp32h2`. FE board type registered (family routing browser-proven in the chips spec); construct/boot cells wait on the wasm repin + a hello image. Not a matrix column yet. |
 
 Every chip starts the way a real chip does: mask ROM, second-stage
 bootloader, then the application. ROM images are loaded through
@@ -198,7 +205,8 @@ bootloader, then the application. ROM images are loaded through
 - **I2C**: controller-framed transactions replay into host models;
   register-file slaves are answered synchronously in-engine from a
   per-tick shadow (no staged-reply lag). MCP-agent-owned staged-reply
-  work is merged upstream of this branch; this tree builds on it. Bridge-staged
+  work is merged upstream of this branch; this tree builds on it. Catalog i2c-b
+  PASS (pointer-less BH1750/SHT31 via staged queue, >8 slaves supported). Bridge-staged
   devices attach pre-boot on every machine kind (`attach_devices` exhaustive;
   S31 gap fixed with regression tests); S31 I2C SSD1306 host cell PASS in
   browser.
@@ -208,7 +216,8 @@ bootloader, then the application. ROM images are loaded through
   answered synchronously in-engine (`esp32sim_bridge_spi_slave_set`),
   because staged JS replies lag a tick behind the guest and break
   register protocols. SPI slave framing re-arms on the CS rising edge, so per-byte
-  manual-CS transfers stay in sync across windows (bridge regression tests). Guest-controlled allocation sizes in the slaves
+  manual-CS transfers stay in sync across windows (bridge regression tests). Catalog spi-b/spi-c PASS after the engine CS re-arm; spi-a still FAILs
+  (MAX7219 sees 0 bytes in the multi-slave batch - runner CS/DC follow-up open). Guest-controlled allocation sizes in the slaves
   are capped (SD image ≤ 64 MiB computed in u64; FIFOs ≤ 4096).
 - **SD**: SPI-mode card state machine in-engine (CMD0/8/17/24/41/55/58,
   CRC7/CRC16, data tokens), proven natively end-to-end (init sequence,
@@ -216,14 +225,18 @@ bootloader, then the application. ROM images are loaded through
   classic at 0x3ff68000 (`SdmmcLayout::Esp32`, source 37) with a CMD0/CMD8
   register-level proof; the classic bus DMA run/route integration is deferred
   (the S3 bus drives `run`; classic proof drives it per-peripherally). S31 SDMMC×2 mounts the shared
-  P4-layout model at 0x20342000 with IDMAC proof (CMD0/8 both slots, CMD17 read).
+  P4-layout model at 0x20342000 with IDMAC proof (CMD0/8 both slots, CMD17 read). Browser SDMMC cell PASSes on S3
+  (esp32sim-sdmmc-s3, IDMAC byte-exact); classic/SC/S31 browser cells are
+  attach/run now wired engine-side with native byte-exact CMD24/CMD17 tests;
+  browser cells pending the final wasm rebuild.
   S31 Ethernet mounts a sourced GMAC ch0 subset (descriptor walks + relay seam +
   pause/checksum/PMT/MAC-IRQ/DA1-7 + sourced-trigger PTP latch; LPI, addr8-15 and
   the PTP timebase are named gaps in `esp32s31/src/eth.rs`).
 - **PSRAM**: classic window proven end-to-end natively (0x3f800000 + high
   half, all widths/pages, cache-gate faults, SPI-QPI enable); S3 SPI1 CS1
-  write + MMU window proven natively against the same array. Browser
-  cells pending.
+  write + MMU window proven natively against the same array. Browser PSRAM cells PASS on classic/SC/CAM;
+  S3 OPI guest init faults engine-side (StoreProhibited inside the PSRAM
+  window during IDF OPI startup) — esp32sim-psram spec records both.
 - **USB**: Serial/JTAG proven natively (CONF/INT staging, TX FIFO →
   WR_DONE/TX_DONE, S3/C3 mounting). USB host: the `UsbHost` software level
   over `UsbLink` is proven (power/connect/reset/power-off), and the DWC2
@@ -246,7 +259,7 @@ bootloader, then the application. ROM images are loaded through
   enumerates 0x303a:0x1001 and echoes host bytes; runner descriptor-offset bug
   fixed alongside).
   S3 USB-OTG device model exists (`Dwc2`); browser TinyUSB cells are the
-  frontend lane. Classic has no USB silicon (#19).
+  frontend lane. Classic has no USB silicon (#19). Guest-as-host bridge export modelled engine-side (`esp32sim_usb_host_peer_attach`, S3/S31/P4; browser enumeration pending the final rebuild).
 - **SDIO**: classic SLC packet transport is modelled (descriptor DMA walk
   for all 4 links, owner-bit semantics, doorbell/token state, host packet
   queues via `slave_host_push`/`take_host_packets`); the peer SDIO host CMD5/52/53 data phases + SLCHOST status subset are modelled
@@ -376,8 +389,7 @@ the bridge_touch_set host seam + runner touch pump (engine counts 300 touched /
   `epaper-tm1637` cells.
 - **Camera (CAM)**: DVP capture path proven by `esp32-cam-*` specs
   (still/PPM output cells). S3 camera MMIO wiring proven natively
-  (PERIP_CLK_EN1 gate → CAM_CLK_SEL/CAM_START → `cam_active`, CAM_RESET);
-  browser cell pending.
+  (PERIP_CLK_EN1 gate → CAM_CLK_SEL/CAM_START → `cam_active`, CAM_RESET); the browser SCCB-probe failure (`CAM_INIT=262`) is FIXED engine-side — esp32-camera defaults SCCB to I2C port 1 while the board registered the OV5640 only on bus 0; the sensor now registers on both controllers (native SCCB probe/ID proof on both buses). Browser re-proof (`esp32sim-camera-s3`) waits on the final repin.
 - **LCD**: S3 RGB register path proven natively (USER/CTRL gating of
   running, geometry decode, VSYNC interrupt). i80 command mode is modelled end-to-end at register+burst level
   (`LCD_CMD_VAL` 0x28 readback, USER LCD_CMD/START + 2-cycle phase,
@@ -412,7 +424,13 @@ the bridge_touch_set host seam + runner touch pump (engine counts 300 touched /
 - **Crypto accelerators**: AES/SHA/RSA models in `esp32/src/crypto.rs`;
   covered by `esp32-hash-crc.spec.js`. S3 mounting proven natively
   (AES register trigger vs NIST vector, RSA multiply through the S3
-  decode, AES/SHA DMA known-answer tests).
+  decode, AES/SHA DMA known-answer tests). Browser crypto KAT cells PASS on
+  S3/C3/C6 (esp32-crypto-chips: SHA-256/AES-128/CRC32 exact digests; RSA rests
+  on the native suites, same precedent as classic) and the C6 ETM timer→GPIO
+  cell PASSes (esp32c6-etm: host LED steady via ETM set-task). S31 crypto KATs
+  PASS via FIXEDBIN firmware (esp32s31-crypto-etm: SHA/AES/CRC exact digests)
+  and its ETM TG0→GPIO cell PASSes, but the AES·SHA·RSA row stays ⏳ on S31:
+  no RSA accelerator is modelled engine-side there.
 - **Host bridge hardening**: all bridge ABI entry points validate
   host/pin/kind ranges and return error codes instead of panicking; the
   bridge contains no `unwrap`/`expect` on guest-controlled paths.
@@ -436,7 +454,9 @@ the bridge_touch_set host seam + runner touch pump (engine counts 300 touched /
 ## Low power
 
 Classic light/deep sleep with RTC-timer (and GPIO in light sleep) wake is
-modelled (`esp32/src/sleep.rs`, `esp32-wdt-sleep.spec.js`). LP/ULP cores
+modelled (`esp32/src/sleep.rs`, `esp32-wdt-sleep.spec.js`). Light sleep freezes the APB
+domain (TG/LEDC/RMT/UART) while the RTC-slow domain advances, so the esp_ipc
+stall release completes without INT-WDT livelock (register-level tests). LP/ULP cores
 are not modelled on classic; C6 LP-core model exists in-engine and its
 integration suite passes natively. C3/C6 timer-wake of a waiting (WFI)
 core is proven natively (systimer source wakes the core); light/deep
@@ -503,7 +523,8 @@ RISC-V runner (`esp32s3/src/ulp_riscv.rs`; LP-side IRQs are a named seam).
   (intmtx source→CPU routing, `source_status` model); C3/C6 use PLIC-style
   delivery; C5 uses a standard CLIC (0x2080_0000, `clic_std` delivery; mask-ROM
   banner passes — remaining gaps are clock/PCR details in C5-DELTA.md). ETM (event task matrix) is modelled in shared
-  esp-periph and mounted on C6 (`EtmLayout::C6`, `run_etm_task` drain).
+  esp-periph and mounted on C6/P4/S31 and C5, each with its own `EtmLayout` (C5 numbering
+  differs from C6 in every non-GPIO block; `run_etm_task` drain).
 - **Clocks**: CPU/APB/XTAL trees per chip in each crate's clock model
   (classic 240 MHz, S3 240 MHz, C3/C6 160 MHz in the chips table above;
   C5 runs the sourced 240 MHz default point with
@@ -537,8 +558,8 @@ Items 1-19 from the first classic catalog pass (159 types), plus items
 | 7 | sd-spi block-phase lag (CMD17/24) | FAIL (re-confirmed 2026-12-12: R58 idle, DR:FF, TOK:5 late) — slave not dispatched; fallback fix `0856f9c0`. Native proof now: full init + CMD17/24 round-trip + wild-sector cap (`spi_slave_sd_init17_24_and_wild_sector_rejected`, `wasm/src/host_bridge.rs`); browser re-proof pending. |
 | 8 | SD wild-write host safety | FIXED in code — u64 sector math + 64 MiB cap (`69af8418`); `sd-cap` cell re-proof pending with fallback (cell itself failed on lag, no trap observed). |
 | 9 | epaper-tm1637 TM1637 bytes lost | FIXED (digits) — release-edge synthesis (`7a7687ee`) restored the ACK-slot DIO edge: `iso-tm1637` PASS and epaper digits [63,6,91,79] correct (2026-12-12). Remaining assert in the combined cell: EPD `ramPointer` expected 4736 got 0 — synth-CS-deassert mid-transfer gating (runner guard `156f7b5a`), re-proof pending. |
-| 10 | onewire-dht: DHT22 timeout | OPEN — `DHT_NOHDR` (2026-12-12). Root cause identified: guest bus release (OE fall) emitted no edge, so the wake-measure never saw the rising edge. Release-edge synthesis `7a7687ee`; re-proof pending. |
-| 11 | onewire-dht: DS18B20 reads 0x00 | OPEN — presence/init OK (`INIT_TX:1 INIT_RX:1`), data slots return 0x00. Same release-edge fix; re-proof pending. |
+| 10 | onewire-dht: DHT22 timeout | FIXED — browser PASS on pin a4f5f315 (esp32-dht22 + cam-dht22: `DHT_T:27.3 DHT_H:61.2`). Causes: engine pad-edge release truthfulness + runner fine-slice gate for OW/DHT endpoints; guest sketch bitbangs the 1100µs start (core 3.3.10 `rmtInit` detaches the TX bus, so the old `rmtWrite`-start pattern no-ops on silicon). |
+| 11 | onewire-dht: DS18B20 reads 0x00 | FIXED — browser PASS on pin a4f5f315 (esp32-onewire + cam-onewire: `OW temps: [25×6]`, `CAMOW_TEMP:25.00`). Presence lands inside the guest sample window via the runner fine-slice gate (2000-cycle slices while an OW/DHT endpoint is wired). |
 | 12 | hc-sr04 echo width (SR:1) | FIXED — `hc-sr04` PASS 2026-12-12 (SR:5800 ×16, echoWidthsUs all 5800) via cycle-accurate slice capping (`e023a8eb`). |
 | 13 | ir-receiver NEC replay | FIXED — `ir-receiver` PASS 2026-12-12 (IR_LEAD:9000,4500, IR_HEX:E0E040BF, 67 edges) via scheduled edge replay (`e023a8eb`). |
 | 14 | neopixel-rmt (RMT TX dropped) | FIXED — `neopixel-rmt` PASS 2026-12-12 (ring+matrix pixels latched via RMT capture + DIN replay, `53685568`/`d756c89b`). |

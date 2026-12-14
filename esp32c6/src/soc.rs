@@ -114,6 +114,12 @@ impl esp_soc::SocBus for SocBus {
     fn set_wifi_radius_client(&mut self, client: esp_soc::wifi::radius::RadiusClient) -> Result<(), String> {
         self.periph.wifi_mac.link.set_radius_client(Some(client))
     }
+    fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> {
+        self.periph.wifi_mac.link.take_espnow_frames()
+    }
+    fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        self.periph.wifi_mac.link.receive_espnow_frame(frame)
+    }
     fn set_mac(&mut self, mac: [u8; 6]) {
         // BLK1 words 0x44/0x48 hold the factory MAC (esp_periph::Efuse::new layout); keep the
         // rest of word 0x48 (MAC_EXT, efuse_c6). The HW RNG is seeded from the MAC at
@@ -328,5 +334,29 @@ impl esp_soc::SocBus for SocBus {
         if !wifi.is_empty() { r.push(wifi); }
         r.extend(self.periph.usb.report());
         r.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SocBus;
+    use esp_soc::SocBus as _;
+
+    /// ESP-NOW host seam on the C6: guest TX drains, a peer frame queues and
+    /// puts the link on the air (the tick then delivers it; see the S3/C3
+    /// full-path tests). The `SocBus` default errored/emptied both before.
+    #[test]
+    fn espnow_seam_queues_peer_and_drains_guest_tx() {
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[0x10, 0x00, 0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        bus.periph.wifi_mac.link.station_tx(&frame, 0);
+        assert_eq!(bus.take_espnow_frames(), vec![frame.clone()]);
+        bus.receive_espnow_frame(&frame).unwrap();
+        assert!(bus.periph.wifi_mac.link.on_air(), "queued peer frame opens the tick gate");
+        assert_eq!(bus.periph.wifi_mac.link.next_rx(1_000_000, false), Some(frame));
     }
 }

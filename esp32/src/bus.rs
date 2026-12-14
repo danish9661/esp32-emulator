@@ -2,7 +2,7 @@
 //! ESP-IDF v5.5.4 components/soc/esp32/include/soc/soc.h:170-199 gives memory bounds.
 //! Flash MMU behavior and the ROM integrity payload mapping are inferred from ROM execution.
 use crate::periph::{Peripherals, PERIPH_BASE, PERIPH_END};
-use esp_periph::{Device, Rng};
+use esp_periph::{Device, Dispatch, Rng};
 use esp_periph::gdma::{DescriptorWalk, DmaDescriptorFault};
 use xtensa_lx7::bus::{Bus, Fault};
 
@@ -40,6 +40,31 @@ const MMU_APP: u32 = 0x3ff1_2000;
 const MMU_INVALID: u32 = 1 << 8;
 const PAGE: usize = 0x1_0000;
 const WDEV_RND: u32 = 0x3ff7_5144;
+
+/// What the SDMMC host's IDMAC reaches: the DRAM data window, through
+/// `dma_range` (SOC_DMA_LOW..SOC_DMA_HIGH) — the classic analogue of the S3
+/// bus's `SramDma` (esp32s3/src/bus.rs): internal DRAM only, so an IDMAC
+/// buffer in IRAM, ROM or external RAM faults as on silicon. A write moves
+/// the page versions, as `SocBus::written` does, so no decoded code there
+/// survives.
+struct SdDma<'a> { dram: &'a mut Vec<u8>, page_ver: &'a mut Vec<u32> }
+impl esp_periph::sdmmc::SdmmcMemory for SdDma<'_> {
+    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), Fault> {
+        let r = dma_range(addr, buf.len()).ok_or(Fault::Unmapped)?;
+        buf.copy_from_slice(&self.dram[r]);
+        Ok(())
+    }
+    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), Fault> {
+        if data.is_empty() { return Ok(()); }
+        let r = dma_range(addr, data.len()).ok_or(Fault::Unmapped)?;
+        self.dram[r].copy_from_slice(data);
+        let first = SocBus::version_page(addr);
+        let last = SocBus::version_page(addr + data.len() as u32 - 1);
+        let first = if addr & 255 < emu_core::bus::PREV_PAGE_BYTES { first.saturating_sub(1) } else { first };
+        for v in &mut self.page_ver[first..=last] { *v = v.wrapping_add(1); }
+        Ok(())
+    }
+}
 
 fn merge(old: u32, value: u32, addr: u32, size: u32) -> u32 {
     let (shift, mask) = match size { 1 => ((addr & 3) * 8, 0xff), 2 => ((addr & 2) * 8, 0xffff), _ => return value };
@@ -323,6 +348,9 @@ impl SocBus {
         } else {
             self.periph.read32(a)
         };
+        // A STATUS read can raise the SDMMC host's busy-clear interrupt
+        // (`Sdmmc::take_read_irq`, as the S3 bus's `sdmmc_read` does).
+        if a >> 12 == 0x3ff68 && self.periph.sdmmc.take_read_irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x68); self.irq_dirty = true; }
         if let (Some(i), Some(before)) = (uart_fifo, uart_level) {
             if self.periph.uart[i].irq_sources() != before { self.irq_dirty = true; }
         }
@@ -407,6 +435,12 @@ impl SocBus {
         // SLC DMA hook (flagged, minimal): a START/RESTART write takes effect at this same
         // config horizon (the guest polls INT_RAW right after), gated off unless pending.
         if self.periph.slc.dma_pending() { self.slc_step(); }
+        // SDMMC hook, as the S3 bus's write path (esp32s3/src/bus.rs): a CMD or
+        // PLDMND write completes within the write (the guest polls RINTSTS
+        // right after), gated on the host's own pending state so idle cost is
+        // one check on SDMMC-block writes only (0x3ff68000; the AHB alias
+        // 0x60028000 normalizes to it in `a` above).
+        if a >> 12 == 0x3ff68 && self.periph.sdmmc.pending() { self.run_sdmmc(); }
         self.flush_rmt();
         self.flush_gpio();
         // Clock, matrix and SCCB writes can start/stop autonomous sensor inputs
@@ -655,6 +689,17 @@ impl SocBus {
         }).ok()?;
         (pos == data.len()).then_some(last)
     }
+    /// Carry out the SDMMC command or IDMAC resume the last write started,
+    /// moving data through the DRAM DMA window (the S3 bus's `run_dma_hosts`
+    /// sdmmc arm, esp32s3/src/bus.rs).
+    #[cold]
+    #[inline(never)]
+    fn run_sdmmc(&mut self) {
+        self.periph.sdmmc.route = self.periph.sd_routes();
+        let mut dma = SdDma { dram: &mut self.dram, page_ver: &mut self.page_ver };
+        self.periph.sdmmc.run(&mut dma);
+        self.irq_dirty = true;
+    }
     fn run_gp_spi(&mut self) {
         // GP-SPI slave DMA hook (flagged, minimal): stage OUTLINK presets at USR arm and
         // drain staged MOSI after a frame; no-op unless a slave DMA link is started.
@@ -809,7 +854,25 @@ impl Bus for SocBus {
             let levels = std::array::from_fn(|n| self.periph.gpio.signal_input(crate::rmt::SIGNAL_IN0 + n));
             self.periph.rmt.set_rx_levels(levels);
         }
-        let irq_changed = self.periph.tick(elapsed);
+        // Light sleep gates the CPU/APB clocks in silicon while the RTC
+        // slow clock keeps running: the RTC sleep FSM stalls the cores
+        // (sleep_modes.c esp_light_sleep_start stalls the other core, then
+        // rtc_sleep_start's SLEEP_EN entry stalls this one) and IDF must
+        // re-adjust esp_timer after wake because the APB timer groups
+        // stopped (sleep_modes.c:1602-1610). Advance only the RTC-slow
+        // domain here — the sleep timer and the RTC-WDT safety net
+        // (sleep_modes.c:1562-1572) — and freeze the manual APB ticks
+        // Peripherals::tick otherwise performs (timer groups incl. the
+        // TG1 interrupt watchdog, LEDC/RMT/MCPWM, UART pacing). Classic
+        // CLOCKS is [(RtcSlow, 1600)], so Dispatch::tick delivers the
+        // same RTC delta, with the same ClockTree accounting, as the
+        // Dispatch step inside Peripherals::tick; APB-clocked devices
+        // match no delta. Deep sleep keeps the full tick path unchanged.
+        let irq_changed = if self.sleep_mode == crate::sleep::SLEEP_LIGHT {
+            Dispatch::tick(&mut self.periph, elapsed)
+        } else {
+            self.periph.tick(elapsed)
+        };
         self.irq_dirty |= irq_changed;
         // Timer-group watchdog reset stages (esp_periph::TimerGroup::wdt_reset):
         // the shared model only latches the request (plus the stage action);
@@ -846,6 +909,10 @@ impl Bus for SocBus {
         if self.periph.wifi.clock_enabled { self.wifi_step(); }
         if self.periph.emac_clock_on { self.eth_step(); }
         if self.periph.slc.dma_pending() { self.slc_step(); }
+        // SDMMC backstop, gated on the host's own pending state as the SLC hook
+        // above: the write path runs a started command at once, so this only
+        // ever fires for work a descriptor write left resumable.
+        if self.periph.sdmmc.pending() { self.run_sdmmc(); }
         if self.periph.spi[0].slave_dma_busy() || self.periph.spi[1].slave_dma_busy() { self.spi_slave_dma_step(); }
         // Keep the machine's post-tick hook running while a light-sleep
         // wake is pending un-wait (see ClassicRtc::light_woke): otherwise
@@ -1246,6 +1313,76 @@ mod tests {
         assert!(b.dma_read_chain(first, 1).is_none());
         assert!(b.dma_write_chain(first, &[42]).is_none());
         assert!(b.periph.uart[0].tx_out.is_empty());
+    }
+
+    /// Bus-level SDMMC: the register sequence the S3 browser cell drives
+    /// (CMD0/8, CMD55/ACMD41, CMD2/3/7 to tran, then CMD24 write block 5 and
+    /// CMD17 read it back through the IDMAC), on the classic host at
+    /// 0x3ff68000 with the card on slot 0. Every command must complete within
+    /// its CMD write: the bus runs the host there, as the S3 bus does.
+    #[test]
+    fn classic_sdmmc_bus_cmd24_write_cmd17_read_round_trip_byte_exact() {
+        const SDMMC: u32 = 0x3ff6_8000;
+        let send = |b: &mut SocBus, index: u32, arg: u32, flags: u32| -> u32 {
+            b.write32(SDMMC + 0x44, 0xffff_ffff).unwrap();
+            b.write32(SDMMC + 0x28, arg).unwrap();
+            b.write32(SDMMC + 0x2c, 1 << 31 | flags | index).unwrap();
+            assert_eq!(b.read32(SDMMC + 0x2c).unwrap() >> 31, 0, "CMD{index} taken within the write");
+            let r = b.read32(SDMMC + 0x44).unwrap();
+            b.write32(SDMMC + 0x44, r).unwrap();
+            r
+        };
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        esp_soc::SocBus::attach_sd_card(&mut b, Box::new(esp_periph::sdmmc::MemStore(vec![0; 1 << 20])), Default::default()).unwrap();
+        assert_eq!(b.periph.sdmmc.devices.len(), 1, "card attached by the SocBus override");
+        b.write32(SDMMC, 7 | (1 << 4)).unwrap(); // controller/FIFO/DMA reset, INT_ENABLE
+        assert_eq!(send(&mut b, 0, 0, 0), 1 << 2, "CMD0 CMD_DONE");
+        assert_eq!(send(&mut b, 8, 0x1aa, 1 << 6), 1 << 2, "CMD8 CMD_DONE");
+        assert_eq!(b.read32(SDMMC + 0x30).unwrap(), 0x1aa, "R7 echoes the check pattern");
+        let mut ocr = 0;
+        for _ in 0..100 {
+            send(&mut b, 55, 0, 1 << 6);
+            send(&mut b, 41, 0x40ff_8000, 1 << 6);
+            ocr = b.read32(SDMMC + 0x30).unwrap();
+            if ocr & (1 << 31) != 0 { break; }
+        }
+        assert_ne!(ocr & (1 << 31), 0, "ACMD41 ready: {ocr:#x}");
+        send(&mut b, 2, 0, (1 << 6) | (1 << 7));
+        send(&mut b, 3, 0, 1 << 6);
+        let rca = b.read32(SDMMC + 0x30).unwrap() >> 16;
+        send(&mut b, 7, rca << 16, 1 << 6);
+        let (desc, buf, buf2) = (DRAM_LOW + 0x1000, DRAM_LOW + 0x2000, DRAM_LOW + 0x3000);
+        let arm = |b: &mut SocBus, data: u32| {
+            b.write32(desc, (1 << 31) | (1 << 4) | (1 << 2)).unwrap(); // OWN|CH|LD
+            b.write32(desc + 4, 512).unwrap();
+            b.write32(desc + 8, data).unwrap();
+            b.write32(desc + 12, 0).unwrap();
+            b.write32(SDMMC, (1 << 4) | (1 << 25) | (1 << 5)).unwrap(); // INT_ENABLE|USE_INTERNAL_DMA|FIFO reset
+            b.write32(SDMMC + 0x80, (1 << 7) | (1 << 1)).unwrap(); // BMOD DE|FB
+            b.write32(SDMMC + 0x90, 0x337).unwrap(); // IDINTEN
+            b.write32(SDMMC + 0x24, 0xffff_ffff).unwrap(); // INTMASK
+            b.write32(SDMMC + 0x20, 512).unwrap(); // BYTCNT
+            b.write32(SDMMC + 0x1c, 512).unwrap(); // BLKSIZ
+            b.write32(SDMMC + 0x88, desc).unwrap(); // DBADDR
+            b.write32(SDMMC + 0x84, 1).unwrap(); // PLDMND
+        };
+        let pattern: Vec<u8> = (0..512).map(|i| ((i * 7) ^ (i >> 2)) as u8).collect();
+        b.load_bytes(buf, &pattern).unwrap();
+        arm(&mut b, buf);
+        let r = send(&mut b, 24, 5, (1 << 6) | (1 << 9) | (1 << 10)); // RESP|DATA|WRITE, block 5
+        assert_ne!(r & (1 << 3), 0, "CMD24 DATA_OVER within the write: {r:#x}");
+        assert_eq!(b.read32(desc).unwrap() >> 31, 0, "descriptor handed back to the CPU");
+        assert_eq!(b.periph.sdmmc.stats.bytes_written, 512);
+        b.load_bytes(buf2, &[0; 512]).unwrap();
+        arm(&mut b, buf2);
+        let r = send(&mut b, 17, 5, (1 << 6) | (1 << 9)); // RESP|DATA, block 5
+        assert_ne!(r & (1 << 3), 0, "CMD17 DATA_OVER within the write: {r:#x}");
+        assert_eq!(b.periph.sdmmc.stats.bytes_read, 512);
+        let mut got = [0u8; 512];
+        for (i, w) in got.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            w.copy_from_slice(&b.read32(buf2 + 4 * i as u32).unwrap().to_le_bytes());
+        }
+        assert_eq!(&got, pattern.as_slice(), "block 5 round-trips byte-exact");
     }
 
     #[test]

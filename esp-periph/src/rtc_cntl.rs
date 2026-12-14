@@ -63,14 +63,18 @@ impl RtcCntl {
     /// PADn_DATA fields. Enabled = TOUCH_SCAN_PAD_MAP (0x110 bits [24:10]) & TOUCH_OUTEN
     /// (SENS+0x5c bits [14:0]); results land in SENS+0xa4.. STATUSn and CHN_ST MEAS_DONE/
     /// PAD_ACTIVE (IDF v5.5.4 soc/esp32s3 sens_reg.h:565-613,:735-781; rtc_cntl_reg.h:2925-2943).
+    /// Mask bits are pad-numbered (`touch_ll_enable_channel_mask`: pad1 = BIT(1),
+    /// pad0 = the denoise channel; `touch_ll_get_active_channel_mask` likewise),
+    /// while PADn_DATA is `sar_touch_status[pad-1]` (`touch_ll_read_chan_data`).
     fn touch_measure(&mut self) {
         let enabled = ((self.ram.read(0x110) >> 10) & 0x7fff) & (self.ram.read(0x85c) & 0x7fff);
         let mut active = 0u16;
-        for idx in 0..14usize {
-            let on = enabled & (1 << idx) != 0;
-            let count = if !on { 0 } else if self.touch_touched[idx] { 300 } else { 1000 };
-            if on && self.touch_touched[idx] { active |= 1 << idx; }
-            let off = 0x8a4 + 4 * idx as u32;
+        for pad in 1..=14usize {
+            let on = enabled & (1 << pad) != 0;
+            let touched = self.touch_touched[pad - 1];
+            let count = if !on { 0 } else if touched { 300 } else { 1000 };
+            if on && touched { active |= 1 << pad; }
+            let off = 0x8a4 + 4 * (pad - 1) as u32;
             self.ram.write(off, (self.ram.read(off) & !0x3f_ffff) | count.min(0x3f_ffff));
         }
         self.touch_active = active;

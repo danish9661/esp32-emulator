@@ -135,6 +135,14 @@ impl esp_soc::SocBus for SocBus {
         self.periph.refresh_work();
         r
     }
+    fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> {
+        self.periph.wifi.link.take_espnow_frames()
+    }
+    fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        let r = self.periph.wifi.link.receive_espnow_frame(frame);
+        self.periph.refresh_work();
+        r
+    }
     fn set_mac(&mut self, mac: [u8; 6]) {
         // BLK1 words 0x44/0x48 hold the factory MAC (esp_periph::Efuse::new layout); keep the
         // rest of word 0x48 (the bits efuse_c3 leaves over the MAC bytes).

@@ -2079,10 +2079,14 @@ pub struct Peripherals {
     /// components/soc/esp32/register/soc/reg_base.h:53; register offsets in
     /// sdmmc_reg.h:10-59), the shared DesignWare core as wired on the S3.
     /// Boxed, as on the S3, so unused it adds a pointer, not its registers.
-    /// The classic bus DMA run/route integration (pin routing, IDMAC memory
-    /// window) is not wired here: `run` is driven by the owning bus, as the
-    /// S3 bus does; the per-peripheral proof below drives it directly.
+    /// The bus drives it as the S3 bus does: `sdmmc_pre_access` below refreshes
+    /// the route and card-detect inputs before each access, and the bus runs
+    /// the pending command/IDMAC transfer through its DRAM DMA window.
     pub sdmmc: Box<esp_periph::sdmmc::Sdmmc>,
+    /// Clock cycles already elapsed when this `Peripherals` replaced its
+    /// predecessor at a reboot, so `sdmmc.now_ns` never runs backwards across
+    /// the reset (the S3's `sd_cycle_base`, esp32s3/src/periph.rs).
+    pub sd_cycle_base: u64,
     /// Ethernet MAC at DR_REG_EMAC_BASE 0x3FF69000 (reg_base.h:54): DMA block 0x69
     /// (EXT at +0x800 inside it) and MAC block 0x6a, esp32.peripherals.ld:35-37.
     pub emac: Box<crate::eth::ClassicEmac>,
@@ -2169,6 +2173,9 @@ impl DeviceSet for Peripherals {
             // Writes are not synced: a guest store to +0x24 lands in storage as
             // before but the next read re-syncs, so it cannot forge pin levels
             // (RO semantics; classic has no RTC_GPIO_IN_NEXT_CFG to source).
+            // SDMMC: emulated time, the slot route and CDETECT/WRTPRT from the
+            // matrix inputs, as the S3's `sdmmc_pre_access` does (its block arm).
+            0x68 => self.sdmmc_pre_access(),
             0x48 if !write && off == 0x400 + crate::adc::RTC_GPIO_IN_OFF => {
                 let live = crate::adc::rtc_gpio_in_value(self.gpio.gpio.input, &self.adc.rtc_io);
                 self.adc.rtc_io.write(crate::adc::RTC_GPIO_IN_OFF, live);
@@ -2229,7 +2236,7 @@ impl Peripherals {
             fe: crate::wifi::FrontEnd::default(),
             adc: ClassicAdc::new(),
             i2s: [crate::i2s::ClassicI2s::for_port(0), crate::i2s::ClassicI2s::for_port(1)],
-            sdmmc: Box::new(esp_periph::sdmmc::Sdmmc::new(esp_periph::sdmmc::SdmmcLayout::Esp32)),
+            sdmmc: Box::new(esp_periph::sdmmc::Sdmmc::new(esp_periph::sdmmc::SdmmcLayout::Esp32)), sd_cycle_base: 0,
             emac: Box::new(crate::eth::ClassicEmac::new()),
         };
         for uart in &mut p.uart { uart.write(0x20, 1 << 27); }
@@ -2251,6 +2258,43 @@ impl Peripherals {
             else { uart.0.int_raw |= esp_periph::uart::INT_FRM_ERR; }
         }
     }
+    /// Total clock ticks this peripheral set has lived through (the S3's
+    /// `clock_cycles`, esp32s3/src/periph.rs): the reboot carry for
+    /// `sd_cycle_base`.
+    pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
+
+    /// The card answers on slot 0. Unlike the S3, the classic host's clock,
+    /// command and data lines are IO_MUX pins, not GPIO-matrix signals: the
+    /// classic signal map has no SDHOST_CCLK_OUT (IDF v5.5.4
+    /// components/soc/esp32/include/soc/gpio_sig_map.h: HOST_CARD_DETECT_N_1/2
+    /// are 97/98, HOST_CARD_WRITE_PRT_1/2 are 99/100, and no clock signal
+    /// follows), so there is no routed slot to follow as `Peripherals::sd_routes`
+    /// does on the S3; the socket card is on slot 0, as on the P4.
+    pub fn sd_routes(&self) -> [Option<usize>; esp_periph::sdmmc::SLOTS] {
+        let mut r = [None; esp_periph::sdmmc::SLOTS];
+        if !self.sdmmc.devices.is_empty() { r[0] = Some(0); }
+        r
+    }
+
+    /// Before an SDMMC access: emulated time for the card, the slot route, and
+    /// CDETECT and WRTPRT from the card-detect and write-protect matrix inputs
+    /// (HOST_CARD_DETECT_N_1/2 = 97/98, HOST_CARD_WRITE_PRT_1/2 = 99/100,
+    /// gpio_sig_map.h above), as the S3's `sdmmc_pre_access` does. An input no
+    /// pin drives reads as its idle constant (card present, not protected),
+    /// the model's reset values. Out of line, so `pre_access` stays small.
+    /// The tick rate is `uart_pace_hz`'s: the clock tree counts the same
+    /// reference ticks the bus tick advances (periph.rs `uart_pace_hz`).
+    #[cold]
+    #[inline(never)]
+    fn sdmmc_pre_access(&mut self) {
+        self.sdmmc.now_ns = ((self.sd_cycle_base + self.clock.cycles()) as u128 * 1_000_000_000 / self.uart_pace_hz() as u128) as u64;
+        self.sdmmc.route = self.sd_routes();
+        let cd = (self.gpio.signal_input(97).unwrap_or(false) as u32) | ((self.gpio.signal_input(98).unwrap_or(false) as u32) << 1);
+        let wp = (self.gpio.signal_input(99).unwrap_or(false) as u32) | ((self.gpio.signal_input(100).unwrap_or(false) as u32) << 1);
+        self.sdmmc.card_detect_n = cd;
+        self.sdmmc.write_protect = wp;
+    }
+
     pub fn block_name(block: u32) -> &'static str {
         match block {
             0x01 => "AES",
@@ -4477,8 +4521,8 @@ mod tests {
         p.write32(SDMMC, (1 << 4) | (1 << 0) | (1 << 2)); // INT_ENABLE | controller+DMA reset
         assert_eq!(p.read32(SDMMC) & 0b111, 0, "reset strobes read back cleared");
         assert_ne!(p.read32(SDMMC) & (1 << 4), 0, "INT_ENABLE kept");
-        // A real card on slot 0; the classic bus route/DMA run is deferred
-        // (see the field doc), so this peripheral test routes and runs directly.
+        // A real card on slot 0; this peripheral-level proof routes and runs
+        // directly (the bus-level CMD24/CMD17 round-trip is in bus.rs tests).
         let card = esp_periph::sdmmc::SdCard::new(Box::new(esp_periph::sdmmc::MemStore(vec![0; 1 << 20]))).unwrap();
         let idx = p.sdmmc.attach(Box::new(card));
         p.sdmmc.route = [Some(idx), None];

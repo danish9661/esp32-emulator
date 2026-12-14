@@ -345,6 +345,11 @@ impl<S: Soc> Machine<S> {
         let e = elf::parse(rom_elf)?;
         for s in &e.segments {
             if s.data.is_empty() { continue; }
+            // Skip PT_LOADs at p_vaddr 0 (the C5/S31 ROMs' .eh_frame LOAD at
+            // vaddr=paddr=0): address 0 is unmapped on every chip here, so such a
+            // segment is never a load target. Verified over the local ROM ELFs:
+            // all other chips' non-empty segments start 0x3fcd7000/0x40000000-class.
+            if s.vaddr == 0 { continue; }
             self.bus.load_bytes(s.vaddr, &s.data)?;
             // the mask ROM also holds the initialiser image at paddr (copied by the reset handler)
             if s.paddr != s.vaddr { let _ = self.bus.load_bytes(s.paddr, &s.data); }

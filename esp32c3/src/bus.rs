@@ -1109,6 +1109,28 @@ mod tests {
         assert_eq!(bus.read32(first).unwrap() >> 30 & 1, 0, "descriptor 0 was not filled a second time");
     }
 
+    /// ESP-NOW peer delivery with no access point attached (pure `esp_now_init`):
+    /// the `SocBus` seam queues the frame and the tick lands it in the RX ring.
+    /// The S3 twin is `espnow_peer_frame_delivers_without_an_access_point`.
+    #[test]
+    fn espnow_peer_frame_delivers_without_an_access_point() {
+        use esp_soc::SocBus as _;
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[0x10, 0x00, 0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        bus.periph.wifi.link.station_tx(&frame, 0);
+        assert_eq!(bus.take_espnow_frames(), vec![frame.clone()], "guest ESP-NOW TX drains at the SocBus seam");
+        bus.receive_espnow_frame(&frame).unwrap();
+        bus.periph.wifi.rx_next = RX_DESC & 0xfffff;
+        arm_rx_desc(&mut bus, RX_DESC, RX_DESC + 0x200, 0);
+        wifi_air_round(&mut bus);
+        assert_eq!(bus.periph.wifi.link.rx_frames(), 1, "peer frame landed in the guest RX ring");
+        assert_eq!(bus.read8(RX_DESC + 0x200 + 48).unwrap(), 0xd0, "frame after the 48-byte rx_ctrl header");
+    }
+
     /// EX265: reading ahead returns `fetch`'s bytes wherever it succeeds, `None` where it faults,
     /// and never records the fault.
     #[test]

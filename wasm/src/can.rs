@@ -15,7 +15,7 @@
 use super::{bytes, Emu, MachineKind};
 use esp_periph::twai::{CanFrame, Twai, FLAG_BRS, FLAG_EXT, FLAG_FD, FLAG_RTR};
 
-/// The controller `ctrl` of a machine, if the chip has one: S3/C3/classic have TWAI0 only,
+/// The controller `ctrl` of a machine, if the chip has one: S3/C3/classic/H2 have TWAI0 only,
 /// the C6 TWAI0/1, the P4 TWAI0/1/2. The P4+C6 co-simulation and the S31 (no CAN base or
 /// interrupt is verified for it in this tree: IDF v6.1 headers are absent here, and
 /// `esp32s31` references no TWAI/CAN register) answer `None` — unsupported.
@@ -25,6 +25,7 @@ fn ctrl_mut(m: &mut MachineKind, ctrl: u32) -> Option<&mut Twai> {
         MachineKind::C3(m) if ctrl == 0 => Some(&mut m.bus.periph.twai),
         MachineKind::Esp32(m) if ctrl == 0 => Some(&mut m.bus.periph.twai),
         MachineKind::C6(m) => m.bus.periph.twai.get_mut(ctrl as usize),
+        MachineKind::H2(m) if ctrl == 0 => Some(&mut m.bus.periph.twai[0]),
         MachineKind::P4(m) => m.bus.periph.twai.get_mut(ctrl as usize),
         MachineKind::P4Rev3(m) => m.bus.periph.twai.get_mut(ctrl as usize),
         _ => None,
@@ -65,6 +66,7 @@ pub unsafe extern "C" fn esp32sim_can_receive(e: *mut Emu, ctrl: u32, ptr: *cons
         MachineKind::S3(m) => m.sync_irq(),
         MachineKind::C3(m) => m.sync_irq(),
         MachineKind::C6(m) => m.sync_irq(),
+        MachineKind::H2(m) => m.sync_irq(),
         MachineKind::Esp32(m) => m.sync_irq(),
         MachineKind::P4(m) => m.sync_irq(),
         MachineKind::P4Rev3(m) => m.sync_irq(),
@@ -92,6 +94,7 @@ pub unsafe extern "C" fn esp32sim_can_take(e: *mut Emu) -> usize {
         MachineKind::C3(m) => drain(&mut m.bus.periph.twai, 0, &mut out),
         MachineKind::Esp32(m) => drain(&mut m.bus.periph.twai, 0, &mut out),
         MachineKind::C6(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
+        MachineKind::H2(m) => drain(&mut m.bus.periph.twai[0], 0, &mut out),
         MachineKind::P4(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
         MachineKind::P4Rev3(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
         _ => {}

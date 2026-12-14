@@ -2,7 +2,10 @@ use super::*;
 
 #[test]
 fn stopwatch_memory_defaults_preserve_other_boards_and_explicit_overrides() {
-    for (board, flash, psram) in [("stopwatch", 16, 8), ("waveshare-amoled18-v2", 8, 2)] {
+    // A 2 MB PSRAM request has no octal density code on the S3 and coheres up to
+    // the smallest coded chip (4 MB; `bus::coherent_psram_size`), so MR2 never
+    // claims pages past the backing array.
+    for (board, flash, psram) in [("stopwatch", 16, 8), ("waveshare-amoled18-v2", 8, 4)] {
         let options = parse(&["esp32sim".into(), "--board".into(), board.into()], "esp32s3");
         let machine = setup_s3(&options);
         assert_eq!(machine.bus.flash.len(), flash << 20);
@@ -11,7 +14,7 @@ fn stopwatch_memory_defaults_preserve_other_boards_and_explicit_overrides() {
     let options = parse(&["esp32sim".into(), "--board".into(), "stopwatch".into(), "--flash-mb".into(), "8".into(), "--psram-mb".into(), "2".into()], "esp32s3");
     let machine = setup_s3(&options);
     assert_eq!(machine.bus.flash.len(), 8 << 20);
-    assert_eq!(machine.bus.psram.len(), 2 << 20);
+    assert_eq!(machine.bus.psram.len(), 4 << 20);
 }
 
 #[test]

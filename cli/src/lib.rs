@@ -25,7 +25,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --rom F               the chip's mask ROM ELF; default: $ESP32SIM_ROM_DIR, then ~/.espressif/tools/esp-rom-elfs/*/");
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, none;");
-    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
     eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, esp32dev, none;");
     eprintln!("                        waveshare-ros-driver,sim=HOST:PORT links a physics simulation and implies --realtime;");
     eprintln!("                        classic, S3, C6: socket:PATH or tcp:HOST:PORT, a board in another process: docs/socket-board.md)");
@@ -38,7 +38,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        SPI     SCLK:MOSI:CS:DC:st7735|ili9341|ili9486|ili9488  a bit-banged DCS panel");
     eprintln!("                        SPI     SCLK:MOSI:CS:RS:nt7534|st7565  a 128x64 monochrome panel");
     eprintln!("                        QSPI    HOST:WIDTH:HEIGHT:XOFF:co5300  a panel on a GP-SPI host");
-    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C5, C6 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
+    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C5, C6, H2 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
     eprintln!("  --max-seconds S       stop after S emulated seconds (always give one: the run returns)");
     eprintln!("  --console usb|uart0|both|none   which consoles to print (uart0 shows the ROM and bootloader)");
     eprintln!("  --imu-motion N        scripted sensor motion: 0 at rest, 1 the 30 s tilt/flip/shake script");
@@ -451,10 +451,11 @@ pub fn run_cli(default_chip: &str) {
         "c3" | "esp32c3" => { let m = setup_c3(&o); run(m, &o) }
         "c6" | "esp32c6" => { let m = setup_c6(&o); run(m, &o) }
         "c5" | "esp32c5" => { let m = setup_c5(&o); run(m, &o) }
+        "h2" | "esp32h2" => { let m = setup_h2(&o); run(m, &o) }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, p4 or s31", c); std::process::exit(2) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, p4 or s31", c); std::process::exit(2) }
     }
 }
 
@@ -944,6 +945,32 @@ fn setup_c5(o: &Opts) -> esp32c5::Machine {
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi_mac.link, o);
+    m
+}
+
+/// The ESP32-H2: cloned from the C6 setup (see esp32h2/H2-DELTA.md for what is and is not
+/// yet verified on the H2). No socket-board routing here, mirroring the S31 setup, and no
+/// Wi-Fi: the H2 silicon has none, so the Wi-Fi flags are refused up front (the trait
+/// defaults would error anyway) instead of attaching a phantom access point.
+fn setup_h2(o: &Opts) -> esp32h2::Machine {
+    let mut m = esp32h2::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xde]), o.flash_mb.unwrap_or(4) << 20);
+    m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
+    for (flag, on) in [("--wifi", !o.wifi.is_empty()), ("--wifi-sta", o.wifi_sta.is_some()), ("--wifi-radius", o.wifi_radius.is_some()), ("--wifi-nearby", !o.wifi_nearby.is_empty())] {
+        if on { eprintln!("{} is not available on the H2: ESP32-H2 has no Wi-Fi (802.15.4/BLE radio only)", flag); std::process::exit(2); }
+    }
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+        if on { eprintln!("{} is not available on the H2", flag); std::process::exit(2); }
+    }
+    if let Some(p) = &o.efuse_regs {
+        // H2 DR_REG_EFUSE_BASE 0x600b0800 (IDF v5.5.4
+        // soc/esp32h2/register/soc/reg_base.h:57 — the same base as the C6).
+        let n = load_shared_efuse_regs(&mut m.bus.periph.efuse.ram, 0x600b_0800, p);
+        eprintln!("[emu] loaded {} efuse words from {}", n, p);
+    }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = esp32h2::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-h2-lcd147 or xiao-esp32h2 on the H2", name); std::process::exit(2) });
+    m.bus.attach_board_devices();
     m
 }
 

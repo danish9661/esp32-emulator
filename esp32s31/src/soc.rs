@@ -388,17 +388,66 @@ impl SocBus {
         self.deliver_spi();
     }
 
+    /// Physical routes of a GP-SPI transaction, decoded from the pads the way
+    /// `esp_soc::pins::PinRoutes::spi_pins` does for the shared-pad chips (the S31 pads are a
+    /// local model, so the decode runs over `Pads::routed_signal`/`drive` instead). Signals:
+    /// SPI2_CK/Q/D/CS0..5 = 53/54/55/62..67 and SPI3_CK/Q/D/CS0/CS1/CS2 = 47/48/49/52/46/45
+    /// (IDF master components/soc/esp32s31/include/soc/gpio_sig_map.h SPI2_*_PAD_OUT_IDX /
+    /// SPI3_*_PAD_OUT_IDX; SPI3 has no CS3..5 signals, as on the S3). Native IO_MUX SPI
+    /// functions are not decoded (no S31 native-pin table in-tree); matrix routes and
+    /// software-GPIO chip selects cover the bridge-slave dispatch. MISO follows the same
+    /// FUNC_IN_SEL_CFG word `counters::route_level` reads (SIG_IN_SEL bit 9, pin bits 7:0;
+    /// an inverted route reports no pin, as `PinRoutes::input_pin` does).
+    fn spi_pins(&self, host: u8) -> esp_soc::board::SpiPins {
+        const NO_SIGNAL: u32 = u32::MAX;
+        // CLK, MISO(Q), MOSI(D), CS0..5 matrix signals per host.
+        let signals: [u32; 9] = if host == 2 { [53, 54, 55, 62, 63, 64, 65, 66, 67] } else { [47, 48, 49, 52, 46, 45, NO_SIGNAL, NO_SIGNAL, NO_SIGNAL] };
+        let spi = if host == 2 { &self.inner.spi2 } else { &self.inner.spi3 };
+        let user = spi.read(0x10);
+        let mut pins = esp_soc::board::SpiPins::default();
+        for pin in 0..62usize {
+            if let Some((signal, _)) = self.inner.pads.routed_signal(pin) {
+                if signal == signals[0] { pins.sclk |= 1 << pin; }
+                if user & (1 << 31 | 1 << 30 | 1 << 27) != 0 && signal == signals[2] { pins.mosi |= 1 << pin; }
+                for cs in 0..6 {
+                    if signals[3 + cs] == signal && spi.read(0x20) & ((1 << cs) | (1 << (cs + 7))) == 0 { pins.cs |= 1 << pin; }
+                }
+            }
+            // A software-output pin driving low is an asserted manual chip select.
+            if self.inner.pads.drive(pin) == Ok(crate::pads::Drive::Low) { pins.cs |= 1 << pin; }
+        }
+        if user & (1 << 28) != 0 {
+            let key = crate::pads::GPIO_BASE + 0x2f4 + 4 * signals[1];
+            if let Some(&cfg) = self.inner.unmodelled.get(&key) {
+                let pin = cfg & 0xff;
+                if cfg & (1 << 9) != 0 && cfg & (1 << 8) == 0 && self.inner.pads.programmed_state(pin as usize).is_some() {
+                    pins.miso = Some(pin as u8);
+                }
+            }
+        }
+        pins
+    }
+
     /// GP-SPI2 and GP-SPI3 transactions: the DMA data phase first (when the channel runs), then the board.
+    /// A board that opts into pin routes (the host bridge once a slave registers) receives the
+    /// transaction through `spi_transfer_pins` with the routed pins, so its CS-keyed slaves can
+    /// answer; every other board keeps the plain `spi_transfer` (FD) delivery unchanged.
     fn deliver_spi(&mut self) {
         if self.inner.spi2.dma_tx_pending.is_some() && self.inner.spi_dma_tx(2) { self.irq_dirty = true; }
         if self.inner.spi3.dma_tx_pending.is_some() && self.inner.spi_dma_tx(3) { self.irq_dirty = true; }
         if let Some(transfer) = self.inner.spi2.take_transfer() {
-            let rx = self.board.spi_transfer(2, &transfer.tx, transfer.rx_len);
+            let rx = if self.board.uses_spi_pins() {
+                let pins = self.spi_pins(2);
+                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
+            } else { self.board.spi_transfer(2, &transfer.tx, transfer.rx_len) };
             self.inner.spi2.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
         if let Some(transfer) = self.inner.spi3.take_transfer() {
-            let rx = self.board.spi_transfer(3, &transfer.tx, transfer.rx_len);
+            let rx = if self.board.uses_spi_pins() {
+                let pins = self.spi_pins(3);
+                self.board.spi_transfer_pins(3, pins, &transfer.tx, transfer.rx_len)
+            } else { self.board.spi_transfer(3, &transfer.tx, transfer.rx_len) };
             self.inner.spi3.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
@@ -926,6 +975,10 @@ impl esp_soc::SocBus for SocBus {
     fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
         self.inner.wifi_mac.link.receive_espnow_frame(frame)
     }
+    fn set_phy_link(&mut self, up: bool) -> Result<(), String> {
+        self.inner.emac.set_phy_link(up);
+        Ok(())
+    }
     // Bluetooth host side, by way of the shared session (`ble.rs`), the C6 mount's
     // overrides modulo its guest hooks: the S31 has no guest transport hook
     // wired yet, so enabling only arms the session (see `ble.rs`).
@@ -968,6 +1021,27 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { self.inner.usb_otg.link.as_deref_mut() }
+    /// The downstream device function on the DWC2 host port: delegates to the inherent
+    /// `S31Bus::set_usb_host_peer` on the mounted DWC2.
+    fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) -> Result<(), String> {
+        self.inner.set_usb_host_peer(peer, speed);
+        self.irq_dirty = true;
+        Ok(())
+    }
+    /// The card goes in slot 0's socket (IOMUX pads, `SOC_SDMMC_USE_IOMUX`;
+    /// `SdmmcS31::attach`). The bus runs untimed — the S31 SDMMC clock rate is
+    /// not decoded (`sdmmc.rs` header) — so `--sd-timing` is refused, as on the S3.
+    fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
+        if config.timed_bus { return Err("a timed SD bus needs the SDMMC clock tree, which the ESP32-S31 model does not decode".into()); }
+        let mut card = esp_periph::sdmmc::SdCard::with_config(image, config)?;
+        let what = format!("{}, {} blocks ({}), serial {:08x}, programming {} us, on slot 0", card.describe(), card.blocks(),
+                           if card.sdxc() { "SDXC" } else { "SDHC" }, card.serial(), card.config.prg_ns / 1000);
+        esp_periph::sdmmc::SdDevice::set_log(&mut card, self.inner.sdmmc.host.logging());
+        self.inner.sdmmc.host.devices.clear();
+        self.inner.sdmmc.host.route = [None; esp_periph::sdmmc::SLOTS];
+        self.inner.sdmmc.attach(0, Box::new(card));
+        Ok(what)
+    }
 
     fn refresh_irq(&mut self) -> bool {
         self.refresh_clic_inputs();
@@ -1082,6 +1156,11 @@ impl esp_soc::SocBus for SocBus {
         { let mut ble = std::mem::take(&mut self.inner.ble); let cycles = self.cycles; ble.reset(cycles); inner.ble = ble; }
         // The Ethernet relay selection is host-side too (classic EMAC reset keeps it).
         inner.emac.relay = self.inner.emac.relay;
+        // The card in the socket and its counters are host-side too: they survive
+        // the reset, route included, as on the S3 and classic.
+        inner.sdmmc.host.devices = std::mem::take(&mut self.inner.sdmmc.host.devices);
+        inner.sdmmc.host.stats = self.inner.sdmmc.host.stats;
+        inner.sdmmc.host.route = self.inner.sdmmc.host.route;
         self.inner = inner;
         self.timed = 0;
         self.board.guest_reset(self.board_ns, cause);    // the board's clock here is emulated ns
@@ -1243,6 +1322,10 @@ impl esp_soc::SocBus for SocBus {
             .map(|(n, i)| format!("\nesp32s31: I2S{n} TX {} frames at {} Hz, RX {} bytes to DMA (RX rate {:?}, RX_CONF {:#x}, RX_CONF1 {:#x})", i.frames_out, i.sample_rate, i.bytes_in, i.rx_rate(), i.read(0x20), i.read(0x28))).collect::<String>() + if board.is_empty() { "" } else { "\n" } + &board
             + if wifi.is_empty() { "" } else { "\n" } + &wifi
             + &self.inner.periph.usb.usj.report().map_or(String::new(), |u| format!("\n{u}"))
+            + &if !self.inner.sdmmc.host.devices.is_empty() || self.inner.sdmmc.host.stats.commands > 0 {
+                let sd = &self.inner.sdmmc.host.stats;
+                format!("\nesp32s31: SDMMC {} commands ({} unanswered), {} bytes read, {} written", sd.commands, sd.timeouts, sd.bytes_read, sd.bytes_written)
+            } else { String::new() }
     }
 }
 

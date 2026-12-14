@@ -100,6 +100,9 @@ pub struct SarAdc {
     pub now_cycles: u64,
     c6: bool,
     s3: bool,
+    /// ESP32-H2 channel table (5 channels: ADC1 ch0..4 = GPIO1..5); layout/calibration
+    /// stay the C6 ones (`c6` is also set), only `adc_pin` differs.
+    h2: bool,
     ram: RegRam,
     raw: u32,
     // DIGI continuous state; zero work while idle (tick is clock-gated by `digi_on`).
@@ -126,12 +129,16 @@ pub struct SarAdc {
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
-        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, ram: RegRam::new(), raw: 0,
+        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, h2: false, ram: RegRam::new(), raw: 0,
                patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, digi_on_cached: false, int_ena_cached: 0 }
     }
     /// The S3 APB SARADC: separate pattern tables and data-status registers per unit and
     /// no ONETIME_SAMPLE register (one-shot runs through RTC SENS on that chip).
     pub fn new_s3(cpu_hz: u64) -> Self { Self { s3: true, ..Self::new(false, cpu_hz) } }
+    /// The ESP32-H2 APB SARADC: the C6 register layout and calibration with the H2
+    /// channel table (IDF v5.5.4 soc/esp32h2/include/soc/adc_channel.h:8-19: one unit,
+    /// channels 0..4 on GPIO1..5; `SOC_ADC_CHANNEL_NUM (5)`, soc_caps.h:120).
+    pub fn new_h2(cpu_hz: u64) -> Self { Self { c6: true, h2: true, ..Self::new(true, cpu_hz) } }
     // Layout offsets (see the module doc for the header lines). The S3 differs from C3/C6 in
     // the pattern tables (per unit), the data-status registers (not contiguous), the
     // interrupt block and DMA_CONF; CTRL/CTRL2 fields and the INT/DMA_CONF bit layouts match.
@@ -154,6 +161,10 @@ impl SarAdc {
     /// ADC pad for a (unit, channel), as the one-shot path maps it. S3: ADC1 ch n is GPIO
     /// n+1, ADC2 ch n is GPIO n+11 (soc/esp32s3 adc_periph.c channel map).
     fn adc_pin(&self, unit: u32, ch: u32) -> Option<u8> {
+        if self.h2 {
+            // H2: ADC1 ch0..4 = GPIO1..5 (adc_channel.h:8-19); unit 1 and ch5+ do not exist.
+            return match (unit, ch) { (0, 0..=4) => Some((ch + 1) as u8), _ => None };
+        }
         if self.s3 {
             return match (unit, ch) { (0, 0..=9) => Some((ch + 1) as u8), (1, 0..=9) => Some((ch + 11) as u8), _ => None };
         }

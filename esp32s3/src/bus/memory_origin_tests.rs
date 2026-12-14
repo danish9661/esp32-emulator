@@ -264,3 +264,68 @@ fn psram_spi1_cs1_write_and_mmu_window_share_the_array() {
     bus.write32(DBUS_LOW + 0x90, 0xdead_beef).unwrap();
     assert_eq!(bus.psram[0x90..0x94], 0xdead_beefu32.to_le_bytes(), "and a window write lands in the array");
 }
+
+/// The ESP-IDF v5.5.4 octal-PSRAM bring-up at register level, from a 2 MiB size
+/// request (the S3 machine/CLI/front-end default): `s_init_psram_mode_reg`
+/// (esp_psram_impl_octal.c:116-149: REG_READ/WRITE 0x4040/0xC0C0 on SPI1 CS1),
+/// `s_check_psram_connected` (:230-263: SYNC_WRITE 0x8080 / SYNC_READ 0x0000 of
+/// 0x5a6b7c8d at address 0), `s_get_psram_mode_reg` (:180-225) sized by MR2's
+/// density alone (:371-375), then `s_psram_mapping`'s MMU programming
+/// (system_layer/esp_psram.c:303, hal/mmu_hal.c:96-102: entry =
+/// physical_page | MMU_SPIRAM). Dummy cycles are programmed by the guest but
+/// carry no data in this model. The guest-visible size must never exceed the
+/// backing array: when it did (a 2 MiB array answering MR2 density 3 = 8 MiB),
+/// the first window store into a physical page past the array faulted
+/// StoreProhibited while the guest registered its PSRAM heap, before setup().
+#[test]
+fn opi_psram_init_sequence_maps_the_mr2_claimed_array() {
+    const SPI1: u32 = 0x6000_2000;
+    let mut bus = SocBus::new(8 << 20, 2 << 20, [0; 6]);
+    // One ROM-style OPI command on SPI1 CS1 (cs_mask BIT(1) -> MISC CS0_DIS),
+    // executed by the CMD write through the peripheral path, as the guest's
+    // esp_rom_opiflash_exec_cmd drives it. Returns W0..W1 after execution.
+    let opi_cmd = |bus: &mut SocBus, cmd: u32, addr: u32, mosi: Option<u32>, miso_bytes: u32, mosi_bytes: u32| -> u32 {
+        bus.write32(SPI1 + 0x34, 1).unwrap();                     // MISC: CS0 disabled, CS1 enabled
+        let mut user = (1 << 31) | (1 << 30);                      // command + address phases
+        if miso_bytes > 0 { user |= 1 << 28; }
+        if mosi_bytes > 0 { user |= 1 << 27; }
+        bus.write32(SPI1 + 0x18, user).unwrap();                   // USER
+        bus.write32(SPI1 + 0x1c, (32 - 1) << 26).unwrap();         // USER1: 32 address bits
+        bus.write32(SPI1 + 0x20, (15 << 28) | cmd).unwrap();       // USER2: 16-bit command
+        bus.write32(SPI1 + 0x4, addr).unwrap();                    // ADDR
+        if miso_bytes > 0 { bus.write32(SPI1 + 0x28, miso_bytes * 8 - 1).unwrap(); }
+        if mosi_bytes > 0 { bus.write32(SPI1 + 0x24, mosi_bytes * 8 - 1).unwrap(); }
+        if let Some(w) = mosi { bus.write32(SPI1 + 0x58, w).unwrap(); }
+        bus.write32(SPI1, 1 << 18).unwrap();                       // CMD.USR: execute now
+        bus.read32(SPI1 + 0x58).unwrap()
+    };
+    // s_init_psram_mode_reg: read MR0/MR1, program lt=1, read_latency=2,
+    // drive_str=0 into MR0, write back, read back.
+    let mr01 = opi_cmd(&mut bus, 0x4040, 0, None, 2, 0);
+    let want_mr0 = (mr01 as u8 & !0x3f) | (1 << 5) | (2 << 2);
+    opi_cmd(&mut bus, 0xc0c0, 0, Some(u32::from(want_mr0) | (mr01 & 0xff00)), 0, 2);
+    let mr01 = opi_cmd(&mut bus, 0x4040, 0, None, 2, 0);
+    assert_eq!(mr01 as u8, want_mr0, "MR0 read-modify-write round-trips over CS1");
+    assert_eq!((mr01 >> 8) as u8, 0x0d, "MR1 vendor id (AP Memory)");
+    // s_check_psram_connected: sync write then read of the reference word.
+    opi_cmd(&mut bus, 0x8080, 0, Some(0x5a6b_7c8d), 0, 4);
+    assert_eq!(opi_cmd(&mut bus, 0x0000, 0, None, 4, 0), 0x5a6b_7c8d, "sync write/read at address 0");
+    // s_get_psram_mode_reg + the density->size table (esp_psram_impl_octal.c:371-375).
+    let mr23 = opi_cmd(&mut bus, 0x4040, 2, None, 2, 0);
+    let guest_pages = match mr23 as u8 & 0x07 {
+        0x1 => 4 << 20, 0x3 => 8 << 20, 0x5 => 16 << 20, 0x7 => 32 << 20, 0x6 => 64 << 20, d => panic!("density {d:#x} has no IDF size"),
+    } / PAGE as usize;
+    assert_eq!(guest_pages * PAGE as usize, bus.psram.len(),
+        "MR2 density {} claims {} MiB of PSRAM but the backing array is {} bytes", mr23 as u8 & 7, (guest_pages * PAGE as usize) >> 20, bus.psram.len());
+    // s_psram_mapping: program every claimed page into the data window, then
+    // round-trip an unaligned word in each (the 0x…8fc heap-block offset class
+    // of the original fault, at DBUS_LOW + 0x508fc among them).
+    for p in 0..guest_pages {
+        bus.write32(MMU_TABLE + 4 * p as u32, p as u32 | MMU_SPIRAM).unwrap();
+        let at = DBUS_LOW + p as u32 * PAGE + 0x8fc;
+        let value = 0xa5c3_0000 | p as u32;
+        if bus.write32(at, value).is_err() { panic!("PSRAM window store faulted at {at:#x} (physical page {p})"); }
+        assert_eq!(bus.read32(at).unwrap(), value, "window round-trip at {at:#x}");
+    }
+    assert_eq!(bus.read32(DBUS_LOW + 0x5_08fc).unwrap() & 0xffff_0000, 0xa5c3_0000, "the 0x3c0508fc-class address");
+}

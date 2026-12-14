@@ -464,7 +464,56 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
-    /// GPIO edges, then a finished GP-SPI transaction, to the board.
+    /// Physical routes of a GP-SPI2 transaction, decoded from the pads the way
+    /// `esp_soc::pins::PinRoutes::spi_pins` does for the shared-pad chips (the P4 has no
+    /// `ChipPins` entry and its matrix input select differs, so the decode runs locally over
+    /// `GpioP4`/`io_mux`). Signals: SPI2_CK/Q/D/CS0..5 = 53/54/55/62..67 and
+    /// SIG_GPIO_OUT = 256 (IDF v5.5.4 components/soc/esp32p4/include/soc/gpio_sig_map.h
+    /// SPI2_*_PAD_OUT_IDX / SIG_GPIO_OUT_IDX). Native IO_MUX SPI2 is function 3 on
+    /// CLK 9 / MOSI 8 / MISO 10 / CS0 7 (soc/spi_pins.h SPI2_FUNC_NUM /
+    /// SPI2_IOMUX_PIN_NUM_*). FUNCn_OUT_SEL_CFG carries OUT_SEL bits 8:0, OUT_INV_SEL
+    /// bit 9, OE_SEL bit 10 and OEN_INV_SEL bit 11 (IDF v5.5.4
+    /// register/hw_ver1/soc/gpio_reg.h), the mask `PinRoutes::matrix_output` applies.
+    /// MISO follows `GpioP4::in_signal`: FUNCn_IN_SEL_CFG bits 5:0 pick a pin or a
+    /// constant (0x3F high, 0x3E low), bit 6 inverts; an inverted route reports no pin.
+    fn spi_pins(&self) -> esp_soc::board::SpiPins {
+        const SIGNALS: [u32; 9] = [53, 54, 55, 62, 63, 64, 65, 66, 67];
+        let g = &self.periph.gpio.g;
+        let mux = |pin: usize| self.periph.io_mux.read(4 + 4 * pin as u32);
+        let function = |pin: usize, f: u32| pin < 57 && mux(pin) & (7 << 12) == f << 12;
+        let matrix_output = |pin: usize, signal: u32| {
+            if !function(pin, 1) { return false; }
+            let sel = g.func_out_sel[pin];
+            sel & 0xbff == signal && (sel & 0x400 == 0 || g.enable & (1u64 << pin) != 0)
+        };
+        let user = self.periph.spi2.read(0x10);
+        let mut pins = esp_soc::board::SpiPins::default();
+        for pin in 0..57usize {
+            if matrix_output(pin, SIGNALS[0]) || (pin == 9 && function(pin, 3)) { pins.sclk |= 1 << pin; }
+            if user & (1 << 31 | 1 << 30 | 1 << 27) != 0 && (matrix_output(pin, SIGNALS[2]) || (pin == 8 && function(pin, 3))) { pins.mosi |= 1 << pin; }
+            // A software-output pin driving low is an asserted manual chip select.
+            if matrix_output(pin, 256) && g.enable & (1u64 << pin) != 0 && g.out & (1u64 << pin) == 0 { pins.cs |= 1 << pin; }
+            for cs in 0..6 {
+                if self.periph.spi2.read(0x20) & ((1 << cs) | (1 << (cs + 7))) == 0
+                    && (matrix_output(pin, SIGNALS[3 + cs]) || (cs == 0 && pin == 7 && function(pin, 3))) { pins.cs |= 1 << pin; }
+            }
+        }
+        if user & (1 << 28) != 0 {
+            let sel = g.func_in_sel[SIGNALS[1] as usize];
+            let pin = (sel & 0x3f) as usize;
+            pins.miso = (sel & 0x40 == 0 && pin < 57 && mux(pin) & (1 << 9) != 0 && function(pin, 1))
+                .then_some(pin as u8)
+                .or_else(|| (pin >= 0x3e && function(10, 3) && mux(10) & (1 << 9) != 0).then_some(10));
+        }
+        pins
+    }
+
+    /// GPIO edges, then a finished GP-SPI transaction, to the board. A board that opts into
+    /// pin routes (the host bridge once a slave registers) receives the transaction through
+    /// `spi_transfer_pins` with the routed pins, so its CS-keyed slaves can answer; every
+    /// other board keeps the plain `spi_transfer` (FD) delivery unchanged. The DMA TX phase
+    /// (`spi2_dma_tx` -> `complete_dma_tx`) lands in this same pending transfer, so DMA
+    /// streaming takes the pins variant too.
     fn deliver_board_events(&mut self) {
         let changes = std::mem::take(&mut self.periph.gpio.g.changes);
         if !changes.is_empty() {
@@ -472,7 +521,10 @@ impl SocBus {
             self.board.gpio_output_at(self.cycles, &changes, self.periph.gpio.g.enable, self.periph.gpio.g.out);
         }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
-            let rx = self.board.spi_transfer(2, &transfer.tx, transfer.rx_len);
+            let rx = if self.board.uses_spi_pins() {
+                let pins = self.spi_pins();
+                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
+            } else { self.board.spi_transfer(2, &transfer.tx, transfer.rx_len) };
             self.periph.spi2.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
@@ -499,6 +551,23 @@ impl SocBus {
         self.periph.attach_sd(pins, dev);
         self.sync_sdio();
     }
+
+    /// Plug a downstream device function on the DWC2 host port (`Dwc2::set_host_peer`),
+    /// mirroring the S3 bus's inherent seam and the S31 one's one-liner: this bus ticks
+    /// the DWC2 every slice (`devices` -> `periph.tick`, then `pending()` -> `run_usb`),
+    /// so installing the peer is enough to have it driven, and the refresh plus dirty
+    /// flag (as in `attach_usb_host`) present a connect edge the install itself makes
+    /// (FHMOD already set) on the interrupt lines at once. The S3 setter's cycle flush
+    /// and tick flag have no P4 analogue: there is no deferred tick queue or budget to
+    /// flush here (every `tick` slice runs `devices` synchronously), and `pending()`
+    /// is already checked unconditionally.
+    pub fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) {
+        self.periph.usb_otg.set_host_peer(peer, speed);
+        esp_periph::Dispatch::refresh_optional(&mut self.periph, crate::periph::USB_OTG_BLOCK);
+        self.irq_dirty = true;
+    }
+    /// A downstream device function is installed on the DWC2 host port.
+    pub fn has_usb_host_peer(&self) -> bool { self.periph.usb_otg.has_host_peer() }
 
     /// Let the USB host on the cable carry out what is due, its transactions moving data through
     /// the core's DMA.
@@ -1175,5 +1244,61 @@ mod tests {
         b.write8(ctrl + 3, 2 << 5).unwrap();                          // priority 2
         assert_eq!(b.read32(ctrl).unwrap(), 0x40c0_0100);
         assert_eq!(b.read8(ctrl + 3).unwrap(), 0x40);
+    }
+
+    /// A board opting into pin routes receives GP-SPI2 transfers through
+    /// `spi_transfer_pins` with the decoded pads (matrix CLK/MOSI/MISO and a
+    /// software-low manual CS); a board that does not opt in keeps the plain
+    /// `spi_transfer` delivery unchanged.
+    #[test]
+    fn gp_spi2_delivers_through_spi_transfer_pins_when_the_board_opts_in() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        type Seen = Rc<RefCell<Option<esp_soc::board::SpiPins>>>;
+        struct Recording { gated: bool, pins: Seen, plain: Rc<Cell<usize>> }
+        impl esp_soc::BoardModel for Recording {
+            fn name(&self) -> &'static str { "recording" }
+            fn uses_spi_pins(&self) -> bool { self.gated }
+            fn spi_transfer(&mut self, _host: u8, _tx: &[u8], rx_len: usize) -> Vec<u8> { self.plain.set(self.plain.get() + 1); vec![0xa5; rx_len] }
+            fn spi_transfer_pins(&mut self, _host: u8, pins: esp_soc::board::SpiPins, _tx: &[u8], rx_len: usize) -> Vec<u8> { *self.pins.borrow_mut() = Some(pins); vec![0x5a; rx_len] }
+        }
+        const SPI2: u32 = 0x500d_0000;
+        fn setup(gated: bool) -> (SocBus, Seen, Rc<Cell<usize>>) {
+            let pins = Rc::new(RefCell::new(None));
+            let plain = Rc::new(Cell::new(0));
+            let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+            b.board = Box::new(Recording { gated, pins: pins.clone(), plain: plain.clone() });
+            // CLK signal 53 -> pin 20, MOSI 55 -> pin 21 (GPIO function 1 pads).
+            for (pin, signal) in [(20usize, 53u32), (21, 55)] {
+                b.periph.io_mux.write(4 + 4 * pin as u32, 1 << 12 | 1 << 9);
+                b.periph.gpio.g.func_out_sel[pin] = signal;
+            }
+            // MISO signal 54 <- pin 22.
+            b.periph.io_mux.write(4 + 4 * 22, 1 << 12 | 1 << 9);
+            b.periph.gpio.g.func_in_sel[54] = 22;
+            // Manual CS: pin 10 a software output (reset OUT_SEL 256) enabled, driven low.
+            b.periph.io_mux.write(4 + 4 * 10, 1 << 12 | 1 << 9);
+            b.periph.gpio.g.enable |= 1 << 10;
+            (b, pins, plain)
+        }
+        fn byte(b: &mut SocBus) -> u32 {
+            b.write32(SPI2 + 0x10, (1 << 27) | (1 << 28)).unwrap();
+            b.write32(SPI2 + 0x1c, 7).unwrap();
+            b.write32(SPI2 + 0x98, 0xa5).unwrap();
+            b.write32(SPI2, 1 << 24).unwrap();
+            b.read32(SPI2 + 0x98).unwrap() & 0xff
+        }
+        let (mut b, pins, plain) = setup(true);
+        assert_eq!(byte(&mut b), 0x5a, "the pins-variant reply lands in W0");
+        let p = pins.borrow().expect("spi_transfer_pins ran");
+        assert_eq!((p.sclk >> 20) & 1, 1, "CLK pin 20");
+        assert_eq!((p.mosi >> 21) & 1, 1, "MOSI pin 21");
+        assert_eq!(p.miso, Some(22), "MISO pin 22");
+        assert_eq!((p.cs >> 10) & 1, 1, "manual CS pin 10 asserted low");
+        assert_eq!(plain.get(), 0, "plain path untouched when gated");
+        let (mut b, pins, plain) = setup(false);
+        assert_eq!(byte(&mut b), 0xa5, "the plain reply lands in W0 unchanged");
+        assert_eq!(plain.get(), 1);
+        assert!(pins.borrow().is_none(), "no route decode without the opt-in");
     }
 }

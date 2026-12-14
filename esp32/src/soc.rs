@@ -69,6 +69,22 @@ impl Soc for Esp32 {
                 core.waiting = false;
             }
         }
+        if bus.sleep_mode == crate::sleep::SLEEP_LIGHT {
+            // Light sleep is a retained-state CPU stall: the RTC FSM gates
+            // both core clocks at SLEEP_EN until the RTC wake (the guest
+            // stays mid-poll in rtc_sleep_start on the calling core and
+            // mid-handler in esp_ipc_isr_waiting_for_finish_cmd on the
+            // stalled core, esp_ipc_isr.c). Park both cores here and mask
+            // the presented interrupt word so neither can trap into a
+            // handler while asleep; INTENABLE/PS/PC are retained, unlike
+            // deep sleep below. The wake above (rtc.1 one-shot) un-parks
+            // them: wake() clears sleep_mode before this runs, so the
+            // waking round does not re-park.
+            for core in &mut *cores {
+                core.waiting = true;
+                core.interrupt = 0;
+            }
+        }
         if bus.deep_sleep {
             // The digital domain loses CPU state; park its snapshots using the existing
             // idle path. Only an RTC wake/system reset may release them, never a digital
@@ -174,6 +190,25 @@ impl esp_soc::SocBus for SocBus {
     fn set_wifi_radius_client(&mut self, client: esp_soc::wifi::radius::RadiusClient) -> Result<(), String> {
         self.periph.wifi.link.set_radius_client(Some(client))
     }
+    /// The card answers on slot 0: the classic host's clock/cmd/data are IO_MUX
+    /// pins, so there is no matrix-routed slot as on the S3
+    /// (`Peripherals::sd_routes`). The bus takes no time: the classic SDMMC
+    /// clock tree is not decoded, so `--sd-timing` is refused.
+    fn attach_sd_card(&mut self, image: Box<dyn esp_periph::sdmmc::SdStore>, config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> {
+        if config.timed_bus { return Err("a timed SD bus needs the SDMMC clock tree, which the ESP32 model does not decode".into()); }
+        let mut card = esp_periph::sdmmc::SdCard::with_config(image, config)?;
+        let what = format!("{}, {} blocks ({}), serial {:08x}, programming {} us, on slot 0", card.describe(), card.blocks(),
+                           if card.sdxc() { "SDXC" } else { "SDHC" }, card.serial(), card.config.prg_ns / 1000);
+        esp_periph::sdmmc::SdDevice::set_log(&mut card, self.periph.sdmmc.logging());
+        self.periph.sdmmc.devices.clear();
+        self.periph.sdmmc.route = [None; esp_periph::sdmmc::SLOTS];
+        self.periph.sdmmc.attach(Box::new(card));
+        Ok(what)
+    }
+    fn set_phy_link(&mut self, up: bool) -> Result<(), String> {
+        self.periph.emac.set_phy_link(up);
+        Ok(())
+    }
     fn take_espnow_frames(&mut self) -> Vec<Vec<u8>> { self.periph.wifi.link.take_espnow_frames() }
     fn receive_espnow_frame(&mut self, frame: &[u8]) -> Result<(), String> {
         self.periph.wifi.link.receive_espnow_frame(frame)
@@ -238,7 +273,13 @@ impl esp_soc::SocBus for SocBus {
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.0.reset_cause;
+        let sd_base = self.periph.sd_cycle_base + self.periph.clock_cycles();
         let mut old = std::mem::replace(&mut self.periph, Peripherals::new(mac));
+        // The card in the socket and its counters are host-side, not the chip's:
+        // they survive the reset, as on the S3, and the SDMMC time base with them.
+        self.periph.sdmmc.devices = std::mem::take(&mut old.sdmmc.devices);
+        self.periph.sdmmc.stats = old.sdmmc.stats;
+        self.periph.sd_cycle_base = sd_base;
         for port in 0..2 { self.periph.i2s[port].inner.keep_rx_input(&mut old.i2s[port].inner); }
         self.periph.restore_rtc_analog(old.adc);
         self.periph.gpio.restore_inputs(&old.gpio);
@@ -402,6 +443,10 @@ impl esp_soc::SocBus for SocBus {
         if self.periph.rmt.tx_count != 0 {
             lines.push(format!("[emu] rmt: {} transmissions", self.periph.rmt.tx_count));
         }
+        let sd = &self.periph.sdmmc.stats;
+        if !self.periph.sdmmc.devices.is_empty() || sd.commands > 0 {
+            lines.push(format!("[sdmmc] {} commands ({} unanswered), {} bytes read, {} written", sd.commands, sd.timeouts, sd.bytes_read, sd.bytes_written));
+        }
         let wifi = self.periph.wifi.link.report();
         if !wifi.is_empty() { lines.push(wifi); }
         let board = self.board.report();
@@ -412,6 +457,42 @@ impl esp_soc::SocBus for SocBus {
 
 #[cfg(test)]
 mod tests {
+    /// Light sleep retained-state parking (soc `peripheral_event`): the RTC
+    /// sleep FSM gates both CPU clocks at SLEEP_EN (light sleep leaves RAM
+    /// and core state intact, unlike deep sleep), so neither core may trap
+    /// into a handler — e.g. TG1 INT_WDT's .handle_livelock_int — while
+    /// asleep, and the RTC timer wake must un-park both. INTENABLE/PS are
+    /// retained (the guest resumes mid-poll / mid-IPC-handler), only the
+    /// presented interrupt word is masked while parked.
+    #[test]
+    fn light_sleep_parks_both_cores_until_rtc_wake() {
+        use emu_core::Bus as _;
+        let mut bus = super::SocBus::new(4 << 20, [0; 6]);
+        bus.write32(0x3ff4_8004, 100).unwrap(); // SLP_TIMER0
+        bus.write32(0x3ff4_8008, 0).unwrap();
+        bus.write32(0x3ff4_8038, 1 << (11 + 3)).unwrap(); // WAKEUP_ENA timer
+        bus.write32(0x3ff4_8084, 0).unwrap(); // DG_WRAP_PD_EN clear: light
+        bus.write32(0x3ff4_8018, 1 << 31).unwrap(); // STATE0.SLEEP_EN
+        assert_eq!(bus.sleep_mode, crate::sleep::SLEEP_LIGHT);
+        let mut cores = [xtensa_lx7::Cpu::new(0xcdcd), xtensa_lx7::Cpu::new(0xabab)];
+        // PRO sits in the IPC stall handler, APP in the rtc_sleep_start
+        // poll; a TG1 line (26) is presented to APP, as int_wdt routes it.
+        cores[0].intenable = (1 << 26) | (1 << 31);
+        cores[1].intenable = (1 << 26) | (1 << 31);
+        cores[1].interrupt = 1 << 26;
+        <super::Esp32 as esp_soc::Soc>::peripheral_event(&bus, &mut cores);
+        assert!(cores.iter().all(|c| c.waiting), "both cores parked in light sleep");
+        assert!(cores.iter().all(|c| c.interrupt == 0), "no handler trap while parked");
+        assert!(cores.iter().all(|c| c.intenable == (1 << 26) | (1 << 31)), "retained-state sleep keeps INTENABLE");
+        // RTC timer reaches the alarm: wake un-parks both cores once.
+        bus.periph.rtc.0.slow_ticks = 100;
+        bus.tick(1);
+        assert_eq!(bus.sleep_mode, 0, "timer wake fired");
+        <super::Esp32 as esp_soc::Soc>::peripheral_event(&bus, &mut cores);
+        assert!(cores.iter().all(|c| !c.waiting), "RTC wake un-parks both cores");
+        assert!(!bus.periph.rtc.1.get(), "one-shot wake consumed");
+    }
+
     #[test]
     fn direct_app_boot_requires_rom() {
         let mut bus = super::SocBus::new(4 << 20, [0; 6]);

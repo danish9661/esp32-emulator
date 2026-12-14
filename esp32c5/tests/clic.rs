@@ -78,7 +78,7 @@ fn armed() -> esp32c5::Machine {
     s.target[0] = 100;
     s.armed[0] = true;
     s.int_ena = 1;
-    m.bus.write32(0x6001_0000 + 4 * src::SYSTIMER_T0 as u32, 3).unwrap();
+    m.bus.write32(0x6001_0000 + 4 * src::SYSTIMER_T0 as u32, 19).unwrap(); // map value = CLIC ID 19 (line 3 + 16)
     // CTL priority 1 (bits 31:24 = 1<<5), MODE 3 (bits 23:22), SHV (bit 16), IE (bit 8).
     m.bus.write32(CLIC + 0x1000 + 19 * 4, (1 << 5) << 24 | 3 << 22 | 1 << 16 | 1 << 8).unwrap();
     m.cores[0].pc = MAIN;

@@ -3,8 +3,9 @@
 //! register/soc/rtc_cntl_reg.h and components/esp_hw_support/port/esp32/rtc_sleep.c.
 //! Entry is synchronous at SLEEP_EN; analog sequencing/delays are not simulated.
 //! Deep sleep parks the cores (soc `peripheral_event`) and wakes into the reset
-//! path with cause 5; light sleep leaves core state alone (the guest stub's
-//! `waiti` halts it) and wake resumes at the next pc with no reset cause.
+//! path with cause 5; light sleep parks both cores retained (the RTC FSM gates
+//! the CPU/APB clocks at SLEEP_EN) and wake un-parks them at the next pc with
+//! no reset cause.
 use crate::bus::SocBus;
 
 pub(crate) const SLEEP_LIGHT: u8 = 1;
@@ -314,6 +315,103 @@ mod tests {
         // rtc_sleep_start polls INT_RAW.SLP_WAKEUP_INT_RAW (MMIO +0x40
         // bit 0) to leave its wait loop; the wake must latch it.
         assert_eq!(b.read32(0x3ff4_8040).unwrap() & 1, 1, "SLP_WAKEUP_INT_RAW latched for the guest poll");
+    }
+
+    /// Native reproduction of the compiled-guest light-sleep deadlock
+    /// (diag2: PRO in `esp_ipc_isr_waiting_for_finish_cmd`, APP in
+    /// `.handle_livelock_int`). Limitation: no guest cores execute here, so
+    /// the firmware handshake is driven as the exact register/memory writes
+    /// IDF performs and "APP would enter .handle_livelock_int" is asserted
+    /// as its trigger condition — TG1_WDT source asserted on APP while the
+    /// PRO stall is outstanding. Silicon entry (IDF v5.5.4
+    /// esp_light_sleep_start, sleep_modes.c:1445,1447): APP (Arduino
+    /// loopTask core) calls esp_ipc_isr_stall_other_cpu, which triggers
+    /// FROM_CPU_2 to PRO (esp_ipc_isr_port.c:28-30, DPORT +0xe4); PRO's
+    /// highint handler clears that latch (esp_ipc_isr_handler.S:92-94),
+    /// sets start_fl and spins in waiting_for_finish_cmd on finish_cmd.
+    /// INT_WDT (int_wdt.c:207,221) routes TG1_WDT (source 20) to line 26
+    /// (ETS_T1_WDT_INUM, level-5 config) on both cores with a ~20ms stage-0
+    /// slice; highint_hdl.S:209 sends a core there into
+    /// .handle_livelock_int to sync with the other core — impossible for
+    /// PRO, already at PS level 5 inside the IPC handler. On silicon the
+    /// RTC sleep FSM gates the CPU/APB clocks for the whole sleep, so TG1
+    /// cannot count (IDF only adjusts esp_timer after wake,
+    /// sleep_modes.c:1602-1610, because the APB timers stopped); the
+    /// engine must likewise freeze TG1 in light sleep and let the RTC
+    /// slow timer wake the chip, after which the caller writes
+    /// finish_cmd=1 (esp_ipc_isr.c:131) and PRO's handler sets end_fl.
+    #[test]
+    fn light_sleep_freezes_tg1_int_wdt_so_ipc_release_can_complete() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let tg1: u32 = 0x3ff6_0000;
+        // Route TG1_WDT (source 20) to ETS_T1_WDT_INUM 26 on both cores
+        // (int_wdt.c:206-207 per-core esp_rom_route_intr_matrix), and the
+        // IPC sources FROM_CPU_2/3 (26/27, interrupts.h:44-45) to
+        // ETS_IPC_ISR_INUM 31 (soc.h:230, CHECK_INT_LEVEL_5 config).
+        b.write32(0x3ff0_0154, 26).unwrap(); // PRO TG1_WDT map (+0x104 + 4*20)
+        b.write32(0x3ff0_0268, 26).unwrap(); // APP TG1_WDT map (+0x218 + 4*20)
+        b.write32(0x3ff0_016c, 31).unwrap(); // PRO FROM_CPU_2 map (dport_reg.h:1432)
+        b.write32(0x3ff0_0284, 31).unwrap(); // APP FROM_CPU_3 map (dport_reg.h:1992)
+        // TG1 interrupt watchdog, tick_hook cadence (int_wdt.c:117-124):
+        // prescaler 1, stage0 hold 50k APB ticks (~50ms here) int action,
+        // stage1 far away; fed once at entry like the tick hook does.
+        b.write32(tg1 + 0x4c, 1 << 16).unwrap(); // WDTCONFIG1 divider 1
+        b.write32(tg1 + 0x50, 50_000).unwrap(); // WDTCONFIG2 stage0 hold
+        b.write32(tg1 + 0x54, u32::MAX).unwrap(); // stage1 hold
+        b.write32(tg1 + 0x60, 1).unwrap(); // WDTFEED
+        b.write32(tg1 + 0x48, (1 << 31) | (1 << 29) | (1 << 21)).unwrap(); // EN, stage0 INT, LEVEL_INT_EN
+        b.write32(tg1 + 0x98, 1 << 2).unwrap(); // INT_ENA watchdog bit
+        // esp_ipc_isr shared flags in DRAM (esp_ipc_isr.c:22-24,35).
+        let (finish_cmd, end_fl, start_fl) = (0x3ffe_1000u32, 0x3ffe_1004, 0x3ffe_1008);
+        for a in [finish_cmd, end_fl, start_fl] { b.write32(a, 0).unwrap(); }
+        // APP stalls PRO: esp_ipc_isr_port_int_trigger(0) writes
+        // SYSTEM_CPU_INTR_FROM_CPU_2 (esp_ipc_isr_port.c:30).
+        b.write32(0x3ff0_00e4, 1).unwrap();
+        assert_ne!(b.periph.cpu_lines(0) & (1 << 31), 0, "IPC_ISR line reaches PRO");
+        // PRO handler entry: clears the latch, sets start_fl, then spins on
+        // finish_cmd in esp_ipc_isr_waiting_for_finish_cmd.
+        b.write32(0x3ff0_00e4, 0).unwrap();
+        b.write32(start_fl, 1).unwrap();
+        assert_eq!(b.periph.cpu_lines(0) & (1 << 31), 0, "IPC_ISR latch cleared by PRO handler");
+        assert_eq!(b.periph.cpu_lines(1) & (1 << 26), 0, "no TG1 int_wdt pending at entry");
+        // Light sleep, timer wake in 7500 slow ticks (~50ms at the model's
+        // 150kHz RTC slow clock), TG1 stage0 (50ms) would fire first if
+        // the APB domain kept counting while asleep.
+        b.tick(1_000);
+        let target = b.periph.rtc.0.slow_ticks + 7_500;
+        b.write32(0x3ff4_8004, target as u32).unwrap();
+        b.write32(0x3ff4_8008, (target >> 32) as u32).unwrap();
+        b.write32(0x3ff4_8038, 0x4008).unwrap(); // WAKEUP_ENA incl. RTC_TIMER_TRIG_EN
+        b.write32(0x3ff4_8084, 0x0002_0000).unwrap(); // DG_WRAP_PD_EN clear: light
+        b.write32(0x3ff4_8018, 1 << 31).unwrap(); // STATE0.SLEEP_EN
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        let mut woke = false;
+        for _ in 0..200 {
+            b.tick(100_000);
+            assert_eq!(b.periph.cpu_lines(1) & (1 << 26), 0,
+                "TG1 INT_WDT fired during light sleep: APP would take highint into \
+                 .handle_livelock_int (highint_hdl.S:209) and spin for PRO, which is \
+                 stalled at level 5 in waiting_for_finish_cmd — the diag2 deadlock");
+            assert!(!b.periph.rtc.0.sw_reset, "no watchdog reset during light sleep");
+            if b.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "RTC timer woke light sleep within budget");
+        assert_eq!(b.read32(0x3ff4_8040).unwrap() & 1, 1, "SLP_WAKEUP_INT_RAW latched");
+        // Wake exit path: stall_resume/release (sleep_modes.c:1629-1633)
+        // writes finish_cmd=1 (esp_ipc_isr.c:131); PRO's handler then sets
+        // end_fl=1 (esp_ipc_isr_handler.S:115-118) and APP's release loop
+        // (esp_ipc_isr.c:133) can complete. Modelled as the same DRAM writes.
+        b.write32(finish_cmd, 1).unwrap();
+        b.write32(end_fl, 1).unwrap();
+        assert_eq!(b.read32(finish_cmd).unwrap(), 1);
+        assert_eq!(b.read32(end_fl).unwrap(), 1);
+        // The freeze is sleep-scoped: awake again, TG1 counts and fires.
+        let mut fired = false;
+        for _ in 0..10 {
+            b.tick(100_000);
+            if b.read32(tg1 + 0x9c).unwrap() & 4 != 0 { fired = true; break; }
+        }
+        assert!(fired, "TG1 INT_WDT still fires after wake (not permanently disabled)");
     }
 
     #[test]

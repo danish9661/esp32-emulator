@@ -8,7 +8,7 @@
 //! are `0x4086_0000` (soc/esp32c5/include/soc/soc.h:159,161) and `SOC_IROM_HIGH` is `0x4400_0000`
 //! (:149); see C5-DELTA.md for the full applied/deferred list.
 
-use crate::periph::{Peripherals, CLIC_BASE, CLIC_END, CLINT_BASE, CLINT_END, PERIPH_BASE, PERIPH_END};
+use crate::periph::{Peripherals, CLIC_BASE, CLIC_END, CLINT_BASE, CLINT_END, GPIO_STRAP_REG, PERIPH_BASE, PERIPH_END};
 use emu_core::Core as _;
 use riscv_rv32::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
 use riscv_rv32::Cpu;
@@ -471,6 +471,13 @@ impl SocBus {
             self.periph.clic.read((addr & !3) - CLIC_BASE)
         } else if (CLINT_BASE..CLINT_END).contains(&addr) {
             self.periph.clint_read(addr - CLINT_BASE)
+        } else if (addr & !3) == GPIO_STRAP_REG {
+            // GPIO_STRAPPING (gpio_reg.h:17-33): the latched strap pads the mask ROM
+            // branches on (bit4 = GPIO28 selects SPI flash boot). The shared GPIO
+            // model reads its canonical +0x38 word back at this offset on other
+            // chips; on the C5 map +0x0 is this register, so the bus presents the
+            // strap field here (bits 5:0 defined, gpio_reg.h:24-30).
+            self.periph.gpio.strap & 0x3f
         } else if (addr & !0xfff) == PERIPH_BASE + 0x2000 && matches!(addr & 0xfff, SPI_MMU_ITEM_CONTENT | SPI_MMU_ITEM_INDEX | SPI_MMU_POWER_CTRL) {
             match addr & 0xfff {
                 SPI_MMU_ITEM_CONTENT => self.mmu[(self.mmu_index as usize) & (MMU_ENTRIES - 1)],
@@ -1509,9 +1516,9 @@ mod parlio_dma_tests {
         bus.write32(0x6009_60ac, (1 << 18) | (1 << 16) | 74).unwrap();
         assert_eq!(*frames.lock().unwrap(), [(4, vec![false; 24]), (6, vec![false; 24]), (5, vec![true; 24])]);
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 1 << (crate::periph::src::PARLIO - 64));
-        bus.periph.intmtx.map[crate::periph::src::PARLIO] = 3;
+        bus.periph.intmtx.map[crate::periph::src::PARLIO] = 19; // CLIC ID 19 (line 3 + 16)
         bus.periph.refresh_lines();
-        assert_eq!(bus.periph.clic.input, 1u64 << 19, "PARLIO routed to line 3 reaches CLIC ID 19");
+        assert_eq!(bus.periph.clic.input, 1u64 << 19, "PARLIO routed to CLIC ID 19 reaches input bit 19");
         bus.write32(0x6001_5020, 4).unwrap();
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0);
         bus.periph.refresh_lines();

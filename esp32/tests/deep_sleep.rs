@@ -192,13 +192,34 @@ fn secondary_release_cannot_escape_power_down() {
 
 #[test]
 fn light_sleep_does_not_enter_deep_sleep() {
+    // Light sleep is retained-state parking, not execution and not reset:
+    // on silicon the RTC FSM gates the CPU/APB clocks at SLEEP_EN, so no
+    // instruction retires while asleep (IDF v5.5.4 sleep_modes.c
+    // esp_light_sleep_start stalls the other CPU at entry and only
+    // stall_resume/release after wake; the APB system timer is stopped for
+    // the duration of the sleep and corrected from the RTC timer on wake,
+    // and esp32 rtc_sleep_start polls INT_RAW only after the wake instead
+    // of executing through the sleep). The pre-ac80debf model let the poll
+    // loop keep executing in light sleep, which also let the TG1 interrupt
+    // watchdog fire into the IPC-stalled core. Parking is what separates
+    // light from deep here: EXT0 then wakes by resuming at the retained
+    // pc with the old reset cause, never by a deep-sleep reset (cause 5).
     let mut m = machine();
     m.bus.write32(RTC + 0x84, 0).unwrap();
     m.bus.write32(RTC + 0x18, 1 << 31).unwrap();
     let before = m.insns();
+    let pcs: Vec<_> = m.cores.iter().map(|c| c.pc).collect();
+    let cause = m.bus.reset_cause();
     m.run(128);
-    assert!(m.insns() > before);
+    assert_eq!(m.insns(), before, "gated CPU clocks retire nothing in light sleep");
+    assert_eq!(pcs, m.cores.iter().map(|c| c.pc).collect::<Vec<_>>(), "pc retained, not reset");
+    assert!(m.cores.iter().all(|c| c.waiting), "both cores parked in light sleep");
+    assert!(!m.bus.sw_reset());
     m.bus.gpio_set_input(0, false);
+    assert!(!m.bus.sw_reset(), "EXT0 wakes light sleep by resuming, not by deep-sleep reset");
+    assert_eq!(m.bus.reset_cause(), cause, "no deep-sleep reset cause on light wake");
+    m.run(128);
+    assert!(m.insns() > before, "wake un-parks the cores and execution resumes");
     assert!(!m.bus.sw_reset());
 }
 

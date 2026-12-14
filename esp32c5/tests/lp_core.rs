@@ -191,7 +191,7 @@ fn pmu_sw_interrupt_lp_to_hp_wakes_hp_from_wfi() {
     // Route PMU (source 13) to external line 5 and enable the HP SW bit + CLIC ID 21
     // (line 5 + 16) at priority 1, machine mode, hardware-vectored, enabled — one control
     // word (clic_reg.h:74-110) in place of the C6 clone's PLIC stores.
-    put_store_imm(&mut hp, 0x6001_0034, 5);
+    put_store_imm(&mut hp, 0x6001_0034, 21); // map value = CLIC ID 21 (line 5 + 16)
     put_store_imm(&mut hp, 0x600B_0168, 1 << 29); // PMU_HP_INT_ENA (pmu_reg.h:2742)
     put_store_imm(&mut hp, 0x2080_1000 + 21 * 4, (1 << 5) << 24 | 3 << 22 | 1 << 16 | 1 << 8);
     let hp_wfi = hp.len();
@@ -247,7 +247,7 @@ fn lp_timer_alarm_interrupts_lp_core_and_latches_hp_raw() {
     const CNT: u32 = 0x5000_3F00;
     // main: snapshot counter, TAR1 = snapshot + 200 slow ticks, enable LP alarm int, WFI loop.
     let mut c = Vec::new();
-    put_store_imm(&mut c, LPT_UPDATE, 1 << 28);
+    put_store_imm(&mut c, LPT_UPDATE, 1 << 27); // MAIN_TIMER_UPDATE is bit 27 (lp_timer_reg.h:80-86)
     put_li(&mut c, T0, LPT_BUF0_LO);
     c.push(lw(T1, T0, 0));
     c.push(addi(T1, T1, 200));
@@ -288,7 +288,7 @@ fn lp_timer_wake_restarts_sleeping_lp_core_periodically() {
     c.push(lw(T1, T0, 0));
     c.push(addi(T1, T1, 1));
     c.push(sw(T1, T0, 0));
-    put_store_imm(&mut c, LPT_UPDATE, 1 << 28);
+    put_store_imm(&mut c, LPT_UPDATE, 1 << 27); // MAIN_TIMER_UPDATE is bit 27 (lp_timer_reg.h:80-86)
     put_li(&mut c, T0, LPT_BUF0_LO);
     c.push(lw(T1, T0, 0));
     c.push(addi(T1, T1, 200));
@@ -360,7 +360,7 @@ fn pmu_comm_registers_latched_and_cleared_per_side() {
     assert_ne!(b.read32(PMU_HP_INT_RAW).unwrap() & (1 << 29), 0);
     // HP source 13 follows raw&ena through the matrix.
     b.write32(PMU_HP_INT_ENA, 1 << 29).unwrap();
-    b.periph.intmtx.map[esp32c5::periph::src::PMU] = 5;
+    b.periph.intmtx.map[esp32c5::periph::src::PMU] = 21; // CLIC ID 21 (line 5 + 16)
     assert!(b.refresh_irq());
     assert_eq!(b.periph.clic.input & (1u64 << 21), 1u64 << 21, "PMU source routed to line 5 reaches CLIC ID 21");
     b.write32(PMU_HP_INT_CLR, 1 << 29).unwrap();

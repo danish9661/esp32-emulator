@@ -146,8 +146,8 @@ fn board_reset_deadlines_interrupts_and_output_enable() {
     b.attach_board_devices();
     route(b, 6, 7);
     assert_eq!(read_i2c(b), (true, 0xa5));
-    b.periph.intmtx.map[esp32c5::periph::src::I2C_EXT0] = 4;
-    // CLIC ID 20 (line 4 + 16): priority 1 and IE (clic_reg.h:74-110,160-166).
+    b.periph.intmtx.map[esp32c5::periph::src::I2C_EXT0] = 20; // CLIC ID 20 (line 4 + 16)
+    // CLIC ID 20: priority 1 and IE (clic_reg.h:74-110,160-166).
     b.periph.clic.write(0x1000 + 20 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
     b.write32(0x6000_4028, 1 << 7).unwrap();
     b.refresh_irq();
@@ -170,7 +170,7 @@ fn board_reset_deadlines_interrupts_and_output_enable() {
     b.tick(16000);
     b.write32(0x6009_100c, 16).unwrap();
     b.write32(0x6009_10d4 + 4 * 5, 3 << 7 | 1 << 13).unwrap();
-    b.periph.intmtx.map[esp32c5::periph::src::GPIO] = 3;
+    b.periph.intmtx.map[esp32c5::periph::src::GPIO] = 19; // CLIC ID 19 (line 3 + 16)
     b.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf); // CLIC ID 19, priority 1, IE
     b.irq_dirty = false;
     assert!(b.next_deadline().unwrap() <= 32000);

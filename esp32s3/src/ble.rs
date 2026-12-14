@@ -463,14 +463,14 @@ mod tests {
     fn vhci_accepts_mapped_psram_packets_without_accepting_flash_or_unmapped_pages() {
         use crate::bus::{DBUS_LOW, MMU_INVALID, MMU_SPIRAM};
         let (mut bus, symbols) = fixture();
-        esp_soc::SocBus::set_psram_size(&mut bus, 2 << 20).unwrap();
+        esp_soc::SocBus::set_psram_size(&mut bus, 4 << 20).unwrap();
         bus.ble.status = 2;
         let data = DBUS_LOW + 0xfffe;
         for (first, second, accepted) in [
             (MMU_SPIRAM, MMU_SPIRAM | 1, true),
             (MMU_SPIRAM, MMU_INVALID, false),
             (0, 1, false),
-            (MMU_SPIRAM, MMU_SPIRAM | 32, false),
+            (MMU_SPIRAM, MMU_SPIRAM | 64, false),
         ] {
             bus.write32(crate::bus::MMU_TABLE, first).unwrap();
             bus.write32(crate::bus::MMU_TABLE + 4, second).unwrap();

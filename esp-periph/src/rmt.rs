@@ -83,7 +83,10 @@ pub struct Rmt {
     cpu_per_apb: u8,
 }
 impl Rmt {
-    pub fn new(cpu_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / crate::APB_HZ).expect("CPU clock ratio fits u8"), ch: Default::default(), rx: Default::default(), rx_levels: [None; 4], mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0, rx_count: 0 } }
+    pub fn new(cpu_hz: u64) -> Self { Self::new_with_clock(cpu_hz, crate::APB_HZ) }
+    /// As `new`, with the chip's APB clock instead of the shared 80 MHz default
+    /// (the ESP32-H2's APB is 32 MHz: soc/esp32h2/include/soc/soc.h:140).
+    pub fn new_with_clock(cpu_hz: u64, apb_hz: u64) -> Self { Rmt { running: 0, dma_fifo: None, cpu_per_apb: u8::try_from(cpu_hz / apb_hz).expect("CPU clock ratio fits u8"), ch: Default::default(), rx: Default::default(), rx_levels: [None; 4], mem: [0; RMT_MEM_WORDS * 8], int_raw: 0, int_ena: 0, sys_conf: 0, ram: RegRam::new(), done: Vec::new(), tx_count: 0, rx_count: 0 } }
     pub fn is_running(&self) -> bool { self.running != 0 }
     /// Any RX channel enabled (its bit shares the TX `running` mask at bit 4+n).
     pub fn rx_active(&self) -> bool { self.running & 0xf0 != 0 }

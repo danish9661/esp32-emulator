@@ -293,6 +293,22 @@ impl esp_soc::SocBus for SocBus {
     fn observe_gpio(&mut self, on: bool) { self.gpio_events = if on { Some(Vec::new()) } else { None }; }
     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }
     fn gpio_input(&self) -> u64 { self.periph.gpio.g.input }
+    fn gpio_release_input(&mut self, pin: u8) {
+        self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio.g, &mut self.gpio_events, self.cycles, pin);
+    }
+    fn gpio_state(&self, pin: u8) -> Option<esp_soc::GpioState> {
+        if pin >= self.periph.gpio.g.pins { return None; }
+        // IO_MUX pad register at +4+4n (periph.rs pad_function, citing IDF v5.5.3
+        // register/hw_ver1/soc/io_mux_reg.h): FUN_PU bit 8, FUN_PD bit 7, as the
+        // shared Gpio::set_pad decodes them (esp-periph gpio.rs).
+        let mux = self.periph.io_mux.read(4 + u32::from(pin) * 4);
+        Some(esp_soc::GpioState::new(
+            self.periph.gpio.g.out & (1u64 << pin) != 0,
+            self.periph.gpio.g.enable & (1u64 << pin) != 0,
+            mux & (1 << 8) != 0,
+            mux & (1 << 7) != 0,
+        ))
+    }
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
     fn audio(&self) -> (&[i16], u32) { (&self.periph.i2s1.pcm, self.periph.i2s1.sample_rate) }
@@ -338,6 +354,16 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { self.periph.usb_otg.link.as_deref_mut() }
+    /// The downstream device function on the DWC2 host port: delegates to the inherent
+    /// `SocBus::set_usb_host_peer` on the mounted HS DWC2 (`Dwc2Config::esp32p4_hs`).
+    /// Both `Speed` variants install: the enum has no third speed to refuse, and a
+    /// full-speed device on the high-speed port is the ordinary case (the port samples
+    /// the speed at reset completion). Callers with a wider speed encoding (the wasm
+    /// bridge export's 1/2) refuse out-of-range values before this call.
+    fn set_usb_host_peer(&mut self, peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, speed: esp_periph::usb_otg::Speed) -> Result<(), String> {
+        self.set_usb_host_peer(peer, speed);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

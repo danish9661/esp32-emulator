@@ -73,7 +73,7 @@ re-pins the commit in the manifests and regenerates the goldens they move.
 | Device | Bus | Model |
 | --- | --- | --- |
 | CH32V003 IO expander | I2C0 @ 0x24 (SCL 7, SDA 8) | direction/output/input/PWM registers |
-| OV5640 | SCCB on I2C0 @ 0x3C; DVP on LCD_CAM (D0–D7 45/47/48/46/42/40/39/21, PCLK 41, VSYNC 17, HREF 18, XCLK 38) | 16-bit register map, chip ID, output size/format read back from the registers the driver writes |
+| OV5640 | SCCB @ 0x3C on GPIO 7/8 — either I2C controller routed there reaches the one sensor (esp32-camera's SCCB_Init defaults to I2C1); DVP on LCD_CAM (D0–D7 45/47/48/46/42/40/39/21, PCLK 41, VSYNC 17, HREF 18, XCLK 38) | 16-bit register map, chip ID, output size/format read back from the registers the driver writes |
 | ES8311 codec / ES7210 ADC | I2C0 @ 0x18 / 0x40; I2S1 (MCLK 10, BCLK 11, LRCLK 12, DOUT 14) | 8-bit register devices; speaker audio captured from I2S1 |
 | Camera source | — | `--cam-image file.bmp|ppm` or the browser (picture upload / webcam); frames delivered at `--cam-fps` (10) |
 
