@@ -86,6 +86,62 @@
 //! module. The sibling sbc-emu tree (espressif/esp32s31, esp-soc, esp-periph) greps
 //! 0 hits for SLCHOST/sdio_slc and for the three S3 bases. Nothing changes the
 //! unblock condition above.
+//!
+//! Rechecked again 2026-12-15, still blocked, no new source (fourth pass, fresh
+//! online search; gate at spawn: MemAvailable 8441 MiB, load1 5.52). IDF master
+//! has moved to 5b795ce66ff460733a2b44a0c0dae1172a8222a3 (2026-12-14), and
+//! release/v6.1 f055aa2808c74600d73215977dc53365f2b4010d, release/v6.0
+//! 157174ff40ae4a57013f637a14eeffe6b9064ec6, release/v5.5
+//! 3da43e9ec1b92ca238b32e5741279981d9091369 and the v5.5.4 tag all agree:
+//! soc/esp32s3/register/soc lists hinf_reg.h/hinf_struct.h/host_reg.h/
+//! host_struct.h only (77 files on master, 79 on the release branches and
+//! v5.5.4), raw sdio_slc_reg.h / sdio_slc_struct.h / sdio_slc_host_reg.h /
+//! sdio_hinf_reg.h under soc/esp32s3 and sdio_slave_ll.h under hal/esp32s3 all
+//! 404 while the classic ESP32 pair (soc/esp32/register/soc/) and the C6 SLC
+//! header fetch 200, soc_caps.h still defines no SOC_SDIO_SLAVE_SUPPORTED
+//! (esp32 and esp32c6 do), esp_driver_sdio/CMakeLists.txt:8-9 still builds
+//! sdio_slave.c only under that config, interrupts.h:30-31 still names
+//! ETS_SLC0/SLC1_INTR_SOURCE, and the slave example's README lists Supported
+//! Targets ESP32 / ESP32-C5 / ESP32-C6 / ESP32-C61 (the host example lists
+//! ESP32-S3 as host). Local recount of IDF v5.5.4 (735507283d5b) matches the
+//! first pass: soc/esp32s3 154 files, hal/esp32s3 61, 0 hits. Arduino-ESP32
+//! 3.3.10 esp32s3-libs ship the generic sdio_slave headers but soc_caps.h has
+//! no SDIO_SLAVE, 0 sdio_slave_ll.h / sdio_slc* files ship, and
+//! sdio_slave_periph.h guards the SLC includes under
+//! SOC_SDIO_SLAVE_SUPPORTED. The ESP32-S3 TRM re-downloaded from
+//! documentation.espressif.com is byte-identical to the fetch above (v1.8,
+//! 1531pp, sha256 4484bf8a…444f): SLC0/SLCHOST/HINF/word-SLC score 0 and the
+//! 2 "SDIO slave" hits are the SDHOST clock-phase advice (pdfpage 1280); the
+//! S3-datasheet (87pp, sha256 2d5a7cb7…9a3f) lists SDIO only as a host feature
+//! (SDIO slave/SLC/SLCHOST/HINF 0 hits). New vendor statements this pass: the
+//! IDF chip-series comparison (docs/en/hw-reference/chip-series-comparison.rst
+//! in v5.0) marks the S3 SDIO slave controller ✖ (ESP32: 1), and an Espressif
+//! collaborator states on espressif/esp-hosted#370 (2024-04-19) "ESP32-S3 only
+//! supports sdio as master. It doesn't support sdio as slave." Emulator/PAC
+//! checks: Espressif's QEMU fork (github.com/espressif/qemu esp-develop
+//! 093b0c343e54) instantiates only the dwc_sdmmc host in hw/xtensa/esp32s3.c
+//! (0 slc hits; classic esp32.c:533-534 SLC/SLCHOST are unimplemented stubs),
+//! esp32s3 PAC 0.38.0 (docs.rs) lists sdhost only — no slc/slchost/hinf module,
+//! Zephyr main (2eb924cf0ff1) has the esp32-sdhc-slot host binding and the
+//! esp-hosted-mcu-sd coprocessor child binding but no esp32-sdio-slave binding,
+//! candidate Linux/U-Boot S3 SDIO-slave paths 404, and a third-party Renode
+//! survey (mithro/renode-espemu docs/02) lists SDIO/SD Host as not implemented.
+//! ROM corroboration only: OpenHW-studio-frontend/public/firmware/
+//! esp32s3_rev0_rom.elf (sha256 c0ce0f33…cfd) has 7304 symbols and 0 sdio
+//! symbols (xtensa-esp32s3-elf-nm); the only slc names are linker
+//! _bss/_data_slc section markers. A partial HINF+SLCHOST storage mount was
+//! considered and rejected again: the S3 SLCHOST offsets (50 regs in
+//! host_reg.h; TOKEN_RDATA 0x44, INT_RAW 0x50, INT_ST 0x58, PKT_LEN 0x60,
+//! CONF_W7 0x8c, INT_CLR 0xd4, FUNC1_INT_ENA 0xdc) and HINF resets are sourced,
+//! but every SLCHOST status bit's producer (SLC token/length/doorbell and the
+//! descriptor links) and all ll semantics are in the missing SLC map, no guest
+//! sdio_slave driver can even build for S3 while the cap is absent, and the
+//! vendor statements above say the slave role itself is unsupported — mounting
+//! storage would invent the producers. Missing mechanism, exactly: an S3 SLC
+//! register map (CONF0, RX/TX link + link-address, TOKEN0/1, LEN_CONF/LENGTH,
+//! INT_RAW/ENA/CLR bits and resets) plus sdio_slave_ll descriptor/link
+//! semantics and SOC_SDIO_SLAVE_SUPPORTED. Nothing changes the unblock
+//! condition above.
 use emu_core::Fault;
 use crate::sdmmc::{SdCmdError, SdDataError, SdResponse};
 use crate::{Device, RegRam, WriteEffect};

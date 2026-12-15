@@ -143,6 +143,13 @@ impl Cache {
     }
     /// Hand the NOR array (including SPI1 program/erase results) across a chip reset.
     pub(crate) fn take_flash(&mut self) -> Vec<u8> { std::mem::take(&mut self.flash) }
+    /// Flash-window virtual address to NOR offset through the programmed flash MMU, for the
+    /// emulator's own flash patches (the BLE VHCI trampoline); `None` outside the window or
+    /// unmapped, exactly as `physical` resolves a fetch.
+    pub(crate) fn flash_offset(&self, address: u32) -> Option<usize> {
+        if !(FLASH_VADDR..PSRAM_VADDR).contains(&address) { return None; }
+        self.flash_mmu.translate((address - FLASH_VADDR) as usize, false, self.flash.len()).ok()
+    }
     pub(crate) fn flash_bytes_mut(&mut self) -> &mut [u8] { &mut self.flash }
     pub(crate) fn psram_bytes_mut(&mut self) -> &mut [u8] { &mut self.psram }
     /// A DMA master's view of the external-memory window: the AXI request goes through the same

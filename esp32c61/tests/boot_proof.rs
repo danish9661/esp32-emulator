@@ -9,8 +9,9 @@
 //! `esp32c61_rev100_rom.elf` (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/)
 //! and is named `external_*` and ignored per AGENTS.md. The rev100 ELF was
 //! fetched from esp-rom-elfs 20260528 on 2026-12-15 (see C61-DELTA.md "Boot
-//! proof" for provenance); after the CLIC front-end port it reaches the banner
-//! (asserted verbatim there — USB_BOOT path, strap word reading 0).
+//! proof" for provenance); after the CLIC front-end port it reaches the banner,
+//! and with the GPIO_STRAP seeding below it takes SPI_FAST_FLASH_BOOT
+//! (asserted verbatim there).
 
 use emu_core::Bus as _;
 use esp32c61::bus::{FLASH_LOW, SRAM_LOW};
@@ -97,6 +98,30 @@ fn boot_sequence_registers_and_uart0_output() {
     assert_eq!(&m.console.uart0[..], b"C61\n", "UART0 console stream");
 }
 
+/// Default strap seeding (no ROM/firmware): a fresh C61 machine reads
+/// GPIO_STRAP_REG (0x6009_1000+0x0, gpio_reg.h:17) as 0xf — boot-select bits
+/// 0..3 (MTMS/GPIO3, MTDI/GPIO4, GPIO8, GPIO9) latched high, bit3/GPIO9
+/// selecting SPI_FAST_FLASH_BOOT per the rev100 ROM's `main` decode and
+/// `soc/boot_mode.h:13,51`. The host `set_strap` seam (CLI `--strap`) drives
+/// the same pads, so 0 reads back as USB_BOOT and survives a reboot.
+#[test]
+fn default_strap_word_selects_spi_fast_flash_boot() {
+    use esp32c61::periph::{decode_boot_mode, BootMode, GPIO_STRAP_REG};
+    use esp_soc::SocBus as _;
+    let mut m = esp32c61::machine([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], 4 << 20);
+    assert_eq!(GPIO_STRAP_REG, 0x6009_1000);
+    let strap = m.bus.read32(GPIO_STRAP_REG).unwrap();
+    assert_eq!(strap, 0x0f, "default GPIO_STRAPPING word at +0x0");
+    assert_eq!(decode_boot_mode(strap), BootMode::SpiFlash);
+    // Host seam: zeroing the strap pads selects the ROM's USB download path.
+    m.bus.set_strap(0);
+    assert_eq!(m.bus.read32(GPIO_STRAP_REG).unwrap(), 0, "set_strap(0) readback at +0x0");
+    assert_eq!(decode_boot_mode(0), BootMode::UsbDownload);
+    // ...and the driven-low pads re-latch across a chip reset.
+    esp_soc::SocBus::reboot(&mut m.bus, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    assert_eq!(m.bus.read32(GPIO_STRAP_REG).unwrap(), 0, "strap pads are board wiring across reboot");
+}
+
 #[test]
 #[ignore = "needs esp32c61_rev100_rom.elf (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/ round 20260313+) — see C61-DELTA.md Boot proof"]
 fn external_c61_mask_rom_boots_to_serial() {
@@ -118,17 +143,32 @@ fn external_c61_mask_rom_boots_to_serial() {
     //   rst:0x1 (POWERON),boot:0x0 (USB_BOOT)
     //   wait usb download
     // (printed twice within the emulated second: the ROM re-enters after its
-    // download wait). boot:0x0 is the strap word reading 0 through the shared GPIO
-    // model (the C61 GPIO_STRAP residual in C61-DELTA.md), so the ROM takes the USB
-    // download path here; SPI_FAST_FLASH_BOOT is not claimed.
+    // download wait). That run read GPIO_STRAP_REG (+0x0) as 0 through the shared
+    // GPIO model (the former C61 GPIO_STRAP residual in C61-DELTA.md).
+    //
+    // Post-strap-seeding run (same harness, no valid C61 flash image in the
+    // machine — flash reads back 0xff): verbatim UART0 output is exactly
+    //   ESP-ROM:esp32c61-eco3-20250228
+    //   Build:Feb 28 2025
+    //   rst:0x1 (POWERON),boot:0xf (SPI_FAST_FLASH_BOOT)
+    // and nothing after it within the emulated second — the ROM decodes
+    // bit3/GPIO9 high, takes SPI_FAST_FLASH_BOOT toward
+    // `ets_run_flash_bootloader`, and loops in `SPI_init` with no bootloader
+    // in flash (CLI corroboration: pc=0x40027db4 SPI_init+0x3e, 0 exceptions;
+    // see C61-DELTA.md Boot proof).
     assert!(
         console.contains("ESP-ROM:esp32c61-eco3-20250228"),
         "mask ROM banner never reached UART0 (stop={stop:?} pc={:#x}):\n{console}",
         m.cores[0].pc
     );
     assert!(
-        console.contains("boot:0x0 (USB_BOOT)"),
+        console.contains("rst:0x1 (POWERON),boot:0xf (SPI_FAST_FLASH_BOOT)"),
         "mask ROM boot-mode line differs from the verified run (stop={stop:?} pc={:#x}):\n{console}",
+        m.cores[0].pc
+    );
+    assert!(
+        !console.contains("USB_BOOT") && !console.contains("wait usb download"),
+        "mask ROM must not fall back to the USB download path (stop={stop:?} pc={:#x}):\n{console}",
         m.cores[0].pc
     );
 }

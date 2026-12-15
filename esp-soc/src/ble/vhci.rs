@@ -38,8 +38,17 @@ pub struct Abi {
     /// takes more than BLE; `None` on a BLE-only chip, whose init takes BLE alone (IDF v5.3.6
     /// `components/bt/controller/esp32c3/bt.c:1823`, which the S3 builds too).
     pub config_mode: Option<u32>,
-    /// The chip's `esp_power_level_t` range and TX-power defaults (see `TxPower`).
-    pub tx_power: TxPowerParams,
+    /// The chip's `esp_power_level_t` range and TX-power defaults (see `TxPower`); `None` on a
+    /// chip whose `esp_ble_tx_power_*` error semantics are not sourced from its headers (the S31:
+    /// the wrappers live in the closed controller library, so they stay guest code, unhooked).
+    pub tx_power: Option<TxPowerParams>,
+    /// Engine-owned home for the packet buffer when the guest's `_bt_controller_bss` span cannot
+    /// hold it: `(address, size)` inside `ram`, validated in `Ble::enable`. The S31 supplies one
+    /// (IDF v6.1 BTDM links a 44-byte controller BSS ending at `_heap_start`; see `esp32s31::ble`);
+    /// every other chip leaves this `None` and keeps the BSS-span placement byte-identical.
+    /// The `_bt_controller_bss_start`/`_end` symbols stay required either way: they name the
+    /// BTDM VHCI link shape the hooks expect, override or not.
+    pub vhci_buffer: Option<(u32, u32)>,
 }
 
 /// Per-chip `esp_ble_tx_power_*` numbering: the valid `esp_power_level_t` range, the level an
@@ -265,13 +274,27 @@ impl Ble {
         if entry.checked_add(init_size).is_none_or(|end| end.saturating_sub(init) < INIT + abi.code.len() as u32) {
             return Err("BLE controller init has no room for the guest task trampoline".into());
         }
-        let buffer = get("_bt_controller_bss_start")?;
-        let end = get("_bt_controller_bss_end")?;
-        if !abi.ram.contains(&buffer)
-            || end > abi.ram.end
-            || buffer & 3 != 0
-            || end.saturating_sub(buffer) < BUFFER_SIZE
-        { return Err("BLE controller BSS is too small or outside DRAM".into()); }
+        let bss_start = get("_bt_controller_bss_start")?;
+        let bss_end = get("_bt_controller_bss_end")?;
+        // With an override the packet buffer lives at the chip-supplied home instead of the
+        // BSS span (whose size then no longer matters, only its presence by name, above);
+        // without one the span must hold the buffer inside DRAM, exactly as before.
+        let buffer = match abi.vhci_buffer {
+            Some((addr, size)) => {
+                if addr & 3 != 0 || size < BUFFER_SIZE || !abi.ram.contains(&addr)
+                    || addr.checked_add(size).is_none_or(|end| end > abi.ram.end)
+                { return Err("BLE VHCI buffer override is misaligned, undersized or outside DRAM".into()); }
+                addr
+            }
+            None => {
+                if !abi.ram.contains(&bss_start)
+                    || bss_end > abi.ram.end
+                    || bss_start & 3 != 0
+                    || bss_end.saturating_sub(bss_start) < BUFFER_SIZE
+                { return Err("BLE controller BSS is too small or outside DRAM".into()); }
+                bss_start
+            }
+        };
         let mut next = Self {
             entry,
             init,
@@ -294,12 +317,16 @@ impl Ble {
             ("esp_bt_controller_deinit", Hook::Deinit),
             ("esp_bt_controller_mem_release", Hook::Release),
             ("esp_bt_mem_release", Hook::Release),
-            ("esp_ble_tx_power_get", Hook::PowerGet),
-            ("esp_ble_tx_power_set", Hook::PowerSet),
-            ("esp_ble_tx_power_get_enhanced", Hook::PowerGetEnhanced),
-            ("esp_ble_tx_power_set_enhanced", Hook::PowerSetEnhanced),
         ] { if let Some(&address) = symbols.get(name) { next.kinds.insert(address, kind); } }
-        next.tx_power = TxPower::new(abi.tx_power);
+        if let Some(params) = abi.tx_power {
+            for (name, kind) in [
+                ("esp_ble_tx_power_get", Hook::PowerGet),
+                ("esp_ble_tx_power_set", Hook::PowerSet),
+                ("esp_ble_tx_power_get_enhanced", Hook::PowerGetEnhanced),
+                ("esp_ble_tx_power_set_enhanced", Hook::PowerSetEnhanced),
+            ] { if let Some(&address) = symbols.get(name) { next.kinds.insert(address, kind); } }
+            next.tx_power = TxPower::new(params);
+        }
         next.kinds.insert(init + POLL, Hook::Poll);
         next.kinds.insert(init + CREATED, Hook::Created);
         next.hooks = next.kinds.keys().copied().collect();

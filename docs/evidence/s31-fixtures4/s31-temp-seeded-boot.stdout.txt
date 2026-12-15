@@ -1,0 +1,62 @@
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x166c
+load:0x2f06a2b0,len:0xc5c
+load:0x2f06cfb0,len:0x3370
+entry 0x2f06a2ba
+I (5) boot: ESP-IDF fff9895c 2nd stage bootloader
+I (5) boot: Multicore bootloader
+I (5) boot: chip revision: v0.0
+I (5) boot: efuse block revision: v0.0
+I (5) boot.esp32s31: SPI Speed      : 80MHz
+I (6) boot.esp32s31: SPI Mode       : DIO
+I (6) boot.esp32s31: SPI Flash Size : 2MB
+I (6) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (7) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00100000
+I (7) boot: End of partition table
+I (8) esp_image: segment 0: paddr=00010020 vaddr=40018020 size=0a2dch ( 41692) map
+I (12) esp_image: segment 1: paddr=0001a304 vaddr=2f000000 size=05d14h ( 23828) load
+I (14) esp_image: segment 2: paddr=00020020 vaddr=40000020 size=16804h ( 92164) map
+I (22) esp_image: segment 3: paddr=0003682c vaddr=2f005d14 size=06138h ( 24888) load
+I (24) esp_image: segment 4: paddr=0003c96c vaddr=2f00be80 size=02b10h ( 11024) load
+I (28) boot: Loaded app from partition at offset 0x10000
+I (29) boot: Disabling RNG early entropy source...
+I (29) cpu_start: Multicore app
+I (60) cpu_start: GPIO 59 and 58 are used as console UART I/O pins
+I (60) cpu_start: Pro cpu start user code
+I (60) cpu_start: cpu freq: 320000000 Hz
+I (60) app_init: Application information:
+I (60) app_init: Project name:     s31_temp
+I (60) app_init: App version:      s31-temp-1
+I (60) app_init: ELF file SHA256:  3adf89419...
+I (60) app_init: ESP-IDF:          fff9895c
+I (60) efuse_init: Min chip rev:     v0.0
+I (60) efuse_init: Max chip rev:     v0.99 
+I (60) efuse_init: Chip rev:         v0.0
+I (60) heap_init: Initializing. RAM available for dynamic allocation:
+I (60) heap_init: At 2F010300 len 0006ACB0 (427 KiB): RAM
+I (61) heap_init: At 2F07AFB0 len 000041C0 (16 KiB): RAM
+I (61) heap_init: At 2E000000 len 00007FE8 (31 KiB): RTCRAM
+I (61) spi_flash: detected chip: generic
+I (61) spi_flash: flash io: dio
+I (61) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (61) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (61) coexist: coex firmware version: a830d28
+I (61) coexist: coexist rom version cdcf52b
+I (61) main_task: Started on CPU0
+I (61) main_task: Calling app_main()
+TEMP_BOOT
+TEMP_CTRL_INIT=0x00019484 INT_RAW_INIT=0x00000000 WAKEUP_INIT=0x003fc000
+TEMP_RAW raw=132 ready=1 ctrl=0x00419184 polls=1
+TEMP_C milli=37375
+TEMP_INT_RAW=0x00000001 WAKEUP_CTRL=0x003fc000
+E (61) temperature_sensor: temperature_sensor_choose_best_range(82): Out of testing range
+E (61) temperature_sensor: temperature_sensor_install(171): Cannot select the correct range
+TEMP_IDF_INSTALL err=0x102
+TEMP_DONE

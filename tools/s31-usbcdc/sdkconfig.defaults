@@ -1,0 +1,8 @@
+# Pinned config for the ESP32-S31 s31-usbcdc fixture (ESP-IDF v6.1, --preview esp32s31).
+# Same reproducible-build settings as tools/s31-hello/sdkconfig.defaults,
+# plus the upstream tusb_serial_device example's only default:
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="s31-usbcdc-1"
+CONFIG_TINYUSB_CDC_ENABLED=y

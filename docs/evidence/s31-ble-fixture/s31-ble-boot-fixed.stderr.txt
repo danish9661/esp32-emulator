@@ -1,0 +1,15 @@
+[emu] ROM loaded from .tmp-vitest/esp32s31_rev0_rom.elf
+[emu] ROM boot from reset vector 0x2f800000
+
+[emu] stop: Halted — core0 9600000000 + core1 9591727680 insns in 27.5s wall = 696.7 Minsn/s; emulated 30.000s (9600000000 cycles); 0 exceptions, 6137 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int3         33  sources [65]
+  core0 int4       2997  sources [33]
+  core1 int0        110  sources [66]
+  core1 int2       2997  sources [34]
+
+esp32s31: cycles=9600000000 flash=2048KiB CLI Machine path (ROM boot + --boot app MMU map)
+esp32s31: 0 unmodelled peripheral registers used as storage
+esp32s31: 0 peripheral registers whose model refused an access (dropped; last value written): 
+esp32s31: GP-SPI2 0 transfers
+[emu] blocks: 25758 built (1 cache flushes) core0, 7526 (1) core1; jit: 0 compiled, 0 KB code

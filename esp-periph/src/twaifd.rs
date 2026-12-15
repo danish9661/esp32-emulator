@@ -1,5 +1,5 @@
-//! TWAI FD controllers: the CAN FD register model, ready to mount on a chip whose SoC
-//! tables can cite it. No chip in this tree mounts one yet.
+//! TWAI FD controllers: the CAN FD register model. Mounted on the ESP32-C5
+//! (esp32c5, behind its PCR gates) and the ESP32-S31 (esp32s31 `TwaiS31`).
 //!
 //! Evidence is ESP32-C5, ESP-IDF v5.5.4 (the only ESP-IDF checkout on the reference
 //! machine): `soc/esp32c5/register/soc/twaifd_reg.h` / `twaifd_struct.h` (register
@@ -12,9 +12,9 @@
 //! `INT_STAT`, drains RX while RXFRC != 0 at :253ff, transmits on TXT buffer 0 at :197)
 //! and `soc/esp32c5/include/soc/{soc_caps.h:522-530,reg_base.h:24,26,soc.h:26}`:
 //! 2 controllers at DR_REG_TWAI0_BASE 0x6000B000 / TWAI1 0x6000D000 (stride 0x2000),
-//! 3 mask filters + 1 range filter. A future esp32c5 crate mounts this model at those
-//! bases with interrupt sources ETS_TWAI{0,1}_INTR_SOURCE (soc/interrupts.h:68-71) plus
-//! the timer-overflow sources; that crate does not exist here, so nothing is mounted.
+//! 3 mask filters + 1 range filter. The esp32c5 crate mounts this model at those
+//! bases with interrupt sources ETS_TWAI{0,1}_INTR_SOURCE (soc/interrupts.h:68-71);
+//! the timer-overflow sources (51/53) never fire (timer not modelled).
 //!
 //! ESP32-S31 is not mounted either, and no address is invented for it: this tree's S31
 //! model follows IDF v6.1 (commit fff9895c82d744c7237be8847347bdd1b07c6643, see
@@ -66,8 +66,8 @@ use crate::twai::{dlc2len_fd, CanFrame};
 use crate::RegRam;
 use std::collections::VecDeque;
 
-/// ESP32-C5 TWAI0 base (IDF v5.5.4 soc/esp32c5/register/soc/reg_base.h:24). For the
-/// future C5 mount; no crate here mounts it.
+/// ESP32-C5 TWAI0 base (IDF v5.5.4 soc/esp32c5/register/soc/reg_base.h:24),
+/// mounted by the esp32c5 crate.
 pub const C5_TWAI0_BASE: u32 = 0x6000_B000;
 /// ESP32-C5 TWAI1 base (reg_base.h:26; soc.h:26 REG_TWAI_BASE stride 0x2000).
 pub const C5_TWAI1_BASE: u32 = 0x6000_D000;

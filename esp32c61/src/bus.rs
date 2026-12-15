@@ -5,7 +5,7 @@
 //! window at `0x4200_0000` behind a 256-entry MMU. The MMU is programmed through two SPI0
 //! registers (item index / item content), not a memory-mapped table as on the C3.
 
-use crate::periph::{Peripherals, CLIC_BASE, CLIC_END, CLINT_BASE, CLINT_END, PERIPH_BASE, PERIPH_END};
+use crate::periph::{Peripherals, CLIC_BASE, CLIC_END, CLINT_BASE, CLINT_END, GPIO_STRAP_REG, PERIPH_BASE, PERIPH_END};
 use riscv_rv32::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
 use riscv_rv32::Cpu;
 
@@ -263,6 +263,13 @@ impl SocBus {
             self.periph.clic.read((addr & !3) - CLIC_BASE)
         } else if (CLINT_BASE..CLINT_END).contains(&addr) {
             self.periph.clint_read(addr - CLINT_BASE)
+        } else if (addr & !3) == GPIO_STRAP_REG {
+            // GPIO_STRAPPING (gpio_reg.h:17-24): the latched strap pads the mask ROM
+            // branches on (bit3/GPIO9 selects SPI_FAST_FLASH_BOOT; rev100 main reads
+            // 0x60091000+0x0). The shared GPIO model reads its canonical +0x38 word at
+            // that offset on C6-layout chips; on the C61 map +0x0 is this register, so
+            // the bus presents the strap field here (bits 15:0 defined, gpio_reg.h:18).
+            self.periph.gpio.strap & 0xffff
         } else if (addr & !0xfff) == PERIPH_BASE + 0x2000 && matches!(addr & 0xfff, SPI_MMU_ITEM_CONTENT | SPI_MMU_ITEM_INDEX | SPI_MMU_POWER_CTRL) {
             match addr & 0xfff {
                 SPI_MMU_ITEM_CONTENT => self.mmu[(self.mmu_index as usize) & (MMU_ENTRIES - 1)],

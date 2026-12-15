@@ -250,7 +250,12 @@ impl esp_soc::SocBus for SocBus {
         p.spi0.0.jedec = old.spi0.0.jedec;
         p.spi1.0.jedec = old.spi1.0.jedec;
         p.gpio.restore_external(&old.gpio);
-        p.gpio.strap = old.gpio.strap;      // strapping pins are board wiring, not chip state
+        // Strapping pins are board wiring, not chip state: re-latch the strap word
+        // from the restored pad levels (host/board drives carried by
+        // restore_external; undriven pads keep their reset-high level, the
+        // bit3/GPIO9 SPI-boot row). A host set_strap drives the same pads
+        // (below), so both seams agree across a reset.
+        p.gpio.strap = periph::strap_word_from_levels(p.gpio.input);
         // The access point and the network behind it are the world outside the chip.
         p.wifi_mac.link = old.wifi_mac.link.surviving_reboot();
         self.mmu = [0; MMU_ENTRIES];
@@ -314,7 +319,13 @@ impl esp_soc::SocBus for SocBus {
         self.invalidate_flash_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.0.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;
     }
-    fn set_strap(&mut self, v: u32) { self.periph.gpio.strap = v; }
+    fn set_strap(&mut self, v: u32) {
+        // Host strap seam (the `--strap` CLI value): store the word the ROM will
+        // read at GPIO_STRAP_REG and drive the strap pads to match, so a later
+        // reboot re-latches the same word from pad levels (see reboot()).
+        self.periph.gpio.strap = v;
+        for &(pin, bit) in &periph::STRAP_PINS { self.periph.gpio.set_input(pin, v & (1 << bit) != 0); }
+    }
     fn set_reset_cause(&mut self, c: u32) { self.periph.lpsys.reset_cause = c; }
     fn set_debug(&mut self, f: &esp_soc::DebugFlags) {
         self.debug = f.clone();

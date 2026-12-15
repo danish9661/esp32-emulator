@@ -3224,6 +3224,79 @@ mod tests {
         unsafe { crate::esp32sim_delete(p) };
     }
 
+    /// C61 factory routing: `esp32sim_new_bridge("esp32c61")` constructs a
+    /// MachineKind::C61 through the bridge allowlist (160 MHz, the C61's
+    /// ESP32-C61 CPU_HZ), and the bare factory routes the same way. The
+    /// factory-ordered machine also carries the seeded default strap word:
+    /// GPIO_STRAP_REG (0x6009_1000+0x0, gpio_reg.h:17) reads 0xf, bit3/GPIO9
+    /// selecting SPI_FAST_FLASH_BOOT in the rev100 ROM decode — the same
+    /// default the CLI path inherits from `esp32c61::machine()`.
+    #[test]
+    fn c61_bridge_factory_and_bare_factory_route_to_c61() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32c61".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "C61 bridge factory");
+        {
+            use emu_core::Bus as _;
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(matches!(emu.m, MachineKind::C61(_)), "esp32c61 routes to MachineKind::C61");
+            assert!(emu.bridge.is_some(), "host bridge installed");
+            emu.m.attach_devices(); // re-attach path must not panic for C61
+            let MachineKind::C61(m) = &mut emu.m else { panic!("C61 bridge machine") };
+            assert_eq!(m.bus.read32(0x6009_1000).unwrap(), 0x0f, "C61 default GPIO_STRAPPING (SPI_FAST_FLASH_BOOT)");
+        }
+        assert_eq!(unsafe { crate::esp32sim_cpu_hz(p) }, 160_000_000.0, "C61 CPU clock");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // The bare (non-bridge) factory routes "esp32c61" the same way.
+        let p = unsafe { crate::esp32sim_new(b"esp32c61".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "C61 bare factory");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(matches!(emu.m, MachineKind::C61(_)), "esp32c61 routes to MachineKind::C61");
+            assert!(emu.bridge.is_none(), "no bridge on the bare factory");
+        }
+        assert_eq!(unsafe { crate::esp32sim_cpu_hz(p) }, 160_000_000.0, "C61 CPU clock");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// H21 factory routing, the C61 test's sibling: MachineKind::H21 existed
+    /// with its board crate and radio/CAN dispatch but no factory arm, so
+    /// both factories returned null. Mirrors the H2 arm (96 MHz).
+    #[test]
+    fn h21_bridge_factory_and_bare_factory_route_to_h21() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32h21".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "H21 bridge factory");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(matches!(emu.m, MachineKind::H21(_)), "esp32h21 routes to MachineKind::H21");
+            assert!(emu.bridge.is_some(), "host bridge installed");
+            emu.m.attach_devices(); // re-attach path must not panic for H21
+        }
+        assert_eq!(unsafe { crate::esp32sim_cpu_hz(p) }, 96_000_000.0, "H21 CPU clock");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // The bare (non-bridge) factory routes "esp32h21" the same way.
+        let p = unsafe { crate::esp32sim_new(b"esp32h21".as_ptr(), 8, 4, 0) };
+        assert!(!p.is_null(), "H21 bare factory");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(matches!(emu.m, MachineKind::H21(_)), "esp32h21 routes to MachineKind::H21");
+            assert!(emu.bridge.is_none(), "no bridge on the bare factory");
+        }
+        assert_eq!(unsafe { crate::esp32sim_cpu_hz(p) }, 96_000_000.0, "H21 CPU clock");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
     #[test]
     fn spi_slave_gpio_callback_edges_release_only_the_registered_cs() {
         use esp_soc::board::NoBoard;

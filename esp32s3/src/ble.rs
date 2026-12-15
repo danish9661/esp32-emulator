@@ -13,7 +13,7 @@ pub fn intercept(cpu: &mut xtensa_lx7::Cpu, bus: &mut SocBus) -> bool {
 }
 
 impl VhciBus for SocBus {
-    fn abi() -> Abi { Abi { code: CODE, ram: DRAM_LOW..DRAM_HIGH, hz: crate::periph::CPU_HZ, config_mode: None, tx_power: esp_soc::ble::vhci::TxPowerParams { min_level: 0, max_level: 15, initial: 11, init_aliases_scan: false, bad_level_rc: u32::MAX, bad_type_rc: 0x106, conn_refused_rc: u32::MAX } } }
+    fn abi() -> Abi { Abi { code: CODE, ram: DRAM_LOW..DRAM_HIGH, hz: crate::periph::CPU_HZ, config_mode: None, tx_power: Some(esp_soc::ble::vhci::TxPowerParams { min_level: 0, max_level: 15, initial: 11, init_aliases_scan: false, bad_level_rc: u32::MAX, bad_type_rc: 0x106, conn_refused_rc: u32::MAX }), vhci_buffer: None } }
     fn ble(&mut self) -> &mut Ble { &mut self.ble }
     fn valid_callback(&mut self, pc: u32) -> bool { self.fetch(pc).is_ok_and(|bytes| decode(pc, bytes).op == Op::Entry) }
     fn flash_offset(&mut self, pc: u32) -> Option<usize> { self.flash_off(pc) }

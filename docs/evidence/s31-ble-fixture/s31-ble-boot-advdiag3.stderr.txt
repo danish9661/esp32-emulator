@@ -1,0 +1,134 @@
+[emu] ROM loaded from /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf
+[emu] ROM boot from reset vector 0x2f800000
+[ble] hook status -> 2
+[ble] hook register arg=0x4010ead4 status=2
+[ble] hook register result=0 callbacks=[1074012586, 1074013580]
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 03, 0c, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 03, 0c, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=5 status=2 valid_range=true
+[ble] tx [01, 31, 0c, 01, 01]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 31, 0c, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=11 status=2 valid_range=true
+[ble] tx [01, 33, 0c, 07, 9b, 06, ff, 14, 00, 0a, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 33, 0c, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 01, 10, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 0c, 01, 01, 10, 00, 08, 00, 00, 08, ff, ff, 00, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 09, 10, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 0a, 01, 09, 10, 00, 01, 00, 00, 49, 53, 02]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 02, 10, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 44, 01, 02, 10, 00, 20, 00, 80, 00, 00, d0, 00, ab, 00, 00, f0, 00, 00, 00, f8, 22, 00, 00, 08, 00, 00, 00, 04, 00, 00, f7, ff, ff, 08, 00, 00, 00, 00, 00, f8, 07, 00, 00, 00, 04, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 0f, 20, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 05, 01, 0f, 20, 00, 08]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 02, 20, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 07, 01, 02, 20, 00, fb, 00, 08]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 1c, 20, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 0c, 01, 1c, 20, 00, ff, 07, 00, 00, 00, 00, 00, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 03, 20, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 0c, 01, 03, 20, 00, 40, 00, 00, 00, 00, 00, 00, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=4 status=2 valid_range=true
+[ble] tx [01, 2a, 20, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 05, 01, 2a, 20, 00, 0a]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=12 status=2 valid_range=true
+[ble] tx [01, 01, 20, 08, 7f, 06, 00, 00, 00, 00, 00, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 01, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0260ef len=12 status=2 valid_range=true
+[ble] tx [01, 01, 0c, 08, ff, ff, ff, ff, ff, ff, bf, 3d]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 01, 0c, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262ef len=36 status=2 valid_range=true
+[ble] tx [01, 08, 20, 20, 1b, 02, 01, 06, 0d, 09, 45, 53, 50, 33, 32, 53, 33, 31, 5f, 42, 4c, 45, 03, 03, 1a, 18, 05, 12, 06, 00, 10, 00, 00, 00, 00, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 08, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262db len=36 status=2 valid_range=true
+[ble] tx [01, 09, 20, 20, 11, 02, 01, 06, 0d, 09, 45, 53, 50, 33, 32, 53, 33, 31, 5f, 42, 4c, 45, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 09, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262fb len=5 status=2 valid_range=true
+[ble] tx [01, 0a, 20, 01, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 0a, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262fb len=19 status=2 valid_range=true
+[ble] tx [01, 06, 20, 0f, 20, 00, 40, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 07, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 06, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262fb len=5 status=2 valid_range=true
+[ble] tx [01, 0a, 20, 01, 00]
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 0a, 20, 00]
+[ble] poll yield-to-host
+[ble] hook available -> 1 (status=2)
+[ble] hook send attempt arg=0x2f0262fb len=5 status=2 valid_range=true
+[ble] tx [01, 0a, 20, 01, 01]
+[ble] t=0.214090s advertising name="ESP32S31_BLE" service=181a name="ESP32S31_BLE" data=0201060d0945535033325333315f424c4503031a18051206001000
+[ble] hook available -> 1 (status=2)
+[ble] rx [04, 0e, 04, 01, 0a, 20, 00]
+[ble] poll yield-to-host
+[emu] --exit-on "Advertising as ESP32S31_BLE..." matched on usb at t=0.224s
+
+[emu] stop: Halted — core0 71761936 + core1 63178640 insns in 0.6s wall = 244.8 Minsn/s; emulated 0.224s (71761936 cycles); 0 exceptions, 289 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int3        141  sources [65]
+  core0 int4         19  sources [33]
+  core1 int0        110  sources [66]
+  core1 int2         19  sources [34]
+
+esp32s31: cycles=71761936 flash=2048KiB CLI Machine path (ROM boot + --boot app MMU map)
+esp32s31: 0 unmodelled peripheral registers used as storage
+esp32s31: 0 peripheral registers whose model refused an access (dropped; last value written): 
+esp32s31: GP-SPI2 0 transfers
+[emu] blocks: 92455 built (2 cache flushes) core0, 14360 (1) core1; jit: 0 compiled, 0 KB code

@@ -36,6 +36,50 @@ pub const CLIC_END: u32 = 0x2080_1100;
 pub const CLINT_BASE: u32 = 0x2000_0000;
 pub const CLINT_END: u32 = 0x2001_0000;
 
+/// Boot-mode strapping (IDF v5.5.4): the latched strap pads appear in
+/// `GPIO_STRAP_REG` at `DR_REG_GPIO_BASE + 0x0` = 0x6009_1000
+/// (`soc/esp32c61/register/soc/gpio_reg.h:17`, `GPIO_STRAPPING` [15:0] at
+/// :18-24; `reg_base.h:35`). The four boot-mode selects are MTMS/GPIO3
+/// ("Boot Mode select 0", `io_mux_reg.h:135`), MTDI/GPIO4 (select 1, :141),
+/// GPIO8 (select 2, :162) and GPIO9 (select 3, :168); GPIO7 is the JTAG
+/// select (:156) and has no unnamed-in-header strap bit assigned here. The
+/// select order lands on bits 0..3 of the strap word: `soc/boot_mode.h:13`
+/// (`IS_1XXX(v)`: `(v & 0x08) == 0x08`, i.e. bit3/GPIO9) is
+/// `ETS_IS_FAST_FLASH_BOOT` (:51), and the ESP32-C61 datasheet boot-mode
+/// table (GPIO9=1 -> SPI boot at any GPIO8; GPIO8=1, GPIO9=0 -> joint
+/// download) matches the mask ROM's own branches. The mask ROM
+/// (`esp32c61_rev100_rom.elf` `main` at 0x4001cf3e: `lw` from 0x60091000,
+/// `andi 8`/`bnez` to the flash-bootloader path, string selection on
+/// `S & 15`/`S & 12`) branches on bit3 (SPI_FAST_FLASH_BOOT), `S & 15 == 2`
+/// (UART0_BOOT), `S & 15 == 0` (USB_BOOT), `S & 12 == 4 && S & 15 == 6`
+/// (DOWNLOAD(USB/UART0/SDIO_REI_FEO)), `S & 15` in {7,4,5} (the other
+/// DOWNLOAD(USB/UART0/SDIO_*) joint-download strings), `S & 15 == 1`
+/// (SDIO_REI_FEO_V1_BOOT) and `S & 15 == 3` (assert) — the decode below
+/// mirrors those masks in ROM order.
+pub const GPIO_STRAP_REG: u32 = 0x6009_1000;
+/// (pad, GPIO_STRAPPING bit) pairs for the four boot-mode selects above.
+pub const STRAP_PINS: [(u8, u32); 4] = [(3, 0), (4, 1), (8, 2), (9, 3)];
+/// The strap word latched from pad levels (`input` is the GPIO model's resolved
+/// pin levels): unbonded pads retain high in this model (esp-periph gpio reset
+/// input all-ones, floating pins resolve high), so the default word is 0xf —
+/// bit3 (GPIO9, the one strap pin with a datasheet pull-up default) set, the
+/// `1XXX` SPI-fast-flash-boot row.
+pub fn strap_word_from_levels(input: u64) -> u32 {
+    STRAP_PINS.iter().fold(0, |w, &(pin, bit)| w | (((input >> pin) & 1) as u32) << bit)
+}
+/// Boot mode decoded from a strap word, per the mask ROM's own branches above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootMode { SpiFlash, Uart0Download, UsbDownload, JointDownload, SdioDownload, Invalid }
+pub fn decode_boot_mode(strap: u32) -> BootMode {
+    if strap & 8 != 0 { BootMode::SpiFlash }
+    else if strap & 15 == 2 { BootMode::Uart0Download }
+    else if strap & 15 == 0 { BootMode::UsbDownload }
+    else if strap & 15 == 6 { BootMode::JointDownload }
+    else if strap & 15 == 1 { BootMode::SdioDownload }
+    else if strap & 15 == 3 { BootMode::Invalid }
+    else { BootMode::JointDownload }
+}
+
 /// Interrupt sources, numbered by the order of the `INTMTX_CORE0_*_MAP_REG` registers (which is
 /// also `soc/interrupts.h`'s order on this chip). Only the sources we can assert are listed.
 pub mod src {
@@ -858,7 +902,7 @@ impl Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new_c61(CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
             // One timer per group on the C61 (soc_caps.h:373); WDT INT bit 1 as on C6.
-            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(30, GpioLayout::C61); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
+            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(30, GpioLayout::C61); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
             efuse: efuse_c61(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemC61({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemC61({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C61
@@ -1304,6 +1348,32 @@ mod etm_tests {
         // GPIO_EXT_ETM_TASK_P0_CFG (GPIO + 0xfa0): pin's byte = en | channel 0 << 1.
         p.write32(GPIO + 0xfa0, 1 << (8 * (pin % 4)));
         p.write32(GPIO + 0x24, 1 << pin);                    // ENABLE_W1TS
+    }
+
+    #[test]
+    fn strap_decode_matches_the_mask_rom_branches() {
+        // Default (unbonded) pads resolve high -> boot-select bits 0..3 set ->
+        // word 0xf, bit3 (GPIO9) selecting SPI_FAST_FLASH_BOOT, and
+        // Peripherals::new seeds exactly that word.
+        let all_high = (1u64 << 30) - 1;
+        assert_eq!(strap_word_from_levels(all_high), 0x0f);
+        assert_eq!(decode_boot_mode(strap_word_from_levels(all_high)), BootMode::SpiFlash);
+        assert_eq!(Peripherals::new([0; 6]).gpio.strap, 0x0f, "seeded strap word");
+        // ROM branch masks (esp32c61_rev100 main @0x4001cf3e on): bit3 SPI,
+        // (S&15)==2 UART0, ==0 USB, ==6 joint DOWNLOAD, ==1 SDIO V1, ==3 assert.
+        assert_eq!(decode_boot_mode(0x08), BootMode::SpiFlash);
+        assert_eq!(decode_boot_mode(0x0f), BootMode::SpiFlash);
+        assert_eq!(decode_boot_mode(0x02), BootMode::Uart0Download);
+        assert_eq!(decode_boot_mode(0x00), BootMode::UsbDownload);
+        assert_eq!(decode_boot_mode(0x06), BootMode::JointDownload);
+        assert_eq!(decode_boot_mode(0x04), BootMode::JointDownload);
+        assert_eq!(decode_boot_mode(0x01), BootMode::SdioDownload);
+        assert_eq!(decode_boot_mode(0x03), BootMode::Invalid);
+        // Pad-level seam: pulling the boot-select pads (GPIO3/4/8/9) low latches
+        // the all-zero word the ROM reports as `boot:0x0 (USB_BOOT)`.
+        let usb = all_high & !((1u64 << 3) | (1u64 << 4) | (1u64 << 8) | (1u64 << 9));
+        assert_eq!(strap_word_from_levels(usb), 0);
+        assert_eq!(decode_boot_mode(strap_word_from_levels(usb)), BootMode::UsbDownload);
     }
 
     #[test]

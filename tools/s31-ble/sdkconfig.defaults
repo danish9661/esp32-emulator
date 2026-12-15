@@ -1,0 +1,26 @@
+# Pinned config for the ESP32-S31 BLE (Bluedroid/VHCI) FIXEDBIN fixture
+# (ESP-IDF v6.1, pin fff9895c82d744c7237be8847347bdd1b07c6643, --preview esp32s31).
+# Reproducible-build settings mirror tools/s31-hello/sdkconfig.defaults.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="s31-ble-1"
+# Bluedroid host (default host choice in components/bt/Kconfig) over the BTDM
+# controller in dual mode, HCI over VHCI/RAM (the transport Kconfig default,
+# components/bt/porting_btdm/transport/Kconfig.in), so the app links
+# hci_driver_standard.c's esp_vhci_host_* trio — the guest transport the
+# emulator's VHCI seam intercepts (esp32s31/src/ble.rs).
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BTDM=y
+CONFIG_BT_CTRL_HCI_INTERFACE_USE_RAM=y
+# Same feature trims as the IDF v6.1 gatt_server example's sdkconfig.defaults
+# (GATT server only: no client, no SMP, no legacy scan/DTM paths).
+CONFIG_BT_BLE_42_FEATURES_SUPPORTED=y
+# CONFIG_BT_BLE_50_FEATURES_SUPPORTED is not set
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# CONFIG_BT_GATTC_ENABLE is not set
+# CONFIG_BT_BLE_SMP_ENABLE is not set
+# CONFIG_BT_BLE_42_SCAN_EN is not set
+# CONFIG_BT_BLE_42_DTM_TEST_EN is not set

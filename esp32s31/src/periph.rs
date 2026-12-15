@@ -13,8 +13,9 @@
 
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{
-    device_set, mmio, Aes, Device, DeviceSet, FlashEncrypt, Misc, TwaiFd, WriteEffect, NO_SOURCE,
-    Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag, XTS_LAYOUT_SPI_MEM,
+    device_set, mmio, twai::CanFrame, Aes, Device, DeviceSet, FlashEncrypt, Misc, TwaiFd,
+    WriteEffect, NO_SOURCE, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag,
+    XTS_LAYOUT_SPI_MEM,
 };
 use emu_core::Fault;
 
@@ -513,6 +514,29 @@ impl TwaiS31 {
     pub fn irq(&self) -> bool {
         self.clock_on() && Device::irq_sources(&self.fd) != 0
     }
+
+    /// Host CAN seam (the wasm `can.rs` dispatch): FD-capable like the shared
+    /// model, regardless of the PCR gate — the gate shows up in `receive`
+    /// (a refused inject reads as the ABI's rc 3, controller in reset),
+    /// mirroring the C5 arm's power-on rc 3.
+    pub fn fd_capable(&self) -> bool {
+        self.fd.fd_capable()
+    }
+
+    /// Inject one frame onto this controller's bus. Refused while the PCR
+    /// gate is off — even if the inner model still holds ENA from before
+    /// the gate closed — exactly as the `Device` impl drops writes and
+    /// reads 0 while unclocked; the frame is not queued.
+    pub fn receive(&mut self, f: &CanFrame) -> bool {
+        self.clock_on() && self.fd.receive(f)
+    }
+
+    /// Drain frames this controller transmitted. While unclocked, nothing
+    /// drains (the staged batch is preserved, not discarded, so it comes
+    /// out once the gate reopens — unless RST_EN reset the model meanwhile).
+    pub fn take_tx(&mut self) -> Vec<CanFrame> {
+        if self.clock_on() { self.fd.take_tx() } else { Vec::new() }
+    }
 }
 
 impl Device for TwaiS31 {
@@ -652,7 +676,8 @@ pub struct Peripherals {
     /// IDF v6.1 reg_base.h): the shared `TwaiFd` model behind each controller's PCR gate.
     pub twai: [TwaiS31; 2],
     /// PARLIO (DR_REG_PARL_IO_BASE 0x2038_e000): TX unit modelled (`parlio.rs`), RX
-    /// registers are storage; gated by the PARLIO_TX_CTRL0 clock word.
+    /// registers are storage; the PARLIO_TX_CTRL0 clock word drives `clock_hz`
+    /// (config/status accesses stay served while the TX clock is gated).
     pub parlio: crate::parlio::Parlio,
     /// ETM at DR_REG_SOC_ETM_BASE 0x2039_3000: shared `Etm` with the S31 layout behind
     /// the ETM_CTRL0 PCR gate (`EtmS31` above).
@@ -891,6 +916,19 @@ mod tests {
         assert_eq!(t.clock_read(), 0b11001);
         t.clock_write(0);
         assert!(!t.irq());
+        // Host seam under the gate: fd_capable stays true (the wasm ABI's
+        // rc 2 is for classic controllers), but receive refuses and
+        // take_tx drains nothing while unclocked — even with ENA left set
+        // in the inner model from before the gate closed.
+        let peer = CanFrame::new(0x123, false, &[1, 2]);
+        assert!(t.fd_capable());
+        assert!(!t.receive(&peer), "unclocked inject refused");
+        t.clock_write(0b1001);
+        Device::write(&mut t, 0x04, (1 << 22) | (1 << 4) | (1 << 3) | (1 << 9)); // ENA|FDE|AFM|RXBAM
+        assert!(t.receive(&peer), "clocked + enabled inject lands");
+        t.clock_write(0);
+        assert!(!t.receive(&peer), "gate closed again: refused despite inner ENA");
+        assert!(t.take_tx().is_empty(), "nothing drains while unclocked");
     }
 
     #[test]

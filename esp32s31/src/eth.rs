@@ -1391,6 +1391,41 @@ mod tests {
         assert_eq!(b.read32(EMAC_CLOCK).unwrap(), 1);
     }
 
+    /// The guest pattern that faulted at GMAC+0x46 in the S31 Ethernet fixture
+    /// (MEPC 0x4000f652): IDF v6.1 `emac_ll_get_addr`
+    /// (esp_hal_emac/esp32s31/include/hal/emac_ll.h:399-407) extracts the four
+    /// bytes of the plain (non-volatile) `emacaddr0low` word
+    /// (soc/esp32s31/register/soc/emac_mac_struct.h:223) with four reads, and
+    /// GCC narrows the `>>16`/`>>24` extracts to a naturally-aligned LHU at
+    /// +0x46 and LBU at +0x47. Those must return the register lanes, not trap.
+    #[test]
+    fn subword_gmac_loads_return_the_guest_mac_bytes() {
+        let mut b = S31Bus::new();
+        b.write32(EMAC_CLOCK, 1).unwrap();
+        // emac_ll_set_addr encoding (emac_ll.h:392-397): lo = a3<<24|a2<<16|a1<<8|a0,
+        // hi = a5<<8|a4 (plus the always-set enable bit31 in the model).
+        let mac = [0x02u8, 0x11, 0x22, 0x33, 0x44, 0x55];
+        b.write32(MAC + MAC_ADDR0LO, 0x3322_1102).unwrap();
+        b.write32(MAC + MAC_ADDR0HI, 0x5544).unwrap();
+        // The exact fixture sequence at 0x4000f644..0x4000f672.
+        let a0 = b.read32(MAC + MAC_ADDR0LO).unwrap() & 0xff;
+        let a1 = (b.read32(MAC + MAC_ADDR0LO).unwrap() >> 8) & 0xff;
+        let a2 = b.read16(MAC + MAC_ADDR0LO + 2).unwrap() & 0xff; // LHU +0x46: was Fault::Misaligned
+        let a3 = b.read8(MAC + MAC_ADDR0LO + 3).unwrap(); // LBU +0x47
+        let a4 = b.read32(MAC + MAC_ADDR0HI).unwrap() & 0xff;
+        let a5 = (b.read32(MAC + MAC_ADDR0HI).unwrap() >> 8) & 0xff;
+        assert_eq!([a0 as u8, a1 as u8, a2 as u8, a3, a4 as u8, a5 as u8], mac);
+        // Naturally-aligned sub-word stores merge into the containing word.
+        b.write16(MAC + MAC_ADDR0LO + 2, 0xaabb).unwrap();
+        b.write8(MAC + MAC_ADDR0LO, 0xcc).unwrap();
+        assert_eq!(b.read32(MAC + MAC_ADDR0LO).unwrap(), 0xaabb_11cc);
+        // Truly misaligned accesses still trap (mcause 4/6 on the modelled bus).
+        assert_eq!(b.read16(MAC + MAC_ADDR0LO + 3), Err(emu_core::Fault::Misaligned));
+        assert_eq!(b.read32(MAC + MAC_ADDR0LO + 2), Err(emu_core::Fault::Misaligned));
+        assert_eq!(b.write16(MAC + MAC_ADDR0LO + 1, 0), Err(emu_core::Fault::Misaligned));
+        assert_eq!(b.write32(MAC + MAC_ADDR0LO + 2, 0), Err(emu_core::Fault::Misaligned));
+    }
+
     #[test]
     fn tx_descriptor_delivers_exact_frame_and_raises_ti() {
         let mut b = S31Bus::new();

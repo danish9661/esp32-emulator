@@ -1,0 +1,2 @@
+[emu] ROM loaded from .tmp-vitest/esp32s31_rev0_rom.elf
+--ble: BLE controller BSS is too small or outside DRAM

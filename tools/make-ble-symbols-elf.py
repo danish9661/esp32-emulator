@@ -20,7 +20,7 @@ import struct
 import sys
 
 NEEDED = [
-    'esp_bt_controller_init', 'esp_bt_controller_enable',
+    'esp_bt_controller_init', 'esp_bt_controller_enable', 'esp_bt_controller_get_status',
     'esp_vhci_host_register_callback', 'esp_vhci_host_check_send_available',
     'esp_vhci_host_send_packet', 'xTaskCreatePinnedToCore', 'vTaskDelay',
     '_bt_controller_bss_start', '_bt_controller_bss_end',

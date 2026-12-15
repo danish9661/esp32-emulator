@@ -68,7 +68,7 @@ void app_main(void)
     fflush(stdout);
     if (err == ESP_OK) {
         adc_digi_pattern_config_t pattern[1] = {0};
-        pattern[0].atten = ADC_ATTEN_DB_12;
+        pattern[0].atten = ADC_ATTEN_DB_0; // SOC_ADC_ATTEN_NUM=1 on esp32s31: DB_12 rejected at adc_continuous_config
         pattern[0].channel = ADC_CHANNEL_0;
         pattern[0].unit = ADC_UNIT_1;
         pattern[0].bit_width = SOC_ADC_DIGI_MAX_BITWIDTH;

@@ -66,8 +66,11 @@ fn volts_to_raw(volts: f32) -> u32 {
 /// programs item0 and PATT_LEN=0, sets TRIGGER_MODE=SW(2), then pulses
 /// TRIGGER_START; the conversion lands in DATA_STATUS and INT_RAW SARn_DONE.
 /// Model choice (documented, no timer hardware here): a START write runs one full
-/// pattern pass synchronously; with CONTINUE_MODE_EN set and CTRL2.TIMER_EN up,
-/// `tick` adds paced steps (TIMER_TARGET cycles each, capped per call); THRES
+/// pattern pass synchronously; with TRIGGER_MODE=SCAN(1) and CTRL2.TIMER_EN up,
+/// `tick` adds paced steps (TIMER_TARGET cycles each, capped per call) — the
+/// IDF continuous-DMA mode (`adc_ll_digi_set_convert_mode`, adc_ll.h:248-283)
+/// sets SCAN and leaves CONTINUE_MODE_EN=0 on both units, so the paced gate
+/// is the per-unit trigger mode, not that bit; THRES
 /// monitor registers are storage only and attenuation is not modelled (above).
 /// Wave 2 keeps the ADC threshold ETM events unmounted for the same reason:
 /// adc_reg.h gives the THRES0/1 HIGH/LOW/CTRL registers but describes the
@@ -158,7 +161,8 @@ impl SarAdcS31 {
                 _ => self.analog.convert(pin, self.now_cycles, volts_to_raw),
             }
         }) & 0xfff;
-        let packed = (ch << 17) | raw;
+        // TYPE2 S31 packing (adc_types.h:245-269): data[16:0], channel[20:17], unit bit21.
+        let packed = (unit << 21) | (ch << 17) | raw;
         self.ram.write(Self::data_off(unit), packed);
         self.raw_int |= if unit == 0 { SAR1_DONE } else { SAR2_DONE };
         self.etm_fires[unit as usize] = self.etm_fires[unit as usize].saturating_add(1);
@@ -188,7 +192,10 @@ impl SarAdcS31 {
             self.acc -= interval;
             n += 1;
             for unit in 0..2 {
-                if self.ctrl(unit) & (1 << 25) != 0 { self.step(unit); }
+                // Paced steps follow per-unit TRIGGER_MODE=SCAN(1): the HAL's
+                // continuous-DMA mode sets SCAN with CONTINUE_MODE_EN=0
+                // (adc_ll.h:248-283), so bit25 must not gate conversion.
+                if (self.ctrl(unit) >> 2) & 3 == 1 { self.step(unit); }
             }
         }
         if self.acc >= interval { self.acc = 0; self.digi_overflow = true; }
@@ -207,7 +214,11 @@ impl SarAdcS31 {
             CTRL_SAR1 | CTRL_SAR2 => {
                 let unit = if off == CTRL_SAR1 { 0 } else { 1 };
                 let old = self.ram.read(off);
-                self.ram.write(off, value);
+                // TRIGGER_STOP/TRIGGER_START/PATT_P_CLEAR are WT (adc_struct.h
+                // ctrl0/1): they read back 0, so store them clear -- a stored
+                // START bit would re-fire a pattern pass on every later HAL
+                // read-modify-write of this register.
+                self.ram.write(off, value & !(0x400_003));
                 if value & !old & (1 << 22) != 0 {
                     self.patt_idx[unit as usize] = 0;
                     self.meas = 0;
@@ -364,6 +375,17 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// bytes into an unbounded staging queue would fabricate the FIFO-full
 /// backpressure/completion timing, and pacing pops needs the dac_hs_clk
 /// domain this tick does not model. TRANS stays accepted-but-inert.
+///
+/// Rechecked again 2026-12-15 (later lane, after the paragraph above),
+/// still blocked, no new source — full source table in
+/// `docs/evidence/s31-dac-pdma-2026-12-15/README.md`: IDF master is
+/// still 5b795ce6 (2026-12-14) and release/v6.1 still f055aa28; the
+/// newer tags v6.1.1/v6.2-beta1/v6.3-dev/v6.0.3 and the CN TRM are
+/// likewise unsourced (`dac_reg.h` byte-identical to master, `need_des`
+/// intact, no SOC_DAC FIFO cap), esp-chip-errata has no DAC entry,
+/// QEMU/esp-emulator/Zephyr/esp-pac/upstream sbc-emu have no S31 DAC
+/// PDMA model, and the ROM ELF exposes only PHY dac_* routines.
+/// Depth and EMPTY semantics remain the two blocking facts.
 pub struct DacS31 {
     ram: RegRam,
     raw_int: u32,
@@ -811,6 +833,42 @@ mod tests {
         assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0, "PDMA-selected DAC2 feeds nothing");
     }
 
+    /// The same loopback through the continuous (paced) path: TIMER_EN +
+    /// TRIGGER_MODE=SCAN steps (`SarAdcS31::tick` -> `step`, the shared
+    /// conversion core the one-shot `pass` also uses) sample ADC2_CH0/CH1
+    /// from the SINTX latches synced by the bus on DAC writes, and the
+    /// packed FIFO words track a latch rewrite (DC_1/DC_2 = 0x800/0x123,
+    /// then 0x400/0x7ff) with no host source on GPIO50/51.
+    #[test]
+    fn dac_sintx_latch_feeds_adc2_continuous_and_tracks() {
+        use emu_core::Bus;
+        let mut bus = crate::bus::S31Bus::new();
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap(); // XPD_PAD0 | XPD_PAD1
+        bus.write32(DAC_BASE + 0x10, 0).unwrap(); // DATA_OUTPUT_CFG: SINTX
+        bus.write32(DAC_BASE + 0x1c, 0x800 | (0x123 << 12)).unwrap();
+        assert_eq!(bus.dac.sintx_dc(), (0x800, 0x123));
+        // ADC2 pattern: item0 ch0 at [23:18], item1 ch1 at [17:12].
+        bus.write32(ADC_BASE + 0x2c, 1u32 << 14).unwrap();
+        bus.write32(ADC_BASE + CTRL2, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN, TARGET 2
+        // CTRL_SAR2: PATT_LEN 1 (2 items), TRIGGER_MODE=SCAN(1), no START pass.
+        bus.write32(ADC_BASE + CTRL_SAR2, (1 << 14) | (1 << 2)).unwrap();
+        bus.adc.tick(4); // two paced steps (TARGET 2): ch0, then ch1
+        let w0 = bus.adc.digi_next().expect("paced step 1 queued");
+        let w1 = bus.adc.digi_next().expect("paced step 2 queued");
+        assert_eq!((w0 >> 21) & 1, 1, "unit field ADC2");
+        assert_eq!((w0 >> 17) & 0xf, 0, "channel field ch0");
+        assert_eq!(w0 & 0x1_ffff, 0x800, "continuous ADC2_CH0 reflects DC_1");
+        assert_eq!((w1 >> 17) & 0xf, 1, "channel field ch1");
+        assert_eq!(w1 & 0x1_ffff, 0x123, "continuous ADC2_CH1 reflects DC_2");
+        // Rewrite the latches: the bus re-syncs the feed on the DAC write
+        // and the next paced steps track the new codes.
+        bus.write32(DAC_BASE + 0x1c, 0x400 | (0x7ff << 12)).unwrap();
+        assert_eq!(bus.dac.sintx_dc(), (0x400, 0x7ff));
+        bus.adc.tick(4); // ch0, ch1 at the new latch codes
+        assert_eq!(bus.adc.digi_next().map(|w| w & 0x1_ffff), Some(0x400), "CH0 tracks new DC_1");
+        assert_eq!(bus.adc.digi_next().map(|w| w & 0x1_ffff), Some(0x7ff), "CH1 tracks new DC_2");
+    }
+
     #[test]
     fn touch_measurement_counts_and_done_via_bus() {
         use emu_core::Bus;
@@ -882,15 +940,18 @@ mod tests {
     fn digi_timer_pacing_steps_on_tick() {
         // Continuous verdict: pattern + FIFO + EOF + TIMER_EN pacing are
         // modelled (adc_reg.h CTRL2 TIMER_TARGET [23:12]/TIMER_EN bit24);
-        // the GDMA word drain is the bus test below.
+        // the GDMA word drain is the bus test below. Paced steps gate on
+        // TRIGGER_MODE=SCAN (the HAL's continuous-DMA mode, adc_ll.h:248-283,
+        // which leaves CONTINUE_MODE_EN=0): CONTINUE alone paces nothing.
         let mut a = SarAdcS31::new();
         a.analog.set(42, AnalogSource::Const(3.3));
         a.write(0x1c, 0); // item0: ch0 atten0
-        a.write(CTRL_SAR1, 1 << 25); // CONTINUE on, PATT_LEN 0, no START pass
+        a.write(CTRL_SAR1, 1 << 25); // CONTINUE on only, PATT_LEN 0, no START pass
         a.write(CTRL2, (1 << 24) | (2 << 12)); // TIMER_EN, TARGET 2
         assert!(a.timer_on());
         a.tick(1);
-        assert_eq!(a.digi_fifo_len(), 0);
+        assert_eq!(a.digi_fifo_len(), 0, "CONTINUE alone is not the run gate");
+        a.write(CTRL_SAR1, 1 << 2); // TRIGGER_MODE=SCAN, PATT_LEN 0
         a.tick(1);
         assert_eq!(a.digi_fifo_len(), 1);
         assert_eq!(a.read(0x40) & 0x1_ffff, 0xfff);

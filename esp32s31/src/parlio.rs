@@ -18,11 +18,22 @@
 //! Behaviour follows the C6 PARLIO TX model (`esp32c6/src/parlio.rs`): transactions
 //! complete at MMIO boundaries (a TX_START write with the FIFO already staged unpacks
 //! the samples and latches TX_EOF) — there is no wire timing or FIFO backpressure
-//! claim, and DMA staging into the FIFO is the deferred seam (the S31 AXI-GDMA
-//! in-trigger for PARLIO is not wired, so `complete` also stays public for the bus to
-//! call when a DMA path lands). TX_EOF_GEN_SEL=1 (DMA-eof) is not distinguished from
-//! bit-length EOF. IRQ source ETS_HP_PARLIO_TX_INTR_SOURCE = 118 (interrupts.h); the
-//! RX overflow source 117 stays unmodelled with the RX unit.
+//! claim. DMA staging is wired in the bus (`stage_parlio_dma`): the AXI-GDMA OUT
+//! channel bound to PARLIO (SOC_GDMA_TRIG_PERIPH_PARLIO0 = 3, AXI bus, IDF v6.1
+//! esp_hal_dma esp32s31 gdma_channel.h:30,62; the driver allocates
+//! `gdma_new_axi_channel`, parlio_priv.h:94, and connects trigger PARLIO 0,
+//! parlio_tx.c:145-146) gathers its descriptor chain into the FIFO at the
+//! `gdma_start` write, capped at 65535 staged bytes like the C6 bus.
+//! TX_EOF_GEN_SEL=1 (DMA-eof; S31 sets PARLIO_LL_SUPPORT_TX_EOF_FROM_DMA,
+//! parlio_ll_s31.h:30, so the driver uses DMA-EOF for non-loop frames,
+// parlio_tx.c:524) completes over the staged FIFO instead of TX_BITLEN; =0 is
+//! bit-length EOF. Config/status accesses are served with the TX core clock
+//! gated: the driver gates it around `gdma_start` (parlio_tx.c:501-557, FIFO
+//! reset :504 and the TX_READY spin :539 happen clock-off, TX_START :541 before
+//! the clock is re-enabled :543), so reads/writes are not gated on CLK_EN —
+//! `clock_hz` (0 while gated) is what blocks completion. IRQ source
+//! ETS_HP_PARLIO_TX_INTR_SOURCE = 118 (interrupts.h); the RX overflow source
+//! 117 stays unmodelled with the RX unit.
 use esp_periph::{Device, RegRam, WriteEffect};
 use std::collections::VecDeque;
 
@@ -55,12 +66,14 @@ impl Parlio {
         self.clock
     }
 
-    /// HP_SYS_CLKRST PARLIO_TX_CTRL0 write: RST_EN (bit 0) resets the TX unit; the
-    /// fractional divider and source selection recompute `tx.clock_hz` (external
-    /// source and a dead RC_FAST both read as 0 Hz, which blocks completion).
+    /// HP_SYS_CLKRST PARLIO_TX_CTRL0 write: RST_EN (bit 0) resets the TX core
+    /// (FIFO/samples/start dropped, configuration and interrupt enable kept,
+    /// as the C6 model's clock reset); the fractional divider and source
+    /// selection recompute `tx.clock_hz` (external source and a dead RC_FAST
+    /// both read as 0 Hz, which blocks completion).
     pub fn set_clock_word(&mut self, value: u32, rc_fast_hz: u32) {
         if value & 1 != 0 {
-            self.tx = Tx::new();
+            self.tx.reset_core();
         }
         let source = match (value >> 2) & 3 {
             0 => 40_000_000,
@@ -85,17 +98,13 @@ impl Parlio {
 }
 
 impl Device for Parlio {
+    // Served with the TX clock gated (see module docs): the IDF driver polls
+    // ST.TX_READY and pulses FIFO reset while CLK_EN is clear.
     fn read(&mut self, off: u32) -> u32 {
-        if !self.clock_on() {
-            return 0;
-        }
         self.tx.read(off)
     }
 
     fn write(&mut self, off: u32, value: u32) -> WriteEffect {
-        if !self.clock_on() {
-            return WriteEffect::NONE;
-        }
         self.tx.write(off, value)
     }
 
@@ -113,6 +122,7 @@ pub struct Tx {
     pub fifo: VecDeque<u8>,
     data_cfg: u32,
     start_cfg: u32,
+    genrl_cfg: u32,
     ena: u32,
     raw: u32,
     remaining_bits: u32,
@@ -134,6 +144,7 @@ impl Tx {
             fifo: VecDeque::new(),
             data_cfg: 3 << 29, // TX_BUS_WID_SEL power-on default 3 (8-bit bus)
             start_cfg: 0,
+            genrl_cfg: 0,
             ena: 0,
             raw: 0,
             remaining_bits: 0,
@@ -159,6 +170,22 @@ impl Tx {
         self.start_cfg & (1 << 31) != 0 && self.remaining_bits > 0
     }
 
+    /// TX_GENRL_CFG.TX_EOF_GEN_SEL (bit 13): EOF comes from the DMA chain end
+    /// over the staged FIFO, not from TX_BITLEN.
+    pub fn dma_eof(&self) -> bool {
+        self.genrl_cfg & (1 << 13) != 0
+    }
+
+    /// Core-clock reset (PARLIO_TX_CTRL0 RST_EN): staged bytes, produced
+    /// samples and the start latch drop; data/general configuration and the
+    /// interrupt enable/raw state survive, as the C6 model's clock reset.
+    pub fn reset_core(&mut self) {
+        self.fifo.clear();
+        self.samples.clear();
+        self.remaining_bits = 0;
+        self.start_cfg &= !(1 << 31);
+    }
+
     fn bitlen(&self) -> u32 {
         (self.data_cfg >> 9) & 0x7_ffff
     }
@@ -172,6 +199,7 @@ impl Device for Tx {
         match off {
             0x10 => self.data_cfg,
             0x14 => self.start_cfg,
+            0x18 => self.genrl_cfg,
             0x24 => {
                 if self.fifo.is_empty() {
                     0
@@ -205,6 +233,7 @@ impl Device for Tx {
                     self.complete();
                 }
             }
+            0x18 => self.genrl_cfg = value,
             0x1c => {
                 if value & (1 << 30) != 0 {
                     self.fifo.clear();
@@ -226,11 +255,21 @@ impl Device for Tx {
 }
 
 impl Tx {
-    /// Functional TX completion once the staged payload covers TX_BITLEN. FIFO
-    /// backpressure and wire timing are not modeled (see module docs).
+    /// Functional TX completion once the staged payload covers TX_BITLEN
+    /// (bit-length EOF), or the whole staged FIFO in DMA-EOF mode
+    /// (TX_EOF_GEN_SEL=1: the DMA chain end is the frame). FIFO backpressure
+    /// and wire timing are not modeled (see module docs).
     pub fn complete(&mut self) {
         let width = self.width();
-        if !self.running() || width == 0 || self.clock_hz == 0 {
+        if width == 0 || self.clock_hz == 0 || self.start_cfg & (1 << 31) == 0 {
+            return;
+        }
+        if self.dma_eof() {
+            if self.fifo.is_empty() {
+                return;
+            }
+            self.remaining_bits = (self.fifo.len() as u32).saturating_mul(8);
+        } else if !self.running() {
             return;
         }
         let invert = self.data_cfg & (1 << 28) != 0;

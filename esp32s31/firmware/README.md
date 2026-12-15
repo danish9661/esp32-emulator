@@ -28,3 +28,11 @@ build them; the script verifies them, and rebuilds them when a hash does not mat
   bootloader; partition table is the `s31-hello` pin). See
   `docs/evidence/s31-fixtures3/README.md` for native boot proof (sleep
   BLOCKED-engine on light-wake), ceilings, and FE-cell recipes.
+- `esp32-eth-s31.bin`, `esp32-eth-s31-merged.bin`: IDF v6.1
+  `examples/ethernet/basic` with `tools/eth-s31/sdkconfig.defaults`
+  (generic PHY, YT8531 init off), built by `tools/build-eth-s31.sh`.
+  Built clean; boot was BLOCKED-engine (misaligned load at GMAC+0x46
+  in app_main EMAC init) until the sub-word GMAC lane fix on
+  `agent/s31-misaligned-load` — native boot now reaches Ethernet
+  Link Up. See `docs/evidence/eth-fixtures/README.md`
+  (S31 stretch section + update).

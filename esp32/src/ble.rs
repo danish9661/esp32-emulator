@@ -40,7 +40,8 @@ impl VhciBus for SocBus {
             // `esp_bt_controller_config_t.mode`, at 20 from IDF v4.3 to v6.0
             // (components/bt/include/esp32/include/esp_bt.h)
             config_mode: Some(20),
-            tx_power: esp_soc::ble::vhci::TxPowerParams { min_level: 0, max_level: 7, initial: 5, init_aliases_scan: false, bad_level_rc: 0x102, bad_type_rc: 0x102, conn_refused_rc: 0x102 },
+            tx_power: Some(esp_soc::ble::vhci::TxPowerParams { min_level: 0, max_level: 7, initial: 5, init_aliases_scan: false, bad_level_rc: 0x102, bad_type_rc: 0x102, conn_refused_rc: 0x102 }),
+            vhci_buffer: None,
         }
     }
     fn ble(&mut self) -> &mut Ble {

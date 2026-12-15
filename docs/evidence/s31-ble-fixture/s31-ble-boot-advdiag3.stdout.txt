@@ -1,0 +1,417 @@
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x166c
+load:0x2f06a2b0,len:0xc5c
+load:0x2f06cfb0,len:0x3370
+entry 0x2f06a2ba
+I (5) boot: ESP-IDF fff9895c 2nd stage bootloader
+I (5) boot: Multicore bootloader
+I (5) boot: chip revision: v0.0
+I (5) boot: efuse block revision: v0.0
+I (5) boot.esp32s31: SPI Speed      : 80MHz
+I (6) boot.esp32s31: SPI Mode       : DIO
+I (6) boot.esp32s31: SPI Flash Size : 2MB
+I (6) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (7) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00177000
+I (7) boot: End of partition table
+I (8) esp_image: segment 0: paddr=00010020 vaddr=400f0020 size=264e8h (156904) map
+I (20) esp_image: segment 1: paddr=00036510 vaddr=2f000000 size=01b08h (  6920) load
+I (21) esp_image: segment 2: paddr=00038020 vaddr=40000020 size=ec028h (966696) map
+I (93) esp_image: segment 3: paddr=00124050 vaddr=2f001b08 size=162ach ( 90796) load
+I (102) esp_image: segment 4: paddr=0013a304 vaddr=2f017e00 size=0361ch ( 13852) load
+I (108) boot: Loaded app from partition at offset 0x10000
+I (108) boot: Disabling RNG early entropy source...
+I (109) cpu_start: Multicore app
+D (109) cpu_start: Pro cpu up
+D (109) cpu_start: Starting app cpu, entry point is 0x2f000912
+D (0) cpu_start: App cpu up
+D (140) clk: RTC_SLOW_CLK calibration value: 3855066
+I (140) cpu_start: GPIO 59 and 58 are used as console UART I/O pins
+D (140) cpu_start: calling init function: 0x400006ea on core: 0
+D (140) cpu_start: calling init function: 0x40001c3c on core: 0
+I (140) cpu_start: Pro cpu start user code
+I (140) cpu_start: cpu freq: 320000000 Hz
+D (140) cpu_start: calling init function: 0x400005d2 on core: 0
+I (141) app_init: Application information:
+I (141) app_init: Project name:     s31_ble
+I (141) app_init: App version:      s31-ble-1
+I (141) app_init: ELF file SHA256:  b4a19a4f7...
+I (141) app_init: ESP-IDF:          fff9895c
+D (141) cpu_start: calling init function: 0x400006fc on core: 0
+I (141) efuse_init: Min chip rev:     v0.0
+I (141) efuse_init: Max chip rev:     v0.99 
+I (141) efuse_init: Chip rev:         v0.0
+D (141) cpu_start: calling init function: 0x40003c66 on core: 0
+D (141) memory_layout: Checking 5 reserved memory ranges:
+D (141) memory_layout: Reserved memory range 0x2e000000 - 0x2e000000
+D (141) memory_layout: Reserved memory range 0x2e007fe8 - 0x2e008000
+D (141) memory_layout: Reserved memory range 0x2f000000 - 0x2f017e00
+D (141) memory_layout: Reserved memory range 0x2f017e00 - 0x2f01f2e0
+D (141) memory_layout: Reserved memory range 0x2f07f170 - 0x2f080000
+D (141) memory_layout: Building list of available memory regions:
+D (141) memory_layout: Available memory region 0x2f01f2e0 - 0x2f07afb0
+D (141) memory_layout: Available memory region 0x2f07afb0 - 0x2f07f170
+D (142) memory_layout: Available memory region 0x2e000000 - 0x2e007fe8
+I (142) heap_init: Initializing. RAM available for dynamic allocation:
+D (142) heap_init: New heap initialised at 0x2f01f2e0
+I (142) heap_init: At 2F01F2E0 len 0005BCD0 (367 KiB): RAM
+I (142) heap_init: At 2F07AFB0 len 000041C0 (16 KiB): RAM
+D (142) heap_init: New heap initialised at 0x2e000000
+I (142) heap_init: At 2E000000 len 00007FE8 (31 KiB): RTCRAM
+D (142) cpu_start: calling init function: 0x4000a676 on core: 0
+D (142) cpu_start: calling init function: 0x400098bc on core: 0
+D (142) cpu_start: calling init function: 0x40001cb4 on core: 0
+D (142) intr_alloc: Connected src 143 to int 0 (cpu 0)
+D (142) cpu_start: calling init function: 0x400098e4 on core: 0
+D (142) cpu_start: calling init function: 0x4000b326 on core: 0
+D (142) cpu_start: calling init function: 0x4001046a on core: 0
+D (142) cpu_start: calling init function: 0x40011138 on core: 0
+D (142) cpu_start: calling init function: 0x40000500 on core: 0
+D (143) cpu_start: calling init function: 0x400098cc on core: 0
+D (143) cpu_start: calling init function: 0x40000fea on core: 0
+D (143) spi_flash: trying chip: gd
+D (143) spi_flash: trying chip: generic
+I (143) spi_flash: detected chip: generic
+I (143) spi_flash: flash io: dio
+D (143) cpu_start: calling init function: 0x400007e2 on core: 0
+D (143) cpu_start: calling init function: 0xD4 0(0d1a00)b ac poun_ sctoarret::  0c
+alling init function: 0x400032ce on coreD:  (1
+143) intr_alloc: Connected src 35 to int 2 (cpu 0)
+D (143) cpu_start: calling init function: 0x400032ce on core: 0
+D (143) cpu_start: calling init function: 0x40000dc0 on core: 0
+D (143) cpu_start: calling init function: 0x400da21a on core: 0
+D (143) cpu_start: calling init function: 0x400057e4 on core: 0
+I (143) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (144) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+D (144) cpu_start: calling init function: 0x400e7eba on core: 0
+D (144) cpu_start: calling init function: 0x40011148 on core: 0
+I (144) coexist: coex firmware version: a830d28
+I (144) coexist: coexist rom version cdcf52b
+D (144) cpu_start: calling init function: 0x40001cd6 on core: 0
+D (144) cpu_start: calling init function: 0x4000fc12 on core: 0
+D (144) cpu_start: calling init function: 0x40001cee on core: 0
+D (144) intr_alloc: Connected src 65 to int 3 (cpu 0)
+D (144) app_start: Starting scheduler on CPU0
+D (144) intr_alloc: Connected src 33 to int 4 (cpu 0)
+D (1I (1444) m4ain_t)ask: S tarted ion CPUn0
+tr_alloc: Connected src 66 to int 0 (cpu 1)
+D (144) app_start: Starting scheduler on CPU1
+D (144) intr_alloc: Connected src 34 to int 2 (cpu 1)
+D (144) heap_init: New heap initialised at 0x2f07afb0
+D (144) intr_alloc: Connected src 27 to int 5 (cpu 0)
+I (144) main_task: Calling app_main()
+BLE_BOOT
+BLE_NVS err=0x0
+BLE_CFG_MODE 3
+BLE_CTRL_INIT err=0x0
+BLE_CTRL_ENABLE err=0x0
+D (144) BT_BTC: btc_transfer_context msg 0 0 0 0
+
+D (144) BT_BTC: btc_thread_handler msg 0 0 0 0x2f07cd58
+
+D (144) BT_BTC: btc_main_call_handler act 0
+D (144) BT_HCI: btu_free_timer Unable to find expected alarm in hashmap
+D (144) BT_HCI: btu_free_timer Unable to find expected alarm in hashmap
+D (144) BT_BTM: btm_acl_init
+
+D (144) BT_BTM: btm_ble_init
+D (144) BT_HCI: btu_free_timer Unable to find expected alarm in hashmap
+D (144) BT_BTM: BTM Register For VSEvents is successfully
+BLE_HOST_INIT err=0x0
+D (144) BT_BTC: btc_transfer_context msg 0 0 2 0
+
+D (144) BT_BTC: btc_thread_handler msg 0 0 2 0x2f07cd58
+
+D (144) BT_BTC: btc_main_call_handler act 2
+D (144) BT_BTM: btm_acl_device_down
+
+D (154) BT_HCI: Receive packet event_code=0xe
+
+D (164) BT_HCI: Receive packet event_code=0xe
+
+D (174) BT_HCI: Receive packet event_code=0xe
+
+D (184) BT_HCI: Receive packet event_code=0xe
+
+D (194) BT_HCI: Receive packet event_code=0xe
+
+D (204) BT_HCI: Receive packet event_code=0xe
+
+D (214) BT_HCI: Receive packet event_code=0xe
+
+D (224) BT_HCI: Receive packet event_code=0xe
+
+D (234) BT_HCI: Receive packet event_code=0xe
+
+D (244) BT_HCI: Receive packet event_code=0xe
+
+D (254) BT_HCI: Receive packet event_code=0xe
+
+D (264) BT_HCI: Receive packet event_code=0xe
+
+D (274) BT_HCI: Receive packet event_code=0xe
+
+D (274) BT_BTM: btm_ble_white_list_init white_list_size = 8
+D (274) BT_BTM: btm_decode_ext_features_page page: 0
+D (274) BT_BTM: Local supported ACL packet types: 0x331e
+D (274) BT_BTM: btm_sec_dev_reset sec mode: 2
+
+I (274) BT_BTM: BTM_SetPageScanType
+
+I (274) BT_BTM: BTM_SetInquiryScanType
+
+D (274) BT_BTM: BTM_SetDefaultLinkSuperTout
+
+D (274) BT_BTM: BTM_RegBusyLevelNotif
+
+D (274) BT_BTM: BTM_RegAclLinkStatNotif
+
+D (274) BT_BTC: btc_transfer_context msg 1 7 0 0x2f025478
+
+D (274) BT_BTC: btc_thread_handler msg 1 7 0 0x2f0260c0
+
+D (274) BT_BTC: btc_dm_upstreams_cback  ev: 0
+
+D (274) BT_BTC: btc_dm_sec_cb_handler act 0
+BLE_HOST_ENABLE err=0x0
+BLE_GATTS_CB err=0x0
+BLE_GAP_CB err=0x0
+D (274) BT_BTC: btc_transfer_context msg 0 2 0 0x2f022dec
+
+D (274) BT_BTC: btc_thread_handler msg 0 2 0 0x2f07dc0c
+
+D (274) BT_BTC: btc_gatts_call_handler act 0
+D (274) BT_BTC: btc_transfer_context msg 1 2 0 0x2f0255d4
+
+D (274) BT_BTC: btc_gatts_arg_deep_free Unhandled deep free 0
+
+D (274) BT_BTC: btc_thread_handler msg 1 2 0 0x2f0260c0
+
+D (274) BT_BTC: btc_gatts_cb_handler act 0
+D (274) BT_BTC: btc_gatts_cb_to_app, gatts_if 3, event=0
+BLE_GATTS_REG status=0 app_id=0
+D (274) BT_BTC: btc_transfer_context msg 0 4 15 0x2f07d820
+
+BLE_SET_NAME err=0x0
+D (274) BT_BTC: btc_transfer_context msg 0 2 2 0x2f07d82c
+
+BLE_CREATE_SERVICE err=0x0
+D (274) BT_BTC: btc_thread_handler msg 0 4 15 0x2f07dc0c
+
+D (274) BT_BTC: btc_gap_ble_call_handler act 15
+D (274) BT_BTC: btc_gap_ble_arg_deep_free 
+
+D (274) BT_BTC: btc_thread_handler msg 0 2 2 0x2f026108
+
+D (274) BT_BTC: btc_gatts_call_handler act 2
+D (274) BT_BTC: btc_transfer_context msg 1 2 7 0x2f0255d4
+
+D (274) BT_BTC: btc_gatts_arg_deep_free Unhandled deep free 2
+
+D (274) BT_BTC: btc_thread_handler msg 1 2 7 0x2f0260e0
+
+D (274) BT_BTC: btc_gatts_cb_handler act 7
+D (274) BT_BTC: btc_gatts_cb_to_app, gatts_if 3, event=7
+BLE_SERVICE_CREATE status=0 handle=40
+D (274) BT_BTC: btc_transfer_context msg 0 2 8 0x2f07d80c
+
+BLE_ADD_CHAR err=0x0
+D (274) BT_BTC: btc_thread_handler msg 0 2 8 0x2f07dc0c
+
+D (274) BT_BTC: btc_gatts_call_handler act 8
+D (274) BT_BTC: btc_transfer_context msg 1 2 9 0x2f0255e4
+
+D (274) BT_BTC: btc_thread_handler msg 1 2 9 0x2f0262e8
+
+D (274) BT_BTC: btc_gatts_cb_handler act 9
+D (274) BT_BTC: btc_gatts_cb_to_app, gatts_if 3, event=9
+BLE_CHAR_ADD status=0 handle=42
+D (274) BT_BTC: btc_transfer_context msg 0 2 9 0x2f07d81c
+
+BLE_ADD_DESCR err=0x0
+D (274) BT_BTC: btc_thread_handler msg 0 2 9 0x2f07dc0c
+
+D (274) BT_BTC: btc_gatts_call_handler act 9
+D (274) BT_BTC: btc_transfer_context msg 1 2 10 0x2f0255e4
+
+D (274) BT_BTC: btc_thread_handler msg 1 2 10 0x2f0262bc
+
+D (274) BT_BTC: btc_gatts_cb_handler act 10
+D (274) BT_BTC: btc_gatts_cb_to_app, gatts_if 3, event=10
+BLE_DESCR_ADD status=0 handle=43
+D (274) BT_BTC: btc_transfer_context msg 0 2 5 0x2f07d82c
+
+BLE_START_SERVICE err=0x0
+D (274) BT_BTC: btc_thread_handler msg 0 2 5 0x2f07dc0c
+
+D (274) BT_BTC: btc_gatts_call_handler act 5
+D (274) BT_BTC: btc_transfer_context msg 1 2 12 0x2f0255e4
+
+D (274) BT_BTC: btc_gatts_arg_deep_free Unhandled deep free 5
+
+D (274) BT_BTC: btc_thread_handler msg 1 2 12 0x2f07dc48
+
+D (274) BT_BTC: btc_gatts_cb_handler act 12
+D (274) BT_BTC: btc_gatts_cb_to_app, gatts_if 3, event=12
+BLE_SERVICE_START status=0 handle=40
+D (274) BT_BTC: btc_transfer_context msg 0 4 0 0x2f07d820
+
+BLE_ADV_CFG err=0x0 bt_state=2
+D (274) BT_BTC: btc_thread_handler msg 0 4 0 0x2f0260f0
+
+D (274) BT_BTC: btc_gap_ble_call_handler act 0
+D (274) BT_BTC: btc_to_bta_adv_data - In 16-UUID_data
+D (274) BT_BTM: BTM_BleWriteAdvData 
+D (274) BT_BTM:  btm_ble_build_adv_data
+D (274) BT_HCI: p_data[0] = 2
+
+D (274) BT_HCI: p_data[1] = 1
+
+D (274) BT_HCI: p_data[2] = 6
+
+D (274) BT_HCI: p_data[3] = d
+
+D (274) BT_HCI: p_data[4] = 9
+
+D (274) BT_HCI: p_data[5] = 45
+
+D (274) BT_HCI: p_data[6] = 53
+
+D (274) BT_HCI: p_data[7] = 50
+
+D (274) BT_HCI: p_data[8] = 33
+
+D (274) BT_HCI: p_data[9] = 32
+
+D (274) BT_HCI: p_data[10] = 53
+
+D (274) BT_HCI: p_data[11] = 33
+
+D (274) BT_HCI: p_data[12] = 31
+
+D (274) BT_HCI: p_data[13] = 5f
+
+D (274) BT_HCI: p_data[14] = 42
+
+D (274) BT_HCI: p_data[15] = 4c
+
+D (274) BT_HCI: p_data[16] = 45
+
+D (274) BT_HCI: p_data[17] = 3
+
+D (274) BT_HCI: p_data[18] = 3
+
+D (274) BT_HCI: p_data[19] = 1a
+
+D (274) BT_HCI: p_data[20] = 18
+
+D (274) BT_HCI: p_data[21] = 5
+
+D (274) BT_HCI: p_data[22] = 12
+
+D (274) BT_HCI: p_data[23] = 6
+
+D (274) BT_HCI: p_data[24] = 0
+
+D (274) BT_HCI: p_data[25] = 10
+
+D (274) BT_HCI: p_data[26] = 0
+
+D (274) BT_HCI: HCI Enqueue Command opcode=0x2008
+
+D (274) BT_BTC: btc_gap_ble_arg_deep_free 
+
+BLE_GATTS_APP_REGISTER err=0x0
+BLE_READY
+D (284) BT_HCI: Receive packet event_code=0xe
+
+D (284) BT_HCI: btu_hcif_command_complete_evt
+
+D (284) BT_BTC: btc_transfer_context msg 1 4 0 0x2f025544
+
+D (284) BT_BTC: btc_thread_handler msg 1 4 0 0x2f0262d0
+
+D (284) BT_BTC: btc_gap_ble_cb_handler act 0
+D (284) BT_BTC: btc_transfer_context msg 0 4 0 0x2f07da70
+
+BLE_SCANRSP_CFG err=0x0 status=0
+D (284) BT_BTC: btc_gap_ble_cb_to_app, event=0
+D (284) BT_BTC: btc_gap_ble_cb_deep_free
+D (284) BT_BTC: Unhandled deep free 0
+D (284) BT_BTC: btc_thread_handler msg 0 4 0 0x2f0260f0
+
+D (284) BT_BTC: btc_gap_ble_call_handler act 0
+D (284) BT_BTM:  BTM_BleWriteScanRsp
+D (284) BT_BTM:  btm_ble_build_adv_data
+D (284) BT_HCI: HCI Enqueue Command opcode=0x2009
+
+D (284) BT_BTC: btc_gap_ble_arg_deep_free 
+
+D (294) BT_HCI: Receive packet event_code=0xe
+
+D (294) BT_HCI: btu_hcif_command_complete_evt
+
+D (294) BT_BTC: btc_transfer_context msg 1 4 1 0x2f025544
+
+D (294) BT_BTC: btc_thread_handler msg 1 4 1 0x2f0262bc
+
+D (294) BT_BTC: btc_gap_ble_cb_handler act 1
+BLE_SCANRSP_DONE status=0
+D (294) BT_BTC: btc_transfer_context msg 0 4 4 0x2f07da60
+
+BLE_ADV_START_CALL err=0x0
+D (294) BT_BTC: btc_gap_ble_cb_to_app, event=1
+D (294) BT_BTC: btc_gap_ble_cb_deep_free
+D (294) BT_BTC: Unhandled deep free 1
+D (294) BT_BTC: btc_thread_handler msg 0 4 4 0x2f0260f0
+
+D (294) BT_BTC: btc_gap_ble_call_handler act 4
+D (294) BT_BTC: API_Ble_AppStartAdvertising
+
+D (294) BT_BTM: BTM_BleStartAdvWithParams
+
+D (294) BT_HCI: HCI Enqueue Command opcode=0x200a
+
+D (294) BT_BTC: btc_gap_ble_arg_deep_free 
+
+D (294) BT_BTC: Unhandled deep free 4
+
+D (304) BT_HCI: Receive packet event_code=0xe
+
+D (304) BT_HCI: btu_hcif_command_complete_evt
+
+D (304) BT_BTM: update params for an active adv
+
+D (304) BT_HCI: HCI Enqueue Command opcode=0x2006
+
+D (314) BT_HCI: Receive packet event_code=0xe
+
+D (314) BT_HCI: btu_hcif_command_complete_evt
+
+D (314) BT_HCI: HCI Enqueue Command opcode=0x200a
+
+D (324) BT_HCI: Receive packet event_code=0xe
+
+D (324) BT_HCI: btu_hcif_command_complete_evt
+
+D (324) BT_BTM: btm_ble_start_adv
+
+D (324) BT_HCI: HCI Enqueue Command opcode=0x200a
+
+D (334) BT_HCI: Receive packet event_code=0xe
+
+D (334) BT_HCI: btu_hcif_command_complete_evt
+
+D (334) BT_BTC: btc_transfer_context msg 1 4 6 0x2f025544
+
+D (334) BT_BTC: btc_thread_handler msg 1 4 6 0x2f026388
+
+D (334) BT_BTC: btc_gap_ble_cb_handler act 6
+Advertising as ESP32S31_BLE...
+I (334) S31_BLE: Advertising start successfully

@@ -88,6 +88,11 @@ impl Soc for S31 {
         c.x[2] = ROM_STACK;
     }
 
+    /// The VHCI guest transport (`ble.rs`): the shared virtual controller's
+    /// function hooks, as on the C3.
+    fn function_hooks(bus: &SocBus) -> &[u32] { &bus.inner.ble.hooks }
+    fn function_hook(core: &mut Cpu, bus: &mut SocBus) -> bool { crate::ble::intercept(core, bus) }
+
     /// Each core's CLIC candidate in `clic_std` packing (`riscv_rv32::exec::CLIC_IRQ_*`).
     fn irqs(bus: &SocBus, out: &mut [Option<u32>]) {
         let irqs = bus.core_irqs();
@@ -260,8 +265,13 @@ impl BoardInputs {
         b.mspi.set_bbpll_input(Some(self.bbpll_hz)).map_err(|e| format!("{e:?}"))?;
         if self.psram_bytes != 0 { b.set_psram_size(self.psram_bytes)?; }
         if let Some(mode) = self.psram_mode { b.psram_controller.attach_mode(mode).map_err(|e| format!("{e:?}"))?; }
-        if !self.efuse.is_empty() {
+        {
             // The shadow words start at RD_WR_DIS0 (0x2c): register `off` is word (off - 0x2c) / 4.
+            // The image is loaded unconditionally: silicon always carries the factory MAC in
+            // BLOCK1, and guests read it back through esp_efuse_mac_get_default (the 802.15.4
+            // extended address derives from it — a zero MAC makes ESP-Zigbee-SDK v2 abort in
+            // formation at nwk_address_update, nwk_formation.c:232). Board `efuse` words are
+            // extra programmed bits on top of the blank development image, never a gate on it.
             let mut image = crate::efuse::ReadImage::blank_development();
             for &(off, value) in &self.efuse {
                 let word = off.checked_sub(0x2c).map(|d| d as usize / 4).filter(|&w| w < image.words.len() && off % 4 == 0)
@@ -635,14 +645,26 @@ impl SocBus {
         let running = g.read(0xa0 + (conf0 & 3) * 8) & (3 << 23) == 0;
         Some(if conf0 & 1 << 2 != 0 && running { g.read(channel * 0x14 + 0x10) >> 4 & 0x1f_ffff != 0 } else { conf0 & 1 << 3 != 0 })
     }
+    /// Host PWM snapshot for a matrix-routed MCPWM generator (the `pwm_output`
+    /// bridge contract, as the C5/P4 serve it beside their LEDC): the shared
+    /// model's generator snapshot (frequency, duty normalized to 65535 through
+    /// the matrix invert) for the routed generator signal
+    /// (gpio_sig_map.h PWMn_CH{m}_{A,B}_PAD_OUT_IDX, `counters::MCPWM_SIGNALS`).
+    /// None unless the pin routes to a running generator the model can
+    /// describe as a plain pulse.
+    fn mcpwm_pwm_snapshot(&self, pin: u8) -> Option<(f64, u32)> {
+        let (signal, invert) = self.inner.pads.routed_signal(pin as usize)?;
+        let (inst, ch) = crate::counters::mcpwm_channel(signal)?;
+        self.inner.mcpwm[inst].output(ch, invert)
+    }
+
     /// Host PWM snapshot for a matrix-routed LEDC channel (the `pwm_output`
     /// bridge contract other chips serve): frequency from the channel's
     /// timer (source clock, divider, duty resolution as in `ledc.rs`
     /// `period_cycles`) and the in-effect duty normalized to 65535, through
     /// the matrix invert. None unless the pin routes to an LEDC channel with
     /// SIG_OUT_EN set on a running timer -- the same gate `ledc_output`
-    /// applies to levels. MCPWM channels have no frequency snapshot here
-    /// (levels only, as before).
+    /// applies to levels.
     fn ledc_pwm_snapshot(&self, pin: u8) -> Option<(f64, u32)> {
         let (signal, invert) = self.inner.pads.routed_signal(pin as usize)?;
         let (group, ch) = match signal { 126..=133 => (0, signal - 126), 230..=237 => (1, signal - 230), _ => return None };
@@ -917,7 +939,7 @@ impl SocBus {
 }
 
 impl esp_soc::SocBus for SocBus {
-    fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.ledc_pwm_snapshot(pin) }
+    fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.ledc_pwm_snapshot(pin).or_else(|| self.mcpwm_pwm_snapshot(pin)) }
 
     fn i2s_input(&mut self, port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { self.inner.i2s.get_mut(port).map(|i| i.rx_input()) }
     fn cycles(&self) -> u64 {
@@ -1021,27 +1043,26 @@ impl esp_soc::SocBus for SocBus {
         self.inner.emac.set_phy_link(up);
         Ok(())
     }
-    // Bluetooth host side, by way of the shared session (`ble.rs`), the C6 mount's
-    // overrides modulo its guest hooks: the S31 has no guest transport hook
-    // wired yet, so enabling only arms the session (see `ble.rs`).
+    // Bluetooth host side, by way of the shared virtual controller (`ble.rs`):
+    // the sourced VHCI packet seam, mounted like the C3's.
     fn enable_ble(&mut self, elf: &esp_soc::elf::Elf) -> Result<(), String> {
-        self.inner.ble.enable(elf.by_name.contains_key("esp_bt_controller_init"))
+        self.inner.ble.enable(&elf.by_name, elf.symbol_sizes.get("esp_bt_controller_init").copied().unwrap_or(0), &<Self as esp_soc::ble::vhci::VhciBus>::abi())
     }
-    fn ble_enabled(&self) -> bool { self.inner.ble.enabled }
+    fn ble_enabled(&self) -> bool { !self.inner.ble.hooks.is_empty() }
     fn ble_pending_commands(&self) -> usize { self.inner.ble.session.pending_commands() }
-    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.inner.ble.command(command, self.cycles) }
+    fn ble_command(&mut self, command: &str) -> Result<(), String> { self.inner.ble.command(command, self.cycles, CPU_HZ) }
     fn ble_keep_log(&mut self) { self.inner.ble.lines.keep(); }
     fn ble_log_take(&mut self) -> Option<String> { self.inner.ble.lines.take() }
     fn ble_att_claim(&mut self) { self.inner.ble.session.claim_att(); }
     fn ble_att_deliver(&mut self, deliver: &mut dyn FnMut(&esp_soc::ble::peer::AttEvent) -> bool) { self.inner.ble.session.deliver_att(deliver) }
-    fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.inner.ble.set_nearby(list, self.cycles) }
+    fn ble_nearby(&mut self, list: Vec<esp_soc::ble::peer::Nearby>) -> Result<(), String> { self.inner.ble.set_nearby(list, self.cycles, CPU_HZ) }
     fn ble_hci_forward(&mut self, enabled: bool) -> Result<(), String> {
-        if !self.inner.ble.enabled { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
+        if self.inner.ble.hooks.is_empty() { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
         if enabled { self.inner.ble.session.forward_hci(); } else { self.inner.ble.session.stop_forwarding(); }
         Ok(())
     }
     fn ble_hci_forward_mode(&mut self, mode: u32) -> Result<(), String> {
-        if !self.inner.ble.enabled { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
+        if self.inner.ble.hooks.is_empty() { return Err("BLE HCI forwarding requires the virtual BLE controller and the application ELF".into()); }
         match mode {
             0 => self.inner.ble.session.stop_forwarding(),
             1 | 2 => self.inner.ble.session.forward_hci_mode(mode - 1),
@@ -1097,8 +1118,21 @@ impl esp_soc::SocBus for SocBus {
     }
 
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
+        // The flash window is read-only for guest loaders (SRAM/ROM segments), but the
+        // emulator's own VHCI trampoline patch writes there through the programmed flash
+        // MMU (`ble.rs`): one contiguous physical run, into both flash copies.
+        if (crate::cache::FLASH_VADDR..crate::cache::PSRAM_VADDR).contains(&addr) {
+            let off = self.inner.cache.flash_offset(addr).ok_or_else(|| format!("load: flash address {addr:#010x} unmapped"))?;
+            let end = addr.checked_add(data.len() as u32).ok_or("load: flash address overflow")?;
+            if self.inner.cache.flash_offset(end.saturating_sub(1)) != Some(off + data.len().saturating_sub(1)) {
+                return Err("load: flash patch crosses a noncontiguous flash mapping".into());
+            }
+            return SocBus::write_flash(self, off, data);
+        }
         SocBus::load_bytes(self, addr, data)
     }
+
+    fn flash_patch(&self) -> Option<(usize, &[u8])> { self.inner.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
 
     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> {
         SocBus::write_flash(self, offset, data)
@@ -1188,8 +1222,13 @@ impl esp_soc::SocBus for SocBus {
         // silicon; on other resets the bootloader reloads them as usual.
         inner.lp = std::mem::take(&mut self.inner.lp);
         inner.rtc_timer = std::mem::take(&mut self.inner.rtc_timer);
+        // The Bluetooth mount survives like the C6 mount's hooks: the host's
+        // `--ble` stays armed, the session's links end (`Ble::reset`); its VHCI
+        // trampoline bytes come back out of the NOR array first (`ble.rs`).
+        let mut ble = std::mem::take(&mut self.inner.ble);
         // Non-volatile across a chip reset: NOR contents (with guest writes), mask ROM, PCB.
-        let nor = self.inner.cache.take_flash();
+        let mut nor = self.inner.cache.take_flash();
+        ble.restore_flash(&mut nor);
         if !nor.is_empty() { self.flash = nor; }
         let _ = inner.cache.set_flash(&self.flash);
         if let Some(image) = &self.rom_image {
@@ -1201,9 +1240,7 @@ impl esp_soc::SocBus for SocBus {
         for (i, old) in inner.i2s.iter_mut().zip(self.inner.i2s.iter_mut()) { i.take_capture(old); }
         // The virtual AP is outside the chip: it survives the reset, as on the C6 (surviving_reboot).
         inner.wifi_mac.link = std::mem::take(&mut self.inner.wifi_mac.link).surviving_reboot();
-        // The Bluetooth mount survives like the C6 mount's hooks: the host's
-        // `--ble` stays armed, the session's links end (`Ble::reset`).
-        { let mut ble = std::mem::take(&mut self.inner.ble); let cycles = self.cycles; ble.reset(cycles); inner.ble = ble; }
+        { let cycles = self.cycles; ble.reset(cycles, CPU_HZ); inner.ble = ble; }
         // The Ethernet relay selection is host-side too (classic EMAC reset keeps it).
         inner.emac.relay = self.inner.emac.relay;
         // The host ambient temperature is host-side too: it survives the reset.
@@ -1630,7 +1667,7 @@ impl Bus for SocBus {
         self.wifi_step();
         // The Bluetooth session's paced completions (BR/EDR paging and inquiry,
         // `ble.rs`) fire on the machine clock, as its deadlines are counted.
-        if self.inner.ble.enabled { self.inner.ble.advance_to(self.cycles); }
+        crate::ble::advance(&mut self.inner.ble, self.cycles);
         // The 802.15.4 radio's air-time countdowns (gated inside: an idle
         // radio is not ticked at all).
         self.inner.radio_tick(u64::from(cycles));
@@ -1706,6 +1743,19 @@ mod tests {
         inputs.apply(&mut bus, [0; 6]).unwrap();
         assert_eq!(bus.psram_controller.mode(), Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]));
         assert_eq!(BoardInputs::devkit_w25q128().psram_mode, None);
+    }
+
+    /// The factory MAC efuse image loads even for the bare devkit inputs (empty board
+    /// `efuse` list): guests derive the 802.15.4 extended address from
+    /// esp_efuse_mac_get_default, and ESP-Zigbee-SDK v2 aborts formation
+    /// (`nwk_address_update`, nwk_formation.c:232) on a zero extended address.
+    #[test]
+    fn devkit_inputs_still_program_the_factory_mac_efuse() {
+        let mut bus = crate::bus::S31Bus::new();
+        BoardInputs::devkit_sized(2 << 20).unwrap().apply(&mut bus, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]).unwrap();
+        assert!(bus.periph.efuse.has_read_image());
+        assert_eq!(bus.periph.efuse.read(0x50), Ok(u32::from_be_bytes([0x30, 0x40, 0x50, 0x60])));
+        assert_eq!(bus.periph.efuse.read(0x54), Ok(0xfffe_1020));
     }
 
     /// U-Boot SPL `psram_mpll_init` (espressif/u-boot integration/v2024.07-esp32s31
@@ -2040,6 +2090,49 @@ mod tests {
         assert!(bus.inner.peripheral_irqs().sources().contains(&(crate::counters::MCPWM_SOURCE[0], true)));
     }
 
+    /// The host PWM snapshot for an MCPWM generator (`pwm_output`, the bridge
+    /// contract the runner's LED/servo models read, as on the C5/P4): MCPWM0
+    /// operator 0 generator A (PWM0_CH0_A, gpio_sig_map.h signal 89) routed to
+    /// GPIO4 reports 50 Hz with duty 0 until the compare latches at the wrap,
+    /// then 1500/20000 (4915/65535, a 1500 us servo pulse); the matrix invert
+    /// flips the duty. MCPWM2's non-contiguous signal 86 on GPIO5 reports the
+    /// same snapshot from its own group.
+    #[test]
+    fn mcpwm_pwm_snapshot_reports_frequency_duty_and_servo_pulse() {
+        use crate::pads::{GPIO_BASE, IO_MUX_BASE};
+        use emu_core::Bus;
+        use esp_soc::SocBus as _;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let setup = |bus: &mut SocBus, inst: usize, pin: usize, signal: u32| {
+            let pwm = crate::counters::MCPWM[inst];
+            bus.write32(crate::counters::MCPWM_CTRL[inst], 1 | 1 << 5 | 2 << 3).unwrap(); // APB+CLK_EN, PLL_F160M
+            bus.write32(pwm, 159 | 19999 << 8).unwrap();        // TIMER0_CFG0
+            bus.write32(pwm + 4, 2 | 1 << 3).unwrap();          // TIMER0_CFG1: start up-count, MOD up
+            bus.write32(pwm + 0x38, 1).unwrap();                // GEN0_STMP_CFG: cmpA update on TEZ
+            bus.write32(pwm + 0x3c, 1500).unwrap();             // GEN0_TSTMP_A
+            bus.write32(pwm + 0x4c, 2 | 1 << 4).unwrap();       // GEN0_A: empty set, cmpA clear
+            bus.write32(IO_MUX_BASE + 4 * pin as u32, 0x1200).unwrap();
+            bus.write32(GPIO_BASE + 0x38, 1u32 << pin).unwrap();
+            bus.write32(GPIO_BASE + 0xaf4 + 4 * pin as u32, signal).unwrap();
+        };
+        setup(&mut bus, 0, 4, 89);
+        setup(&mut bus, 2, 5, 86);
+        assert_eq!(bus.pwm_output(4), Some((50.0, 0)), "compare not latched yet");
+        assert_eq!(bus.pin_levels >> 4 & 1, 0, "duty 0: pin low");
+        assert_eq!(bus.pwm_output(9), None, "unrouted pin has no snapshot");
+        bus.tick(6_400_000); // one period: 160 * 20000 source cycles at 160 MHz
+        let (hz, duty) = bus.pwm_output(4).expect("MCPWM0 snapshot after the wrap");
+        assert_eq!((hz, duty), (50.0, 4915), "1500/20000 of 65535 at 50 Hz");
+        let pulse_us = f64::from(duty) / 65535.0 / hz * 1e6;
+        assert!((pulse_us - 1500.0).abs() < 2.0, "servo pulse {pulse_us} us");
+        assert_ne!(bus.pin_levels >> 4 & 1, 0, "duty above zero: pin high");
+        assert_eq!(bus.pwm_output(5), Some((50.0, 4915)), "MCPWM2 signal 86 snapshot");
+        bus.write32(GPIO_BASE + 0xaf4 + 4 * 4, 89 | 1 << 9).unwrap(); // OUT_INV_SEL
+        assert_eq!(bus.pwm_output(4), Some((50.0, 65535 - 4915)), "matrix invert flips the duty");
+        bus.write32(GPIO_BASE + 0xaf4 + 4 * 4, 256).unwrap(); // GPIO output register, no matrix signal
+        assert_eq!(bus.pwm_output(4), None, "unrouted: no snapshot");
+    }
+
     /// A duty change started with a byte store runs on the machine's rounds: it bounds the idle
     /// skip, ends with its interrupt at its own cycle, and then leaves the rounds alone (`timed`),
     /// or to a TIMG timer that still counts.
@@ -2176,7 +2269,7 @@ mod tests {
         bus.inner.adc.analog.set(42, AnalogSource::Const(3.3)); // ADC1 ch0
         let adc = crate::analog_sensors::ADC_BASE;
         bus.write32(adc + 0x1c, 0).unwrap(); // item0: ch0
-        bus.write32(adc, 1 << 25).unwrap(); // CONTINUE on, PATT_LEN 0, no START pass
+        bus.write32(adc, 1 << 2).unwrap(); // TRIGGER_MODE=SCAN (HAL continuous-DMA mode), PATT_LEN 0, no START pass
         bus.write32(adc + 0x08, (1 << 24) | (2 << 12)).unwrap(); // CTRL2 TIMER_EN, TARGET 2
         bus.tick(8); // 4 paced conversions, drained by the tick's adc_dma_step
         for i in 0..4 {
@@ -2200,7 +2293,7 @@ mod tests {
         assert!(!esp_soc::SocBus::adc_set_raw(&mut bus, 42, 4096), "past the 12-bit count");
         let adc = crate::analog_sensors::ADC_BASE;
         bus.write32(adc + 0x1c, 0).unwrap(); // item0: ch0
-        bus.write32(adc, 1 << 25).unwrap(); // CONTINUE on, PATT_LEN 0
+        bus.write32(adc, 1 << 2).unwrap(); // TRIGGER_MODE=SCAN, PATT_LEN 0
         bus.write32(adc + 0x08, (1 << 24) | (2 << 12)).unwrap(); // CTRL2 TIMER_EN, TARGET 2
         bus.tick(2); // one paced conversion
         assert_eq!(bus.read32(adc + 0x40).unwrap() & 0xfff, 1234, "SAR1_DATA_STATUS data field");

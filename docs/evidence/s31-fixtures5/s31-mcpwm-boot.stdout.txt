@@ -1,0 +1,90 @@
+[emu] ROM loaded from .tmp-vitest/esp32s31_rev0_rom.elf
+[emu] ROM boot from reset vector 0x2f800000
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x166c
+load:0x2f06a2b0,len:0xc5c
+load:0x2f06cfb0,len:0x3370
+entry 0x2f06a2ba
+I (5) boot: ESP-IDF fff9895c 2nd stage bootloader
+I (5) boot: Multicore bootloader
+I (5) boot: chip revision: v0.0
+I (5) boot: efuse block revision: v0.0
+I (5) boot.esp32s31: SPI Speed      : 80MHz
+I (6) boot.esp32s31: SPI Mode       : DIO
+I (6) boot.esp32s31: SPI Flash Size : 2MB
+I (6) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (7) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00100000
+I (7) boot: End of partition table
+I (8) esp_image: segment 0: paddr=00010020 vaddr=40020020 size=0af18h ( 44824) map
+I (12) esp_image: segment 1: paddr=0001af40 vaddr=2f000000 size=050d8h ( 20696) load
+I (14) esp_image: segment 2: paddr=00020020 vaddr=40000020 size=194ech (103660) map
+I (22) esp_image: segment 3: paddr=00039514 vaddr=2f0050d8 size=06984h ( 27012) load
+I (25) esp_image: segment 4: paddr=0003fea0 vaddr=2f00ba80 size=029f8h ( 10744) load
+I (29) boot: Loaded app from partition at offset 0x10000
+I (30) boot: Disabling RNG early entropy source...
+I (30) cpu_start: Multicore app
+I (61) cpu_start: GPIO 59 and 58 are used as console UART I/O pins
+I (61) cpu_start: Pro cpu start user code
+I (61) cpu_start: cpu freq: 320000000 Hz
+I (61) app_init: Application information:
+I (61) app_init: Project name:     s31_mcpwm
+I (61) app_init: App version:      s31-mcpwm-1
+I (61) app_init: ELF file SHA256:  6d2e79078...
+I (61) app_init: ESP-IDF:          fff9895c
+I (61) efuse_init: Min chip rev:     v0.0
+I (61) efuse_init: Max chip rev:     v0.99 
+I (61) efuse_init: Chip rev:         v0.0
+I (61) heap_init: Initializing. RAM available for dynamic allocation:
+I (61) heap_init: At 2F00FE10 len 0006B1A0 (428 KiB): RAM
+I (61) heap_init: At 2F07AFB0 len 000041C0 (16 KiB): RAM
+I (61) heap_init: At 2E000000 len 00007FE8 (31 KiB): RTCRAM
+I (62) spi_flash: detected chip: generic
+I (62) spi_flash: flash io: dio
+I (62) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (62) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (62) coexist: coex firmware version: a830d28
+I (62) coexist: coexist rom version cdcf52b
+I (62) main_task: Started on CPU0
+I (62) main_task: Calling app_main()
+MCPWM_BOOT
+MCPWM_TIMER err=0x0
+MCPWM_OPER err=0x0
+MCPWM_CONNECT err=0x0
+MCPWM_CMPR err=0x0
+MCPWM_CMP_SET err=0x0 cmp=1500
+MCPWM_GEN err=0x0 gpio=4
+MCPWM_GEN_ACT_TMR err=0x0
+MCPWM_GEN_ACT_CMP err=0x0
+MCPWM_TIMER_EN err=0x0
+MCPWM_TIMER_START err=0x0
+MCPWM_PERIOD period_ticks=20000 res_hz=1000000 freq_hz=50 cmp_ticks=1500 pulse_us=1500
+MCPWM_RUN_MS=250
+MCPWM_CMP2_SET err=0x0 cmp=750 pulse_us=750
+MCPWM_RUN2_MS=100
+MCPWM_DEL_GEN err=0x0
+MCPWM_DEL_CMPR err=0x0
+MCPWM_DEL_OPER err=0x0
+MCPWM_TIMER_STOP err=0x0
+MCPWM_TIMER_DISABLE err=0x0
+MCPWM_DEL_TIMER err=0x0
+MCPWM5_DONE
+
+[emu] stop: Halted — core0 3200000000 + core1 3197752064 insns in 4.8s wall = 1338.3 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2013 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int3         15  sources [65]
+  core0 int4        998  sources [33]
+  core1 int0          2  sources [66]
+  core1 int2        998  sources [34]
+
+esp32s31: cycles=3200000000 flash=2048KiB CLI Machine path (ROM boot + --boot app MMU map)
+esp32s31: 1 unmodelled peripheral registers used as storage: 0x20587124=0x10
+esp32s31: 0 peripheral registers whose model refused an access (dropped; last value written): 
+esp32s31: GP-SPI2 0 transfers
+[emu] blocks: 11850 built (1 cache flushes) core0, 1456 (1) core1; jit: 0 compiled, 0 KB code

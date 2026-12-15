@@ -372,7 +372,9 @@ pub const SIG_SDHOST_CARD_WRITE_PRT: [usize; SLOTS] = [196, 197];
 // and no hal/esp32s3 sdio_slave_ll.h, and soc_caps.h defines no SOC_SDIO_SLAVE_SUPPORTED.
 // Unblock: that header pair (or an S3 TRM SDIO-slave chapter) plus ll semantics; the mount is
 // then three aliases here (0x0b/0x15/0x18 into the core's offset space, source 12) and a bus
-// DMA adapter mirroring `esp32c6::sdio`.
+// DMA adapter mirroring `esp32c6::sdio`. Rechecked 2026-12-15 (fourth pass, incl. IDF master
+// 5b795ce6, espressif/qemu esp32s3.c and esp-hosted#370): still no S3 SLC map and no
+// SOC_SDIO_SLAVE_SUPPORTED anywhere — see the dated passes in `esp_periph::sdio`.
 device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15), (ClockDomain::Apb, 3), (ClockDomain::RtcSlow, 1600), (ClockDomain::Cpu, 1)];
     0x00 "UART0" (uart[0]) => [SRC_UART0];
     0x10 "UART1" (uart[1]) => [SRC_UART1];

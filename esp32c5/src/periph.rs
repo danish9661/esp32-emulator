@@ -1311,6 +1311,82 @@ pub(crate) fn mac_rng_seed(mac: [u8; 6]) -> u32 {
     if s == 0 { esp_periph::rng::DEFAULT_SEED } else { s }
 }
 
+/// One CAN FD controller: the shared `TwaiFd` register model behind the C5 PCR
+/// clock gates (the S31 `TwaiS31` pattern, C5 words). IDF v5.5.4
+/// `soc/esp32c5/register/soc/pcr_reg.h`: TWAI0_CONF at PCR+0x28 (:325-346:
+/// CLK_EN bit 0, RST_EN bit 1, READY bit 2 RO) and TWAI0_FUNC_CLK_CONF at
+/// PCR+0x2c (:351-367: FUNC_CLK_SEL bit 20, FUNC_CLK_EN bit 22); TWAI1_CONF/
+/// FUNC at +0x30/+0x34 (:372-414). The driver sequence
+/// (esp_driver_twai/esp_twai_onchip.c _twai_rcc_clock_ctrl/_sel ->
+/// hal/esp32c5/include/hal/twaifd_ll.h:77-127) sets the source, enables the
+/// bus clock, pulses RST_EN, then enables the function clock and polls
+/// READY; PCR storage owns the words (its read forces READY=1, periph.rs
+/// Pcr::read), and `Peripherals` syncs them into this wrapper on PCR writes
+/// and on TWAI-block accesses (`sync_twai_clock`). Deferred seams inherited
+/// from the shared model: the timestamp-timer block is plain storage (its
+/// overflow interrupt, sources 51/53, never fires) and transmissions
+/// complete instantly (no bus timing/ACK arbitration). The function-clock
+/// source selection (XTAL vs PLL_F80M) is storage only, as on the other
+/// chips' non-controller PCR words.
+pub struct TwaiC5 {
+    pub fd: esp_periph::TwaiFd,
+    conf: u32,
+    func: u32,
+}
+
+impl Default for TwaiC5 {
+    fn default() -> Self {
+        Self { fd: esp_periph::TwaiFd::new(), conf: 0, func: 0 }
+    }
+}
+
+impl TwaiC5 {
+    /// Both gates the driver enables: PCR_TWAI*_CLK_EN (conf bit 0) and
+    /// PCR_TWAI*_FUNC_CLK_EN (func bit 22).
+    pub fn clock_on(&self) -> bool {
+        self.conf & 1 != 0 && self.func & (1 << 22) != 0
+    }
+
+    /// Snapshot the PCR words (called on PCR writes and TWAI accesses): a
+    /// held RST_EN (conf bit 1) resets the controller, as the driver's
+    /// reset pulse expects (`twaifd_ll_reset_register`, twaifd_ll.h:87-91).
+    pub fn sync_clock(&mut self, conf: u32, func: u32) {
+        if conf & 2 != 0 {
+            self.fd = esp_periph::TwaiFd::new();
+        }
+        self.conf = conf;
+        self.func = func;
+    }
+
+    pub fn irq(&self) -> bool {
+        self.clock_on() && Device::irq_sources(&self.fd) != 0
+    }
+}
+
+impl Device for TwaiC5 {
+    fn read(&mut self, off: u32) -> u32 {
+        if !self.clock_on() {
+            return 0;
+        }
+        self.fd.read(off)
+    }
+
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        if !self.clock_on() {
+            return WriteEffect::NONE;
+        }
+        self.fd.write(off, v)
+    }
+
+    fn irq_sources(&self) -> u64 {
+        if self.clock_on() {
+            Device::irq_sources(&self.fd)
+        } else {
+            0
+        }
+    }
+}
+
 /// Cold devices share one allocation so unused ECC/PARLIO do not grow the hot bus.
 /// I2S stays at offset zero: its existing data path keeps the same indirection.
 #[repr(C)]
@@ -1391,9 +1467,15 @@ pub struct Peripherals {
     pub mcpwm: Mcpwm,
     /// PCNT at 0x6001_2000 (IDF v5.5.4 soc/esp32c5/register/soc/reg_base.h DR_REG_PCNT_BASE).
     pub pcnt: esp_periph::Pcnt,
-    /// TWAI0/TWAI1 at DR_REG_TWAI0_BASE 0x6000B000 / DR_REG_TWAI1_BASE 0x6000D000 (IDF v5.5.4
-    /// soc/esp32c5/register/soc/reg_base.h:24-26; SOC_TWAI_CONTROLLER_NUM 2).
-    pub twai: [esp_periph::Twai; 2],
+    /// TWAI0/TWAI1 (CAN FD): DR_REG_TWAI0_BASE 0x6000B000 / DR_REG_TWAI1_BASE
+    /// 0x6000D000 (IDF v5.5.4 soc/esp32c5/register/soc/reg_base.h:24-26;
+    /// SOC_TWAI_CONTROLLER_NUM 2, soc_caps.h:522; SOC_TWAI_SUPPORT_FD=1,
+    /// :529 — the classic driver does not link on this chip, only the node
+    /// API over the FD registers). Each controller is the shared `TwaiFd`
+    /// model behind its PCR clock gates (`TwaiC5` above); interrupt sources
+    /// ETS_TWAI0/1_INTR_SOURCE = 50/52 (soc/interrupts.h:68-71; the timer
+    /// sources 51/53 belong to the unmodelled timer block).
+    pub twai: [TwaiC5; 2],
     /// ETM at 0x6001_3000 (reg_base.h DR_REG_SOC_ETM_BASE; soc_etm_reg.h channel layout).
     pub etm: Etm,
     /// Boxed: these devices are cold unless firmware configures them.
@@ -1505,6 +1587,11 @@ impl DeviceSet for Peripherals {
             self.flash_enc.set_key(key, efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_C5));
         }
         if block == 0x87 { let k = self.efuse_km_init_key(); self.keymgr.set_efuse_init_key(k); }
+        // TWAI FD clock gates (PCR TWAI0_CONF/FUNC +0x28/+0x2c, TWAI1 +0x30/+0x34,
+        // pcr_reg.h:325-414): snapshot before dispatch so the wrapper gates on
+        // the live PCR words however they were written.
+        if block == 0x0b { self.sync_twai_clock(0); }
+        if block == 0x0d { self.sync_twai_clock(1); }
         if block == 0x0e { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0xb2 { self.rng.now = self.clock.cycles() as u32; }
         // LPPERI.interrupt_source (+0x820) is the live union of the LP-side interrupt enables.
@@ -1527,7 +1614,7 @@ impl Peripherals {
             // :6142) — `LedcLayout::C5` decodes OUT_SEL at the C5's 9 bits so 256 is not
             // LEDC channel 0. 29 pins (soc_caps.h:209,228). See C5-DELTA.md.
             // One timer per group, WDT on INT bit 2 (soc_caps.h:509; timer_group_reg.h:483-489).
-            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C5), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
+            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C5), twai: [TwaiC5::default(), TwaiC5::default()], etm: Etm::new(EtmLayout::C5),
             efuse: efuse_c5(mac, 1, 0, 1, 0, 3),
             // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
             // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
@@ -1682,6 +1769,12 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0x960a4 && v & 2 != 0 { self.mcpwm = Mcpwm::new(80, 9); }
         if addr == PERIPH_BASE + 0x960a0 && v & 2 != 0 { self.etm.reset(); self.etm_drain_counters(); }
         let fx = mmio::write32(self, addr, v);
+        // PCR TWAI clock words (TWAI0_CONF/FUNC at PCR+0x28/+0x2c, TWAI1 at
+        // +0x30/+0x34, pcr_reg.h:325-414): snapshot after the write lands so
+        // the driver's RST_EN pulse and clock enables reach the wrappers at
+        // once (the reset itself completes in `sync_clock`).
+        if matches!(addr, 0x6009_6028 | 0x6009_602c) { self.sync_twai_clock(0); }
+        if matches!(addr, 0x6009_6030 | 0x6009_6034) { self.sync_twai_clock(1); }
         if (0x6001_3000..=0x6001_3014).contains(&addr) { self.etm_drain_counters(); }
         // One test covers every effect, as the SPI test alone did before RX existed.
         if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::RX_CONF | WriteEffect::PERIPH_RESET) {
@@ -1711,6 +1804,16 @@ impl Peripherals {
     }
 
     pub fn refresh_work(&mut self) { self.work_pending = self.spi_exec || self.optional.i2s0.rx_running() || self.optional.i2s0.tx_running(); }
+
+    /// Snapshot controller `ctrl`'s PCR clock words into its `TwaiC5`
+    /// wrapper (TWAI0_CONF/FUNC at PCR+0x28/+0x2c, TWAI1 at +0x30/+0x34,
+    /// pcr_reg.h:325-414). Called on PCR writes to those words and before
+    /// every TWAI-block dispatch (`pre_access`).
+    fn sync_twai_clock(&mut self, ctrl: usize) {
+        let conf_off = 0x28 + 8 * ctrl as u32;
+        let (conf, func) = (self.pcr.read(conf_off), self.pcr.read(conf_off + 4));
+        self.twai[ctrl].sync_clock(conf, func);
+    }
 
     /// PCR reset pulse for a peripheral modeled here; only ECC uses it so far.
     #[cold]

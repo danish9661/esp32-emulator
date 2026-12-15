@@ -29,6 +29,14 @@ use crate::rtc_timer::RtcTimer;
 const RADIO154_QUEUE: usize = 1024;
 pub const SRAM_BASE: u32 = 0x2f00_0000;
 pub const SRAM_SIZE: usize = 0x80000;
+/// Emulator-only VHCI mailbox page immediately above HP SRAM (`0x2f080000..0x2f081000`):
+/// guest-readable modeled RAM that no guest linker segment, heap region or stack can
+/// reach (HP SRAM ends at `0x2f080000`, the mask ROM sits at `0x2f800000`; see
+/// `ble.rs` `VHCI_BUFFER` for why every in-SRAM candidate is guest heap). Data accesses
+/// reach it through `memory`/`memory_mut`; instruction fetch and ELF segment loads
+/// refuse it, keeping silicon's SRAM-top fault semantics everywhere else.
+pub const VHCI_SCRATCH_BASE: u32 = 0x2f08_0000;
+pub const VHCI_SCRATCH_SIZE: usize = 0x1000;
 pub const LP_BASE: u32 = 0x2e00_0000;
 pub const LP_SIZE: usize = 0x8000;
 pub const ROM_BASE: u32 = 0x2f80_0000;
@@ -147,6 +155,9 @@ impl esp_periph::gdma::OutMemory for AxiOut<'_> {
 
 pub struct S31Bus {
     sram: Vec<u8>, rom: Vec<u8>, pub(crate) lp_store: [u32; 16],
+    /// The VHCI mailbox page above HP SRAM (`VHCI_SCRATCH_BASE`): modeled RAM for the
+    /// emulator<->guest packet buffer only (see the const), never guest-allocated.
+    pub(crate) vhci_scratch: Vec<u8>,
     /// LP (RTC) RAM at LP_BASE: survives a chip reboot with the LP domain
     /// (`soc.rs` reboot), so RTC_NOINIT_ATTR words persist across deep wake.
     pub(crate) lp: Vec<u8>,
@@ -194,7 +205,7 @@ pub struct S31Bus {
     pub wifi_mac: crate::wifi::WifiMac,
     /// the Bluetooth controller session (`ble.rs`): the shared virtual
     /// controller behind the named guest-transport seam documented there
-    pub ble: crate::ble::Ble,
+    pub ble: esp_soc::ble::vhci::Ble,
     /// the IEEE 802.15.4 MAC (`radio.rs`) at `IEEE802154_REG_BASE`
     pub radio: crate::radio::Ieee802154,
     /// frames the radio started sending (guest TX and hardware ACKs), queued
@@ -327,7 +338,7 @@ impl S31Bus {
         // FIFO=0, STATUS=0x1c, REG_UPDATE=0x98. Same functional layout as C6, checked
         // against S31 headers. This reuses FIFO behavior, not C6's address map/clock tree.
         let epoch = CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed);
-        Self { sram: vec![0; SRAM_SIZE], lp: vec![0; LP_SIZE], rom: vec![0; ROM_SIZE], lp_store: [0; 16], sleep_mode: 0, deep_wake: false, lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0, code_ver: vec![epoch; CODE_PAGES], psram_fetch: false,
+        Self { sram: vec![0; SRAM_SIZE], vhci_scratch: vec![0; VHCI_SCRATCH_SIZE], lp: vec![0; LP_SIZE], rom: vec![0; ROM_SIZE], lp_store: [0; 16], sleep_mode: 0, deep_wake: false, lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0, code_ver: vec![epoch; CODE_PAGES], psram_fetch: false,
             periph: Peripherals::new(), interrupts: Interrupts::default(), trng: Trng::default(), rtc_wdt: RtcWdt::default(), cache: Cache::default(), pads: Pads::default(), clocks: Clocks::default(), startup_clocks: StartupClocks::default(), bus_monitor: BusMonitor::default(), mspi: Mspi::default(), mspi_pads: MspiPads::default(), psram_controller: PsramController::default(), sha: ShaEngine::default(), key_manager: crate::key_manager::KeyManager::default(), analog: Analog::default(), modem_bb: Default::default(), wifi_mac: Default::default(), ble: Default::default(), radio: Default::default(), radio154_tx: Vec::new(), power: Power::default(), permissions: Permissions::default(), apm: Apm::default(), reset: ResetControl::default(), cores: CoreControl::default(), hart: 0, reservations: [None; 2], rtc_timer: RtcTimer::default(), rtc_calibration: crate::rtc_calibration::Calibration::default(), pc: 0, first_fault: None, unmodelled: Default::default(), refused: Default::default(),
             // Same HS UTMI DWC2 instance as the P4 (esp_hal_usb/esp32s31/usb_dwc_periph.c); its
             // GHWCFG words are assumed equal to the P4's until read from an S31.
@@ -337,25 +348,29 @@ impl S31Bus {
             sdmmc: Default::default(), emac: Default::default() }
     }
     fn memory(&self, address: u32, bytes: usize) -> Option<&[u8]> {
-        for (base, data) in [(SRAM_BASE, &self.sram), (LP_BASE, &self.lp), (ROM_BASE, &self.rom)] {
+        for (base, data) in [(SRAM_BASE, &self.sram), (VHCI_SCRATCH_BASE, &self.vhci_scratch), (LP_BASE, &self.lp), (ROM_BASE, &self.rom)] {
             if let Some(o) = offset(address, base, bytes, data.len()) { return Some(&data[o..o + bytes]); }
         }
         None
     }
     fn memory_mut(&mut self, address: u32, bytes: usize, loader: bool) -> Option<&mut [u8]> {
-        for (base, data) in [(SRAM_BASE, &mut self.sram), (LP_BASE, &mut self.lp), (ROM_BASE, &mut self.rom)] {
+        for (base, data) in [(SRAM_BASE, &mut self.sram), (VHCI_SCRATCH_BASE, &mut self.vhci_scratch), (LP_BASE, &mut self.lp), (ROM_BASE, &mut self.rom)] {
             if base == ROM_BASE && !loader { continue; }
             if let Some(o) = offset(address, base, bytes, data.len()) { return Some(&mut data[o..o + bytes]); }
         }
         None
     }
     pub fn check_load(&self, address: u32, bytes: usize) -> Result<(), String> {
+        // The mailbox page is emulator RAM, never a guest ELF segment home.
+        if (VHCI_SCRATCH_BASE..VHCI_SCRATCH_BASE + VHCI_SCRATCH_SIZE as u32).contains(&address) {
+            return Err(format!("S31 ELF segment into VHCI scratch page: {address:#010x}, {bytes} bytes"));
+        }
         self.memory(address, bytes).map(|_| ()).ok_or_else(|| format!("S31 ELF segment outside SRAM/ROM: {address:#010x}, {bytes} bytes"))
     }
-    /// HP SRAM, LP RAM or the mask ROM.
+    /// HP SRAM, the VHCI scratch page, LP RAM or the mask ROM.
     #[inline(always)]
     pub fn is_ram_or_rom(address: u32) -> bool {
-        (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&address) || (LP_BASE..LP_BASE + LP_SIZE as u32).contains(&address) || (ROM_BASE..ROM_BASE + ROM_SIZE as u32).contains(&address)
+        (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&address) || (VHCI_SCRATCH_BASE..VHCI_SCRATCH_BASE + VHCI_SCRATCH_SIZE as u32).contains(&address) || (LP_BASE..LP_BASE + LP_SIZE as u32).contains(&address) || (ROM_BASE..ROM_BASE + ROM_SIZE as u32).contains(&address)
     }
     /// Decoded code may no longer match anything: after loading or changing memory or the
     /// configuration an instruction fetch depends on from outside the guest's own accesses.
@@ -469,6 +484,39 @@ impl S31Bus {
         c.running = false; c.buf_pos = 0;
         let ok = match result { Ok(next) if input.len() == want => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); true } _ => { c.int_raw |= 1 << 2; false } };
         self.sha.dma_complete(ok.then_some(&input[..]));
+    }
+
+    /// PARLIO TX DMA staging: the AXI-GDMA OUT channel bound to PARLIO
+    /// (SOC_GDMA_TRIG_PERIPH_PARLIO0 = 3, AXI bus; IDF v6.1 esp_hal_dma
+    /// esp32s31 gdma_channel.h:30,62) gathers its finite descriptor chain
+    /// into the TX FIFO at the `gdma_start` write, mirroring the C6 bus's
+    /// `stage_parlio_dma` (esp32c6 bus.rs:869-898): the gather is capped at
+    /// 65535 staged FIFO bytes (one byte past the cap proves overflow), an
+    /// over-cap or broken chain raises OUT_DSCR_ERR, stops the channel and
+    /// clears the FIFO; a clean chain raises OUT_TOTAL_EOF. Runs with the TX
+    /// core clock gated (the driver gates it around `gdma_start`,
+    /// parlio_tx.c:501-557) — the FIFO simply stages, and `complete` finishes
+    /// the frame at the TX_START write or the clock re-enable write.
+    fn stage_parlio_dma(&mut self) {
+        const TRIGGER: u32 = 3; // SOC_GDMA_TRIG_PERIPH_PARLIO0 (gdma_channel.h:30)
+        let Some(ch) = self.axi_dma.gdma.out_channel_for(TRIGGER) else { return };
+        let limit = 65535usize.saturating_sub(self.periph.parlio.tx().fifo.len());
+        let mut data = Vec::new();
+        let mut memory = AxiOut { mem: Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache }, channel: &mut self.axi_dma.gdma.out[ch] };
+        let result = esp_periph::gdma::gather_out(&mut memory, limit + 1, &mut data);
+        match result {
+            Ok(next) if data.len() <= limit => {
+                self.periph.parlio.tx().fifo.extend(data);
+                let c = &mut self.axi_dma.gdma.out[ch];
+                c.running = false; c.buf_pos = 0; c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1);
+            }
+            _ => {
+                let c = &mut self.axi_dma.gdma.out[ch];
+                c.running = false; c.buf_pos = 0; c.int_raw = (c.int_raw & !8) | 4; // OUT_DSCR_ERR, no TOTAL_EOF
+                self.periph.parlio.tx().fifo.clear();
+            }
+        }
+        self.periph.parlio.tx().complete();
     }
 
     /// DIGI continuous words into the LP-AHB-GDMA IN channel of trigger 0
@@ -1360,9 +1408,18 @@ impl S31Bus {
             return Ok(self.emac.clock_read());
         }
         if let Some(off) = offset(address, GMAC, bytes, 0x2000) {
-            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            // Naturally-aligned sub-word loads are lane extracts of the containing
+            // word, not misaligned traps: IDF v6.1 `emac_ll_get_addr`
+            // (esp_hal_emac/esp32s31 emac_ll.h:399-407) reads the plain
+            // `emacaddr0low` word (emac_mac_struct.h:223) four times and GCC
+            // narrows the byte extracts to LHU at GMAC+0x46 / LBU at +0x47 (S31
+            // Ethernet fixture, MEPC 0x4000f652). RISC-V guarantees naturally
+            // aligned loads never raise address-misaligned; the P4/C6 buses do
+            // the same lane extraction (`periph_read`). Truly misaligned
+            // accesses (address not a multiple of the access size) still trap.
+            if !off.is_multiple_of(bytes) { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             if !self.emac.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
-            return Ok(esp_periph::Device::read(&mut self.emac, off as u32));
+            return Ok(crate::wifi::read_sized(&mut self.emac, off as u32, bytes));
         }
         for (n, base) in I2S.into_iter().enumerate() {
             if let Some(off) = offset(address, base, bytes, 0x100) {
@@ -1404,8 +1461,9 @@ impl S31Bus {
             return Ok(self.periph.parlio.clock_read());
         }
         if address >> 12 == 0x2038e {
+            // Served with the TX clock gated (see the write side): ST.TX_READY
+            // is polled clock-off by the driver (parlio_tx.c:539).
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
-            if !self.periph.parlio.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
             return Ok(self.periph.read32(address));
         }
         if address & !3 == ETM_CLOCK {
@@ -1711,6 +1769,7 @@ impl S31Bus {
             esp_periph::Device::write(&mut self.axi_dma, off as u32, value);
             if self.periph.aes.dma_pending { self.aes_dma_step(); }
             if self.sha.dma_pending() { self.sha_dma_step(); }
+            self.stage_parlio_dma();
             return Ok(());
         }
         if let Some(off) = offset(address, DMA2D, bytes, 0x1000) {
@@ -1747,9 +1806,11 @@ impl S31Bus {
             return match self.emac.clock_write(value) { Ok(()) => Ok(()), Err(e) => self.fault(address, bytes, true, false, e) };
         }
         if let Some(off) = offset(address, GMAC, bytes, 0x2000) {
-            if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            // Sub-word stores merge into the containing word (the read branch's
+            // lane rule, as `wifi::write_sized`); misaligned stores still trap.
+            if !off.is_multiple_of(bytes) { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             if !self.emac.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
-            esp_periph::Device::write(&mut self.emac, off as u32, value);
+            crate::wifi::write_sized(&mut self.emac, off as u32, value, bytes);
             return Ok(());
         }
         for (n, base) in I2S.into_iter().enumerate() {
@@ -1794,11 +1855,17 @@ impl S31Bus {
         if address & !3 == PARLIO_TX_CLOCK {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             let rc_fast = self.clocks.rc_fast_hz() as u32;
-            self.periph.parlio.set_clock_word(value, rc_fast); return Ok(());
+            self.periph.parlio.set_clock_word(value, rc_fast);
+            // The driver's clock re-enable after TX_START is the completion
+            // boundary for a DMA-staged frame (C6 PCR-boundary `complete`).
+            self.periph.parlio.tx().complete();
+            return Ok(());
         }
         if address >> 12 == 0x2038e {
+            // Config/status accesses are served with the TX clock gated: the
+            // driver resets the FIFO, sets EOF conditions and polls ST with
+            // CLK_EN clear (parlio_tx.c:504-557).
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
-            if !self.periph.parlio.clock_on() { return self.fault(address, bytes, true, false, Fault::Prohibited); }
             self.periph.write32(address, value); return Ok(());
         }
         if address & !3 == ETM_CLOCK {
@@ -2080,6 +2147,7 @@ impl Bus for S31Bus {
             if i == 2 && data[0] & 3 != 3 { break; }
             let address = pc.checked_add(i as u32)?;
             if !self.apm.allows(address, 0) { return None; }
+            if (VHCI_SCRATCH_BASE..VHCI_SCRATCH_BASE + VHCI_SCRATCH_SIZE as u32).contains(&address) { return None; }
             if let Some(src) = self.memory(address, 1) { data[i] = src[0]; }
             else if Cache::is_memory(address) {
                 if address >= crate::cache::PSRAM_VADDR { if !self.psram_fetch_ok() { return None; } }
@@ -2101,6 +2169,7 @@ impl Bus for S31Bus {
             if i == 2 && data[0] & 3 != 3 { break; } // A compressed instruction needs only two bytes.
             let Some(address) = pc.checked_add(i as u32) else { return self.fault(pc, 4, false, true, Fault::Unmapped); };
             if let Err(e) = self.apm.check(address, 1, 0) { return self.fault(pc, 4, false, true, e); }
+            if (VHCI_SCRATCH_BASE..VHCI_SCRATCH_BASE + VHCI_SCRATCH_SIZE as u32).contains(&address) { return self.fault(pc, 4, false, true, Fault::Unmapped); }
             if let Some(src) = self.memory(address, 1) { data[i] = src[0]; }
             else if Cache::is_memory(address) {
                 if address >= crate::cache::PSRAM_VADDR && (!self.clocks.psram_on() || !self.power.policy.psram_enabled() || self.mspi_pads.check_transfer(self.psram_controller.mode().is_some()).is_err() || self.psram_controller.memory_ready(false).is_err()) { return self.fault(pc, 4, false, true, Fault::Prohibited); }
@@ -2765,15 +2834,19 @@ mod tests {
         flash.resize(page * 3, 0); flash[page * 2] = 0x50;
         b.cache.set_flash(&flash).unwrap(); b.write32(FLASH_MMU + 0x380, 1).unwrap(); b.write32(FLASH_MMU + 0x37c, 0x1002).unwrap();
         assert_eq!(b.fetch(FLASH_VADDR + page as u32 - 2), Ok([0x13, 0, 0x50, 0]));
-        b.write16(SRAM_BASE + SRAM_SIZE as u32 - 2, 0x13).unwrap();
+        // Poke the vec directly: a store crossing into the VHCI scratch page faults
+        // like any cross-window store, but fetch must still refuse the boundary.
+        b.sram[SRAM_SIZE - 2..].copy_from_slice(&[0x13, 0]);
         assert_eq!(b.fetch(SRAM_BASE + SRAM_SIZE as u32 - 2), Err(Fault::Unmapped));
-        b.write16(SRAM_BASE + SRAM_SIZE as u32 - 2, 1).unwrap();
+        b.sram[SRAM_SIZE - 2..].copy_from_slice(&[1, 0]);
         assert_eq!(b.fetch(SRAM_BASE + SRAM_SIZE as u32 - 2), Ok([1, 0, 0, 0]));
     }
     #[test]
     fn s31_windows_have_exact_bounds_and_rom_is_read_only() {
         let mut b = S31Bus::new();
-        for (base, size) in [(SRAM_BASE, SRAM_SIZE), (LP_BASE, LP_SIZE)] {
+        // The SRAM entry runs to the VHCI scratch page top: modeled RAM above silicon
+        // SRAM, still one exact-bounds window (crossing either edge faults).
+        for (base, size) in [(SRAM_BASE, SRAM_SIZE + VHCI_SCRATCH_SIZE), (LP_BASE, LP_SIZE)] {
             let end = base + size as u32;
             assert_eq!(b.write8(end - 1, 0xa5), Ok(()));
             assert_eq!(b.write32(end - 2, 0), Err(Fault::Unmapped));
@@ -2796,7 +2869,7 @@ mod tests {
         let mut b = S31Bus::new(); b.write32(FLASH_MMU + 0x3c, 0x40000001).unwrap(); let page = 32768;
         let mut flash = vec![0x13; page]; flash[page - 2..].copy_from_slice(&[0x13, 0]);
         b.cache.set_flash(&flash).unwrap(); b.write32(FLASH_MMU + 0x384, 3 << 3).unwrap(); b.write32(FLASH_MMU + 0x37c, 0x1000).unwrap();
-        b.write16(SRAM_BASE + SRAM_SIZE as u32 - 2, 0x13).unwrap();
+        b.sram[SRAM_SIZE - 2..].copy_from_slice(&[0x13, 0]);
         b.write32(LP_BASE + 8, 0x0050_0513).unwrap();
         for pc in [SRAM_BASE, SRAM_BASE + 6, SRAM_BASE + SRAM_SIZE as u32 - 2, LP_BASE + 8, LP_BASE + LP_SIZE as u32 - 2, ROM_BASE + 0x40,
                    FLASH_VADDR, FLASH_VADDR + page as u32 - 2, FLASH_VADDR + page as u32, PSRAM_VADDR, 0x1000_0000, 0x2038_a000, u32::MAX - 1] {
@@ -2972,17 +3045,18 @@ mod tests {
         assert_eq!(b.periph.twai[1].fd.take_tx(), vec![CanFrame::new(0x100, false, &[1, 2, 3])]);
     }
 
-    /// PARLIO TX at DR_REG_PARL_IO_BASE 0x2038_e000 (IDF v6.1 parl_io_reg.h): the
-    /// PCR TX clock word gates the block; a staged 2-byte payload on an 8-bit bus
-    /// completes at the TX_START write, latches TX_EOF, and raises source 118.
-    /// DMA staging into the FIFO is the deferred seam (see parlio.rs), so the test
-    /// stages through the model's public FIFO, as the C6 Tx unit tests do.
+    /// PARLIO TX at DR_REG_PARL_IO_BASE 0x2038_e000 (IDF v6.1 parl_io_reg.h): a
+    /// staged 2-byte payload on an 8-bit bus completes at the TX_START write,
+    /// latches TX_EOF, and raises source 118. Config/status reads are served
+    /// with the TX clock gated (the driver polls ST clock-off), so this test
+    /// needs no clock word for the VERSION read; DMA staging is covered by
+    /// `parlio_tx_dma_stages_fifo_and_eofs_in_dma_eof_mode` below.
     #[test]
     fn parlio_tx_mmio_start_completes_and_raises_eof() {
         use emu_core::Bus as _;
         const P: u32 = 0x2038_e000;
         let mut b = S31Bus::new();
-        assert_eq!(b.read32(P + 0x3fc), Ok(0), "unclocked PARLIO reads refused-zero");
+        assert_eq!(b.read32(P + 0x3fc), Ok(37_786_160), "VERSION reads with the TX clock gated");
         // PARLIO_TX_CTRL0: CLK_EN bit 4, XTAL source, DIV_NUM 9 -> 40 MHz / 10.
         b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
         assert_eq!(b.periph.parlio.clock_read(), (1 << 4) | (9 << 5));
@@ -3003,6 +3077,86 @@ mod tests {
         b.periph.parlio.tx().fifo.push_back(7);
         b.write32(PARLIO_TX_CLOCK, (1 << 4) | 1).unwrap();
         assert_eq!(b.read32(P + 0x24), Ok(0));
+    }
+
+    /// PARLIO TX DMA staging through the AXI-GDMA OUT channel on trigger 3
+    /// (SOC_GDMA_TRIG_PERIPH_PARLIO0, IDF v6.1 esp_hal_dma esp32s31
+    /// gdma_channel.h:30, AXI bus :62), mirroring the C6
+    /// `parlio_start_write_completes_staged_payload` bus test and the IDF
+    /// `parlio_tx_do_transaction` order (parlio_tx.c:504-557): clock reset
+    /// pulse, mount, clock gated off, FIFO reset, DMA-EOF condition,
+    /// `gdma_start`, TX_READY spin, TX_START, clock back on. The fixture
+    /// payload is {0xA5,0x3C,0xFF,0x00} on an 8-bit bus.
+    #[test]
+    fn parlio_tx_dma_stages_fifo_and_eofs_in_dma_eof_mode() {
+        use emu_core::Bus as _;
+        const P: u32 = 0x2038_e000;
+        let mut b = S31Bus::new();
+        // Unit creation: clock on (XTAL, DIV_NUM 9 -> 4 MHz), 8-bit bus, TX_EOF irq.
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
+        b.write32(P + 0x10, 3 << 29).unwrap(); // TX_BUS_WID_SEL 3 = 8-bit bus
+        b.write32(P + 0x28, 1 << 2).unwrap(); // INT_ENA.TX_EOF
+        // Descriptor (owner, suc_eof, len=size=4) and payload in SRAM.
+        let (desc, buf) = (SRAM_BASE + 0x1000, SRAM_BASE + 0x2000);
+        b.write32(desc, (1 << 31) | (1 << 30) | (4 << 12) | 4).unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.write32(buf, 0x00ff_3ca5).unwrap(); // bytes A5 3C FF 00
+        // parlio_ll_tx_reset_clock: RST_EN pulse, CLK_EN kept.
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5) | 1).unwrap();
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
+        // EOF condition DMA_EOF (TX_GENRL_CFG bit 13), then the core clock is gated.
+        b.write32(P + 0x18, 1 << 13).unwrap();
+        b.write32(PARLIO_TX_CLOCK, 9 << 5).unwrap();
+        // parlio_ll_tx_reset_fifo SRST pulse with the clock gated off.
+        b.write32(P + 0x1c, 1 << 30).unwrap();
+        b.write32(P + 0x1c, 0).unwrap();
+        // gdma_start on the AXI-GDMA OUT channel bound to PARLIO (trigger 3):
+        // PERI_SEL, LINK2 head address, LINK1 START (axi.rs layout, OUT ch0).
+        let outb = AXI_DMA + 0x138;
+        b.write32(outb + 0x44, 3).unwrap();
+        b.write32(outb + 0x24, desc).unwrap();
+        b.write32(outb + 0x20, 1 << 1).unwrap();
+        assert_eq!(b.periph.parlio.tx().fifo.iter().copied().collect::<Vec<_>>(), vec![0xA5, 0x3C, 0xFF, 0x00],
+            "AXI-GDMA OUT trigger-3 gather stages the PARLIO TX FIFO");
+        // The driver's TX_READY spin (parlio_tx.c:539) sees the staged FIFO
+        // even while the TX core clock is gated.
+        assert_eq!(b.read32(P + 0x24), Ok(1 << 31), "ST.TX_READY with DMA-staged bytes, clock gated");
+        // parlio_ll_tx_start, then the core clock back on (parlio_tx.c:541-544).
+        b.write32(P + 0x14, 1 << 31).unwrap();
+        assert!(b.periph.parlio.tx().done.is_none(), "no completion while the TX clock is gated");
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
+        assert_eq!(b.periph.parlio.tx().done.take(), Some(vec![0xA5, 0x3C, 0xFF, 0x00]),
+            "DMA-EOF completion unpacks the staged payload");
+        assert_eq!(b.read32(P + 0x2c), Ok(1 << 2), "INT_RAW.TX_EOF latched");
+        assert!(b.peripheral_irqs().sources().contains(&(crate::interrupts::PARLIO_TX_SOURCE, true)));
+        let c = &b.axi_dma.gdma.out[0];
+        assert!(!c.running, "the OUT chain ended at the SUC_EOF descriptor");
+        assert_eq!(c.int_raw & 0b1011, 0b1011, "OUT_DONE|OUT_EOF|OUT_TOTAL_EOF");
+    }
+
+    /// An AXI-GDMA OUT channel bound to another trigger (here SHA, trigger 5)
+    /// must not stage the PARLIO FIFO (mirrors the C6 unrelated-channel test).
+    #[test]
+    fn unrelated_axi_channel_does_not_stage_parlio() {
+        use emu_core::Bus as _;
+        const P: u32 = 0x2038_e000;
+        let mut b = S31Bus::new();
+        b.write32(PARLIO_TX_CLOCK, (1 << 4) | (9 << 5)).unwrap();
+        b.write32(P + 0x10, 3 << 29).unwrap();
+        let (desc, buf) = (SRAM_BASE + 0x1000, SRAM_BASE + 0x2000);
+        b.write32(desc, (1 << 31) | (1 << 30) | (4 << 12) | 4).unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        b.write32(buf, 0x00ff_3ca5).unwrap();
+        let outb = AXI_DMA + 0x138;
+        b.write32(outb + 0x44, 5).unwrap(); // SHA trigger, not PARLIO
+        b.write32(outb + 0x24, desc).unwrap();
+        b.write32(outb + 0x20, 1 << 1).unwrap();
+        assert!(b.periph.parlio.tx().fifo.is_empty(), "no PARLIO staging from the SHA channel");
+        assert!(b.periph.parlio.tx().done.is_none());
+        assert!(b.axi_dma.gdma.out[0].running, "the unrelated channel is left running");
+        assert_eq!(b.read32(P + 0x24), Ok(0), "ST.TX_READY stays clear");
     }
 
     /// ETM at DR_REG_SOC_ETM_BASE 0x2039_3000, mirroring the C6 `etm_tests`: a TG0

@@ -1,0 +1,98 @@
+#!/bin/sh
+# Build the ESP32-S31 Ethernet fixture (stretch): pristine IDF
+# v6.1 examples/ethernet/basic, pin
+# fff9895c82d744c7237be8847347bdd1b07c6643 (same pin as
+# tools/build-s31-fixtures3.sh), with only
+# tools/eth-s31/sdkconfig.defaults overlaid, and place app +
+# merged images in esp32s31/firmware/. Merged offsets are read
+# from the build's flasher_args.json and verified present before
+# merging; every build's bootloader/ptable SHA-256 is printed.
+#   . $IDF_PATH/export.sh        (or the manual env from
+#   docs/evidence/eth-fixtures/README.md S31 section)
+#   tools/build-eth-s31.sh
+# Builds run under .tmp-vitest/projects/ with ninja -j2; the
+# build dir is deleted after the merge, logs kept.
+set -eu
+cd "$(dirname "$0")/.."
+IDF_COMMIT=fff9895c82d744c7237be8847347bdd1b07c6643
+
+: "${IDF_PATH:?source ESP-IDF v6.1 export.sh first}"
+got=$(git -C "$IDF_PATH" rev-parse HEAD)
+[ "$got" = "$IDF_COMMIT" ] || { echo "IDF_PATH is at $got, need $IDF_COMMIT (v6.1)" >&2; exit 1; }
+mkdir -p .tmp-vitest/projects .tmp-vitest/logs
+
+# Disk gate: abort BLOCKED-disk if <6 GiB free, preserving prior outputs.
+disk_gate() {
+  free_mb=$(df -P . | awk 'NR==2 {print int($4/1024)}')
+  echo "disk avail MiB: $free_mb"
+  [ "$free_mb" -ge 6144 ] || { echo "BLOCKED-disk: disk avail ${free_mb}MiB < 6144MiB (6G)" >&2; exit 1; }
+}
+disk_gate
+
+# RAM/load gate: wait bounded 20 min until >=5120 MiB available
+# and load1 <= 12, logging each check.
+waited=0
+while :; do
+  avail=$(free -m | awk 'NR==2 {print $7}')
+  load1=$(awk '{print int($1)}' /proc/loadavg)
+  echo "ram avail MiB: $avail load1: $load1"
+  [ "$avail" -ge 5120 ] && [ "$load1" -le 12 ] && break
+  [ "$waited" -ge 1200 ] && { echo "BLOCKED-env: RAM avail ${avail} MiB load1 ${load1} after 20 min wait" >&2; exit 1; }
+  sleep 10; waited=$((waited + 10))
+done
+
+fix=eth-s31
+disk_gate
+B=.tmp-vitest/projects/$fix
+rm -rf "$B"; mkdir -p .tmp-vitest/projects
+cp -R "$IDF_PATH/examples/ethernet/basic" "$B"
+cp "tools/$fix/sdkconfig.defaults" "$B/sdkconfig.defaults"
+rm -rf "$B/build" "$B/sdkconfig" "$B/sdkconfig.old" "$B/managed_components" "$B/sdkconfig.ci."*
+log="$PWD/.tmp-vitest/logs/$fix-build.log"
+: >"$log"
+(cd "$B" && idf.py --preview set-target esp32s31 >>"$log" 2>&1 && ninja -j2 -C build >>"$log" 2>&1)
+app=ethernet_basic.bin
+outdir=esp32s31/firmware
+outname=esp32-eth-s31
+mkdir -p "$outdir"
+cp "$B/build/$app" "$outdir/$outname.bin"
+echo "built $outdir/$outname.bin"
+sha256sum "$B/build/$app" "$outdir/$outname.bin" "$B/build/bootloader/bootloader.bin" "$B/build/partition_table/partition-table.bin"
+# Read merged offsets (and flash settings) from flasher_args.json.
+set -- $(python3 - "$B/build/flasher_args.json" "$app" <<'PYEOF'
+import json, sys
+args = json.load(open(sys.argv[1]))
+files = args.get("flash_files", {})
+def off_for(name):
+    for off, f in files.items():
+        if f.endswith(name):
+            return off
+    raise SystemExit(f"flasher_args missing entry ending {name}: {files}")
+offs = [off_for("bootloader.bin"), off_for("partition-table.bin"), off_for(sys.argv[2])]
+fs = args.get("flash_settings", {}) or {}
+mode = fs.get("flash_mode", "dio")
+freq = fs.get("flash_freq", "80m")
+size = fs.get("flash_size", "2MB")
+print(" ".join(offs + [mode, freq, size]))
+PYEOF
+)
+echo "flasher_args offsets OK: bootloader $1 partition-table $2 app $3 (mode $4 freq $5 size $6)"
+# esptool 4.x: merge_bin --flash_mode; 5.x: merge-bin --flash-mode; probe.
+if esptool.py merge_bin --help >/dev/null 2>&1; then
+  esptool.py --chip esp32s31 merge_bin --flash_mode "$4" --flash_freq "$5" --flash_size "$6" \
+    --output "$outdir/$outname-merged.bin.fix" \
+    "$1" "$B/build/bootloader/bootloader.bin" \
+    "$2" "$B/build/partition_table/partition-table.bin" \
+    "$3" "$B/build/$app" >/dev/null
+else
+  esptool.py --chip esp32s31 merge-bin --flash-mode "$4" --flash-freq "$5" --flash-size "$6" \
+    --output "$outdir/$outname-merged.bin.fix" \
+    "$1" "$B/build/bootloader/bootloader.bin" \
+    "$2" "$B/build/partition_table/partition-table.bin" \
+    "$3" "$B/build/$app" >/dev/null
+fi
+mv "$outdir/$outname-merged.bin.fix" "$outdir/$outname-merged.bin"
+echo "merged $outdir/$outname-merged.bin"
+sha256sum "$outdir/$outname-merged.bin"
+rm -rf "$B"
+disk_gate
