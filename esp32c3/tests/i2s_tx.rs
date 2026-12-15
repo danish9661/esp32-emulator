@@ -75,3 +75,32 @@ fn c3_i2s_tx_capture_survives_reboot() {
     assert_eq!(<SocBus as esp_soc::SocBus>::audio(&b).0, [1000, 2000], "host TX capture is carried across a chip reset");
     assert_eq!(<SocBus as esp_soc::SocBus>::audio_frames(&b), 2);
 }
+
+/// The same capture with the GDMA channel started the way guest firmware
+/// starts it — MMIO writes only, no channel-field pokes: OUT_PERI_SEL_CH0
+/// +0x100 = 3 (IDF v5.5.4 gdma_reg.h:1852), OUT_CONF0_CH0 +0xd0 AUTO_WRBACK
+/// bit 2 (:1569, :1588), OUT_LINK_CH0 +0xe0 START bit 21 | desc[19:0]
+/// (:1705, :1724); GDMA base 0x6003f000 (reg_base.h:16). Guards the
+/// register-start path the field-poking tests above bypass.
+#[test]
+fn c3_i2s_tx_guest_mmio_start_captures_to_audio() {
+    let mut b = SocBus::new(1024, [0; 6]);
+    let (d0, d1, buf0, buf1) = (DRAM_LOW + 0x100, DRAM_LOW + 0x140, DRAM_LOW + 0x200, DRAM_LOW + 0x300);
+    desc(&mut b, d0, buf0, d1, false);
+    desc(&mut b, d1, buf1, 0, true);
+    frames(&mut b, buf0, [1000, 2000, 3000, 4000]);
+    frames(&mut b, buf1, [5000, 6000, 7000, 8000]);
+    b.write32(0x6003_f100, 3).unwrap(); // OUT_PERI_SEL_CH0: I2S0 trigger 3
+    b.write32(0x6003_f0d0, 1 << 2).unwrap(); // OUT_CONF0_CH0: AUTO_WRBACK
+    b.write32(0x6003_f0e0, (1 << 21) | (d0 & 0xf_ffff)).unwrap(); // OUT_LINK_CH0: START
+    assert!(b.periph.gdma.gdma.out[0].running, "the MMIO LINK START ran the channel");
+    assert_eq!(b.periph.gdma.gdma.out[0].desc, d0);
+    b.write32(0x6002_d02c, 15 << 13).unwrap(); // TX_CONF1
+    b.write32(0x6002_d054, (1 << 16) | 3).unwrap(); // TX_TDM_CTRL: 2 slots
+    b.write32(0x6002_d024, 1 << 2).unwrap(); // TX_CONF TX_START
+    b.tick(20_000);
+    let (pcm, rate) = <SocBus as esp_soc::SocBus>::audio(&b);
+    assert_eq!(rate, 44100);
+    assert_eq!(pcm, [1000, 2000, 3000, 4000, 5000], "guest-MMIO-started DMA walked to audio()");
+    assert_eq!(<SocBus as esp_soc::SocBus>::audio_frames(&b), 5);
+}

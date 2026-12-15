@@ -32,9 +32,13 @@ const WORDS: [Word;20] = [
     Word { address:0x20710018,reset:0x40000000,mask:0xc0000000,writable:0x40000000 },
     Word { address:0x2071002c,reset:0x40000000,mask:0xc0000000,writable:0x40000000 },
     Word { address:0x20710050,reset:0x80000000,mask:0x80000000,writable:0x80000000 },
-    // The startup LL selects BBPLL120/div2 while disabled. Retain this requested
-    // source/divisor; enabling LCDCAM or a fractional/other source still faults.
-    Word { address:0x20587154,reset:0,mask:0x7ffffff,writable:0x7fb },
+    // The startup LL selects BBPLL120/div2 while disabled (clk_gate_ll.h:155-158:
+    // reg_lcdcam_clk_src_sel=1 at +0x154). Retain this requested source/divisor:
+    // LCDCAM_CLK_EN bit2 (hp_sys_clkrst_reg.h:3438-3441) is set by
+    // cam_ll_enable_bus_clock (cam_ll.h:36) / lcd_ll_enable_bus_clock (lcd_ll.h:75)
+    // as part of enabling the modelled LCD_CAM block, so it latches here; a
+    // fractional divider (bits 18:11/26:19) or src sel >1 still faults.
+    Word { address:0x20587154,reset:0,mask:0x7ffffff,writable:0x7ff },
 ];
 pub struct StartupClocks { values:[u32;20] }
 impl Default for StartupClocks { fn default()->Self { Self { values:WORDS.map(|word|word.reset) } } }
@@ -63,7 +67,8 @@ mod tests {
         assert_eq!(c.write(0x20587078,2),Err(Fault::Prohibited));assert_eq!(c.read(0x20587078),Ok(0));
         assert_eq!(c.write(0x205870a8,0x10),Err(Fault::Prohibited));
         c.write(0x20587154,9).unwrap();assert_eq!(c.read(0x20587154),Ok(9));
-        assert_eq!(c.write(0x20587154,13),Err(Fault::Prohibited));assert_eq!(c.read(0x20587154),Ok(9));
+        c.write(0x20587154,13).unwrap();assert_eq!(c.read(0x20587154),Ok(13)); // + LCDCAM_CLK_EN bit2 (enable_bus_clock)
+        assert_eq!(c.write(0x20587154,14),Err(Fault::Prohibited));assert_eq!(c.read(0x20587154),Ok(13)); // src sel 2 still faults
         for a in [0x20587058,0x20587114,0x2058711c,0x20587088,0x20587068,0x2010f018] { assert!(!StartupClocks::is_mmio(a)); }
         assert_eq!(c.read(0x205870a9),Err(Fault::Unmapped));assert_eq!(c.write(0x2050a000,0),Err(Fault::Unmapped));
     }

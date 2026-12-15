@@ -1,3 +1,14 @@
+> **Fork notice:** This is a fork of [mikroverk/esp32sim](https://github.com/mikroverk/esp32sim)
+> (MIT License — original copyright: Joakim Eriksson, Alice, Mattia Fiumara), selectively
+> cherry-picked through upstream commit `09d66784` (2026-12-13, "Merge pull request #494 from
+> seichris/co5300-display-state-amoled175") — selected device, CLI and web commits only, not a
+> full sync.
+> This fork adds ESP32-P4, ESP32-H2 and ESP32-C61 crates, carries extensive ESP32-C5/S31
+> development (including S31 boot to a Linux shell), LP/ULP and ETM models, 802.15.4/ESP-NOW/BR-EDR
+> radios, flash-encryption/Secure-Boot/ECDSA security models, and an OpenHW frontend integration.
+> Upstream changes are selectively cherry-picked rather than merged wholesale; support status is
+> tracked in [FEATURES.md](FEATURES.md).
+
 <p align="center">
   <img src="docs/assets/esp32sim-logo-icon.png" alt="esp32sim logo: a smiling chip in an emulator window" width="240">
 </p>

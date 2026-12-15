@@ -99,6 +99,10 @@ pub trait BoardModel {
     fn set_imu_motion(&mut self, _mode: u32) -> bool { false }
     /// The scripted IMU motion selected by `set_imu_motion` (0 when unsupported).
     fn imu_motion(&self) -> u32 { 0 }
+    /// Set the board's real-time clock to a UTC Unix time before execution, as a board whose clock
+    /// was set earlier and kept its battery. Returns false if the board has no clock model, or the
+    /// time is outside what the clock can hold.
+    fn set_rtc_epoch(&mut self, _seconds: u64) -> bool { false }
     /// Raw display memory for a debug PNG: (pixels, columns, rows).
     fn gram(&self) -> Option<(Vec<u16>, usize, usize)> { None }
     /// LED ring / strip: colours and a change counter.
@@ -226,7 +230,7 @@ impl DeviceSpec {
             u8::try_from(v).map_err(|_| format!("--device: {what} {v} outside 0..255"))
         };
         match kind.as_str() {
-            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" => {
+            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" | "pcf8523" | "pcf85063" => {
                 if fields.len() != 2 {
                     return Err(format!("--device: I2C needs BUS:ADDR:{kind}, got {s:?}"));
                 }
@@ -275,7 +279,7 @@ impl DeviceSpec {
                 let x_offset = u16::try_from(n[3]).map_err(|_| format!("--device: x offset {} too large", n[3]))?;
                 Ok(DeviceSpec::Co5300 { host: byte(n[0], "host")?, width: n[1] as usize, height: n[2] as usize, x_offset })
             }
-            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, ws2812, st7735, ili9341, ili9486, ili9488, nt7534, co5300)")),
+            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, pcf8523, pcf85063, ws2812, st7735, ili9341, ili9486, ili9488, nt7534, co5300)")),
         }
     }
 }
@@ -320,6 +324,9 @@ pub struct ConfigurableBoard {
     specs: Vec<DeviceSpec>,
     motion: std::sync::Arc<crate::devices::imu_motion::ImuMotion>,
     pn532_tags: std::collections::HashMap<(u8, u8), crate::devices::pn532::SharedTag>,
+    /// A PCF85063A's shared state per (bus, address): the clock outlives device re-attachment
+    /// (a chip reset attaches a fresh bus device), as on a preset board that wires one.
+    pcf85063_rtcs: std::collections::HashMap<(u8, u8), crate::devices::pcf85063::Pcf85063Shared>,
     /// A DCS panel on SPI, with its D/C line kept out of the SPI model.
     tft: Option<crate::devices::DcsPanel>,
     /// What that panel is, for the page's caption: ST7735 and ILI9341 share the pixel path.
@@ -398,7 +405,7 @@ impl ConfigurableBoard {
     /// seconds, so a sensor on this board moves on guest time like a preset board's does.
     pub fn new(specs: Vec<DeviceSpec>, clock_hz: u64) -> Self {
         let mut board = ConfigurableBoard {
-            specs, motion: std::sync::Arc::new(crate::devices::imu_motion::ImuMotion::default()), pn532_tags: Default::default(),
+            specs, motion: std::sync::Arc::new(crate::devices::imu_motion::ImuMotion::default()), pn532_tags: Default::default(), pcf85063_rtcs: Default::default(),
             tft: None, tft_label: "ST7735 (SPI)", bitbang: None, dc_pin: None, panel: None, panel_host: None,
             sh1106: None, nt7534: None, nt7534_driver: None, nt7534_spi: None, nt7534_rs: None,
             strips: Vec::new(), gpio_events: 0, spi_tx_log: Vec::new(), clock_hz, buslog: false,
@@ -449,6 +456,10 @@ impl ConfigurableBoard {
                     if model == "pn532" {
                         board.pn532_tags.insert((bus, addr), std::sync::Arc::new(std::sync::Mutex::new(crate::devices::pn532::Pn532Tag::new(&[0xde, 0xad, 0xbe, 0xef]))));
                     }
+                    if model == "pcf85063" {
+                        let shared = crate::devices::pcf85063::Pcf85063State::shared(board.motion.clone(), clock_hz);
+                        board.pcf85063_rtcs.insert((bus, addr), shared);
+                    }
                     if model == "sh1106" {
                         board.sh1106 = Some(mono_ram(crate::devices::MonoPanel::new()));
                     }
@@ -484,7 +495,7 @@ impl ConfigurableBoard {
     fn slot_frame(&self, slot: PanelSlot, full: bool) -> Option<(u32, u32, Vec<u16>, u64)> {
         match slot {
             PanelSlot::Co5300 => self.panel.as_ref().map(|p| {
-                (p.width() as u32, p.height() as u32, if full { p.frame.clone() } else { Vec::new() }, p.frames)
+                (p.width() as u32, p.height() as u32, if full { p.visible() } else { Vec::new() }, p.frames)
             }),
             PanelSlot::Tft => self.tft.as_ref().map(|t| {
                 (t.cols as u32, t.rows as u32, if full { t.gram.clone() } else { Vec::new() }, t.pixels_written)
@@ -510,12 +521,21 @@ impl BoardModel for ConfigurableBoard {
         true
     }
     fn imu_motion(&self) -> u32 { self.motion.mode.load(std::sync::atomic::Ordering::Relaxed) }
+    fn set_rtc_epoch(&mut self, seconds: u64) -> bool {
+        // The wired PCF85063A, if any: its shared state is the clock `--rtc-epoch` starts set, and
+        // it outlives the bus device a chip reset attaches next.
+        match self.pcf85063_rtcs.values().next() {
+            Some(rtc) => rtc.lock().expect("PCF85063A state mutex poisoned").set_epoch(seconds),
+            None => false,
+        }
+    }
     /// The bit-banged panels read pin levels, and the scripted motion rides on the same flag: the
     /// S3 bus calls `advance_to` only when `board_edges` is set, and that is cached from here at
     /// attach. A board whose only sensor sits on I2C therefore still needs it, or `--imu-motion`
     /// never leaves the first frame — the clock stays at 0 for the whole run.
     fn uses_gpio_edges(&self) -> bool {
         self.bitbang.is_some() || self.nt7534_spi.is_some() || self.has_motion_sensor()
+            || self.specs.iter().any(|s| matches!(s, DeviceSpec::I2c { model, .. } if model == "pcf8523" || model == "pcf85063"))
     }
 
     fn advance_to(&mut self, cycle: VirtualCycle) {
@@ -591,6 +611,8 @@ impl BoardModel for ConfigurableBoard {
                     "tcs34725" => Box::new(devices::Tcs34725::new()),
                     "pn532" => Box::new(devices::pn532::Pn532::with_tag(self.pn532_tags[&(*bus, *addr)].clone())),
                     "vl6180x" => Box::new(devices::vl6180x::Vl6180x::with_address(*addr)),
+                    "pcf8523" => Box::new(devices::pcf8523::Pcf8523::new(self.motion.clone(), self.clock_hz)),
+                    "pcf85063" => Box::new(devices::pcf85063::Pcf85063::new(self.pcf85063_rtcs[&(*bus, *addr)].clone())),
                     "ina226" => Box::new(devices::ina226::Ina226::new(self.motion.clone(), self.clock_hz)),
                     "amg8833" => Box::new(devices::amg8833::Amg8833::new(self.motion.clone(), self.clock_hz)),
                     "ms5611" | "ms5837" => Box::new(devices::ms56xx::Ms56xx::new(model == "ms5837")),
@@ -643,7 +665,7 @@ impl BoardModel for ConfigurableBoard {
 
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
         if let Some(panel) = &self.panel {
-            Some((panel.width() as u32, panel.height() as u32, panel.frame.clone(), panel.frames))
+            Some((panel.width() as u32, panel.height() as u32, panel.visible(), panel.frames))
         } else if let Some(tft) = &self.tft {
             Some((tft.cols as u32, tft.rows as u32, tft.gram.clone(), tft.pixels_written))
         } else if let Some(ram) = &self.nt7534 {
@@ -728,7 +750,8 @@ impl BoardModel for ConfigurableBoard {
             out.push_str(&format!("[emu] tft: {} RAMWR, {} pixels, madctl={:#x}\n", tft.frames, tft.pixels_written, tft.madctl));
         }
         if let Some(panel) = &self.panel {
-            out.push_str(&format!("[emu] panel: {} frames, {}x{}\n", panel.frames, panel.width(), panel.height()));
+            out.push_str(&format!("[emu] panel: {} frames, {}x{}, display {}, {}, brightness {}\n", panel.frames, panel.width(), panel.height(),
+                                  if panel.display_on() { "on" } else { "off" }, if panel.sleeping() { "asleep" } else { "awake" }, panel.brightness()));
         }
         if let Some(ram) = &self.nt7534 {
             let p = mono_lock(ram);
@@ -808,6 +831,31 @@ mod configurable_tests {
         *tag.lock().unwrap() = None;
         let mut devices = board.i2c_devices();
         assert_eq!(cmd(devices[0].2.as_mut(), &[0x4a, 1, 0], 1), [0]);
+    }
+
+    #[test]
+    fn pcf85063_bare_board_clock_takes_an_epoch() {
+        let specs = vec![DeviceSpec::parse("0:0x51:pcf85063").unwrap()];
+        let mut board = ConfigurableBoard::new(specs, 1_000_000);
+        assert!(board.uses_gpio_edges());
+        // 2024-09-24 11:09:41 UTC: `--rtc-epoch` starts the clock set, OS flag clear.
+        assert!(board.set_rtc_epoch(1_727_176_181));
+        assert!(!board.set_rtc_epoch(946_684_799), "1999 is outside the calendar");
+        let mut rtc = board.i2c_devices().pop().unwrap().2;
+        rtc.start(false); rtc.write(4); rtc.start(true);
+        let regs: Vec<u8> = (0..7).map(|_| rtc.read()).collect();
+        assert_eq!(regs, [0x41, 0x09, 0x11, 0x24, 2, 0x09, 0x24]);
+    }
+
+    #[test]
+    fn pcf8523_bare_board_clock() {
+        let specs = vec![DeviceSpec::parse("0:0x68:pcf8523").unwrap()];
+        let mut board = ConfigurableBoard::new(specs, 1_000_000);
+        assert!(board.uses_gpio_edges());
+        let mut rtc = board.i2c_devices().pop().unwrap().2;
+        board.advance_to(3_000_000);
+        rtc.start(false); rtc.write(3); rtc.start(true);
+        assert_eq!(rtc.read(), 0x83);
     }
 
     #[test]
@@ -1328,6 +1376,30 @@ mod configurable_tests {
         let report = loud.report();
         assert_eq!(loud.recorded_transactions(), 1, "with --buslog the transaction is kept");
         assert!(report.contains("gpspi"), "with --buslog the transactions show:\n{report}");
+    }
+
+    /// The `co5300` slot prints what the firmware set: sleep, display on/off and the `0x51` value.
+    #[test]
+    fn the_co5300_panel_report_shows_its_display_state() {
+        let specs = vec![DeviceSpec::parse("2:466:466:6:co5300").unwrap()];
+        let mut board = ConfigurableBoard::new(specs, 1_000_000_000);
+        assert!(board.report().contains("[emu] panel: 0 frames, 466x466, display off, asleep, brightness 0\n"), "{}", board.report());
+        let wake: [&[u8]; 4] = [&[0x02, 0, 0x11, 0], &[0x02, 0, 0x29, 0], &[0x02, 0, 0x51, 0, 0x80], &[0x02, 0, 0x2c, 0]];
+        for tx in wake { board.spi_transfer(2, tx, 0); }
+        assert!(board.report().contains("[emu] panel: 1 frames, 466x466, display on, awake, brightness 128\n"), "{}", board.report());
+    }
+
+    /// The `co5300` slot shows frame memory only while the panel is awake with its display on.
+    #[test]
+    fn the_co5300_panel_is_black_until_awake_and_on() {
+        let specs = vec![DeviceSpec::parse("2:466:466:6:co5300").unwrap()];
+        let mut board = ConfigurableBoard::new(specs, 1_000_000_000);
+        board.spi_transfer(2, &[0x32, 0, 0x2c, 0, 0x12, 0x34], 0);
+        assert_eq!(board.display().unwrap().2[0], 0, "asleep, with the display off");
+        for tx in [[0x02, 0, 0x11, 0], [0x02, 0, 0x29, 0]] { board.spi_transfer(2, &tx, 0); }
+        assert_eq!(board.display().unwrap().2[0], 0x1234);
+        board.spi_transfer(2, &[0x02, 0, 0x28, 0], 0);
+        assert_eq!(board.display().unwrap().2[0], 0, "display off");
     }
 
     /// The board has to hand its shared motion to the sensor it wires. Constructing the BMM150

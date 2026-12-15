@@ -822,6 +822,8 @@ match self.gather_dma_out(ch, limit + 1, &mut data) {
     }
 
     // ESP-IDF v5.5.5 components/soc/esp32h2/include/soc/gdma_channel.h:13, I2S0 trigger 3.
+    // RX clock words: PCR_I2S_RX_CLKM_CONF +0x78 / DIV_CONF +0x7c (IDF v5.5.4
+    // soc/esp32h2/register/soc/pcr_reg.h:864,897 — the C6 offsets, unlike the C5's).
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
         self.periph.optional.i2s0.rx_pcr_clock(self.periph.pcr.read(0x78), self.periph.pcr.read(0x7c));
@@ -1095,7 +1097,7 @@ mod parlio_dma_tests {
         bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
         arm(&mut bus, desc, buf);
         bus.tick(24); // 8 APB ticks (32 MHz APB, /3) -> 4 conversions in order
-        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // H2 type2: 4-bit channel [15:12]
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // H2 type2: data12, reserved12, 4-bit channel [16:13] (adc_types.h:236-238)
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
         }

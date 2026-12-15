@@ -106,6 +106,9 @@ pub struct SarAdc {
     /// ESP32-C61 channel table (4 channels: ADC1 ch0..3 = GPIO1/3/4/5); layout/calibration
     /// stay the C6 ones (`c6` is also set), only `adc_pin` differs.
     c61: bool,
+    /// ESP32-C5 channel table (6 channels: ADC1 ch0..5 = GPIO1..6); layout/calibration
+    /// stay the C6 ones (`c6` is also set), only `adc_pin` differs.
+    c5: bool,
     ram: RegRam,
     raw: u32,
     // DIGI continuous state; zero work while idle (tick is clock-gated by `digi_on`).
@@ -142,7 +145,7 @@ pub struct SarAdc {
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
-        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, h2: false, c61: false, ram: RegRam::new(), raw: 0,
+        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, h2: false, c61: false, c5: false, ram: RegRam::new(), raw: 0,
                patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, digi_on_cached: false, int_ena_cached: 0, etm_thres_fires: [0; 4], temperature_celsius: None }
     }
     /// The S3 APB SARADC: separate pattern tables and data-status registers per unit and
@@ -156,6 +159,17 @@ impl SarAdc {
     /// channel table (IDF v5.5.4 soc/esp32c61/include/soc/adc_channel.h:8-19: one unit,
     /// channels 0..3 on GPIO1/3/4/5; `SOC_ADC_MAX_CHANNEL_NUM (4)`, soc_caps.h:81).
     pub fn new_c61(cpu_hz: u64) -> Self { Self { c6: true, c61: true, ..Self::new(true, cpu_hz) } }
+    /// The ESP32-H21 APB SARADC: the C6 register layout and calibration with the H2
+    /// channel table (one unit, channels 0..4). The 5-channel count is sourced
+    /// (IDF v5.5.4 soc/esp32h21/include/soc/soc_caps.h:106, `SOC_ADC_CHANNEL_NUM (5)`)
+    /// but the channel->GPIO mapping is **not**: the H21 `adc_channel.h` carries no
+    /// defines, so the H2 table (ADC1 ch0..4 on GPIO1..5) is reused as a clone —
+    /// see `esp32h21/H21-DELTA.md` (Deferred ADC row), not H21 silicon truth.
+    pub fn new_h21(cpu_hz: u64) -> Self { Self { c6: true, h2: true, ..Self::new(true, cpu_hz) } }
+    /// The ESP32-C5 APB SARADC: the C6 register layout and calibration with the C5
+    /// channel table (IDF v5.5.4 soc/esp32c5/include/soc/adc_channel.h:9-25: one unit,
+    /// channels 0..5 on GPIO1..6 -- NOT the C6 pin=ch table).
+    pub fn new_c5(cpu_hz: u64) -> Self { Self { c6: true, c5: true, ..Self::new(true, cpu_hz) } }
     /// Host temperature input in C (APB_SARADC TSENS seam, C3/C6/C5/H2): non-finite
     /// refused, finite clamps to -40..=125 C, mirroring classic/S3/S31. The S3
     /// instance refuses (its TSENS is the SENS block in RTC_CNTL, +0x850 there).
@@ -213,6 +227,10 @@ impl SarAdc {
         if self.c61 {
             // C61: ADC1 ch0..3 = GPIO1/3/4/5 (adc_channel.h:8-19); unit 1 and ch4+ do not exist.
             return match (unit, ch) { (0, 0) => Some(1), (0, 1) => Some(3), (0, 2) => Some(4), (0, 3) => Some(5), _ => None };
+        }
+        if self.c5 {
+            // C5: ADC1 ch0..5 = GPIO1..6 (adc_channel.h:9-25); unit 1 and ch6+ do not exist.
+            return match (unit, ch) { (0, 0..=5) => Some((ch + 1) as u8), _ => None };
         }
         if self.s3 {
             return match (unit, ch) { (0, 0..=9) => Some((ch + 1) as u8), (1, 0..=9) => Some((ch + 11) as u8), _ => None };
@@ -323,22 +341,24 @@ impl SarAdc {
     }
     /// One conversion of (unit, atten, ch): convert through the same analog seam as
     /// one-shot, pack type2 into the unit's data-status register and the FIFO, then
-    /// the EOF_NUM / MAX_MEAS_NUM bookkeeping. The type2 channel field position is
-    /// per-layout (IDF v5.5.4 hal adc_types.h adc_digi_output_data_t): C3/C2 put a
-    /// 3-bit channel at [15:13] (reserved bit 12) plus unit at bit 16; S3/P4 put a
-    /// 4-bit channel at [15:12] plus unit at bit 16; C6/H2/C5 put a 4-bit channel
-    /// at [15:12] with NO unit field (single ADC). Packing ch<<13 everywhere made
-    /// IDF's parser read channel 2*ch on S3 (ch2 -> 4, and with the pattern's
-    /// unit2 offset, garbage) while the data bits stayed right.
+    /// the EOF_NUM / MAX_MEAS_NUM bookkeeping. The type2 layout (IDF v5.5.4
+    /// components/esp_hal_ana_conv/include/hal/adc_types.h adc_digi_output_data_t):
+    /// every branch has data[11:0] plus a reserved bit 12; C3/C2 then put a 3-bit
+    /// channel at [15:13] plus unit at bit 16 (:188-206); S3/P4 put a 4-bit channel
+    /// at [16:13] plus unit at bit 17 (:208-226); C6/H2/C5/C61/H4 put a 4-bit
+    /// channel at [16:13] with NO unit field (:228-245). Packing ch<<12 (a later
+    /// IDF header's layout) made the 5.5.4 parser read channel ch>>1 -- ch1
+    /// parsed as channel 0, so guest loops filtering on their channel never
+    /// printed (S3/C5 FE silence, raw bits unaffected).
     fn digi_emit(&mut self, unit: u32, atten: u32, ch: u32) {
         let cal = self.calibration(unit);
         let raw = self.adc_pin(unit, ch).map_or(0, |pin| {
             self.analog.convert(pin, self.now_cycles, |v| voltage_code(v, atten, cal))
         }) & 0xfff;
         let packed = if self.s3 {
-            raw | (ch << 12) | (unit << 16)
+            raw | (ch << 13) | (unit << 17)
         } else if self.c6 {
-            raw | (ch << 12)
+            raw | (ch << 13)
         } else {
             raw | (ch << 13) | (unit << 16)
         };
@@ -411,8 +431,23 @@ impl Device for SarAdc {
             self.ram.write(off, value);
             if value & !old & (1 << 29) != 0 {
                 let channel = (value >> 25) & 15;
+                // adc_oneshot_ll_disable_channel (hal/esp32h2 adc_ll.h:800-803, same
+                // encoding on C3/C6) selects ((unit<<3)|0xF) — for ADC1 the field
+                // reads 0xF: no external channel, internal-GND calibration input.
+                // adc_hal_common.c cal_setup:99-113 enables ADC1 on that input and
+                // read_cal_channel:115-129 polls ADC1_DONE for the conversion;
+                // silicon completes it. Decoding 0xF as unit1/ch7 dropped the
+                // conversion (no DONE), hanging the adc_hw_calibration
+                // constructor (esp_adc/adc_common.c:62-83) before setup() on
+                // chips whose eFuse calib version reads invalid (H2: blk_ver<2,
+                // efuse/esp32h2/esp_efuse_rtc_calib.c:20-29). Complete it as a
+                // raw-0 conversion on ADC1 (internal ground): the self-cal
+                // binary search (adc_hal_common.c:141-185) then converges.
                 let unit = channel >> 3;
-                if let Some(pin) = self.adc_pin(unit, channel & 7).filter(|_| value & (1 << (31 - unit)) != 0) {
+                if channel == 0xF && value & (1 << 31) != 0 {
+                    self.ram.write(self.data_off(0), 0);
+                    self.raw |= 1 << 31;
+                } else if let Some(pin) = self.adc_pin(unit, channel & 7).filter(|_| value & (1 << (31 - unit)) != 0) {
                     let calibration = self.calibration(unit);
                     let raw = self.analog.convert(pin, self.now_cycles, |v| {
                         voltage_code(v, (value >> 23) & 3, calibration)
@@ -581,13 +616,13 @@ mod digi_tests {
         assert_eq!(a.read(0x40), 0x800, "ADC1_DATA_STATUS at S3 0x40");
         assert!(!a.digi_conv_done());
         a.tick(2);
-        assert_eq!(a.read(0x40), 0x400 | (1 << 12), "ch1 packs into the 4-bit type2 channel field at [15:12]");
+        assert_eq!(a.read(0x40), 0x400 | (1 << 13), "ch1 packs into the 4-bit type2 channel field at [16:13]");
         assert!(a.digi_conv_done(), "EOF_NUM=2 reached");
         assert_ne!(a.read(0x60) & (1 << 31), 0, "INT_RAW at S3 0x60");
         assert_ne!(a.read(0x64) & (1 << 31), 0, "INT_ST at S3 0x64 masked by INT_ENA 0x5c");
         assert_eq!(a.irq_sources(), 1, "the mounted source asserts");
         assert_eq!(a.digi_next(), Some(0x800));
-        assert_eq!(a.digi_next(), Some(0x400 | (1 << 12)));
+        assert_eq!(a.digi_next(), Some(0x400 | (1 << 13)));
         assert_eq!(a.digi_next(), None);
         a.write(0x68, 1 << 31); // INT_CLR at S3 0x68
         assert!(!a.digi_conv_done());
@@ -610,17 +645,16 @@ mod digi_tests {
         assert_eq!(a.read(0x40), 0x800, "ADC1 first");
         assert_eq!(a.read(0x78), 0, "ADC2 untouched");
         a.tick(2);
-        assert_eq!(a.read(0x78), 0x600 | (1 << 16), "ADC2 second, unit bit set, at S3 0x78");
+        assert_eq!(a.read(0x78), 0x600 | (1 << 17), "ADC2 second, unit bit17 set, at S3 0x78");
         a.tick(2);
         assert_eq!(a.digi_next(), Some(0x800));
-        assert_eq!(a.digi_next(), Some(0x600 | (1 << 16)));
+        assert_eq!(a.digi_next(), Some(0x600 | (1 << 17)));
         assert_eq!(a.digi_next(), Some(0x800), "the turn comes back to ADC1");
     }
     /// Guest-sequence produce->parse per IDF adc_continuous_parse_data
-    /// (adc_types.h type2): pattern ch2 with ~2048 counts must parse back
-    /// as channel 2 / raw 2048 on S3 (4-bit channel [15:12], unit bit16)
-    /// and C6 (4-bit channel, no unit field). The browser diag read
-    /// S3 ch=10 raw=0 through the old ch<<13 packing.
+    /// (adc_types.h type2, IDF v5.5.4): pattern ch2 with ~2048 counts must
+    /// parse back as channel 2 / raw 2048 on S3 (channel [16:13], unit
+    /// bit17), C6 and C5 (channel [16:13], no unit field).
     #[test]
     fn digi_words_parse_back_as_channel2_raw2048_on_s3_and_c6() {
         // S3: ADC1 ch2 = GPIO3; item = atten3 | ch2<<2 = 0xB at bits [23:18].
@@ -633,8 +667,8 @@ mod digi_tests {
         s.tick(1);
         let w = s.digi_next().expect("one S3 conversion");
         assert_eq!(w & 0xfff, 0x800, "S3 raw2048");
-        assert_eq!((w >> 12) & 0xf, 2, "S3 channel field [15:12] parses as 2");
-        assert_eq!((w >> 16) & 1, 0, "S3 unit ADC1");
+        assert_eq!((w >> 13) & 0xf, 2, "S3 channel field [16:13] parses as 2");
+        assert_eq!((w >> 17) & 1, 0, "S3 unit ADC1 (bit17)");
         // C6: single ADC, ch2 = GPIO2; item = atten3 | ch2<<2 | unit0<<5 = 0xB.
         let mut c = SarAdc::new(true, 160_000_000);
         c.analog.set_raw(2, 0x800);
@@ -645,8 +679,19 @@ mod digi_tests {
         c.tick(1);
         let w = c.digi_next().expect("one C6 conversion");
         assert_eq!(w & 0xfff, 0x800, "C6 raw2048");
-        assert_eq!((w >> 12) & 0xf, 2, "C6 channel field [15:12] parses as 2");
-        assert_eq!((w >> 16) & 1, 0, "C6 has no unit field (bit16 stays 0)");
+        assert_eq!((w >> 13) & 0xf, 2, "C6 channel field [16:13] parses as 2 (adc_types.h:228,236-238)");
+        assert_eq!((w >> 16) & 1, 0, "C6 has no unit field (bit16 reserved, stays 0)");
+        // C5: ADC1 ch2 = GPIO3 (adc_channel.h:15-16); same [16:13] packing.
+        let mut c5 = SarAdc::new_c5(240_000_000);
+        c5.analog.set_raw(3, 0x800);
+        c5.write(0x18, 0xB << 18);
+        c5.write(0x00, 0);
+        c5.write(0x50, (1 << 31) | 1);
+        c5.write(0x04, (1 << 24) | (1 << 12));
+        c5.tick(1);
+        let w = c5.digi_next().expect("one C5 conversion");
+        assert_eq!(w & 0xfff, 0x800, "C5 raw2048 from GPIO3");
+        assert_eq!((w >> 13) & 0xf, 2, "C5 channel field [16:13] parses as 2");
     }
     /// APB_TSENS_CTRL (+0x58) host seam: unset reads register RAM verbatim; set,
     /// TSENS_OUT [7:0] is the IDF conversion inverted at DAC offset 0

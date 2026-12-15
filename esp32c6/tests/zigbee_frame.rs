@@ -73,3 +73,32 @@ fn zigbee_nwk_frame_arrives_in_the_guest_rx_buffer() {
         assert_eq!(bus.read8(SRAM + 0x1_0000 + 1 + i as u32).unwrap(), *b, "RX buffer byte {i}");
     }
 }
+
+/// PSDU byte 13 specifically (guest RX buffer offset 1 + 13): a sentinel
+/// distinct from its neighbours, from the length byte, and from the RSSI/LQI
+/// trailer, through the `radio154_receive` path the wasm host bridge uses
+/// (`started_ago = Some(0)`, landed by the tick like a frame heard now).
+/// `finish_rx` lays the buffer out as [length incl. FCS][PSDU][RSSI][LQI]
+/// (radio.rs), so byte 13 must arrive byte-for-byte, not shifted or replaced.
+#[test]
+fn rx_psdu_byte_13_arrives_uncorrupted() {
+    let mut bus = esp32c6::bus::SocBus::new(4 << 20, [0; 6]);
+    bus.write32(RADIO + 0x04, CONF_AUTO_ACK_TX | CONF_AUTO_ACK_RX | CONF_AUTO_ENHACK | 1 << 28).unwrap();
+    bus.write32(RADIO + 0x08, 0x0002).unwrap();
+    bus.write32(RADIO + 0x0c, 0xabcd).unwrap();
+    bus.write32(RADIO + 0xe0, SRAM + 0x1_0000).unwrap(); // DMA_RX_ADDR
+    on_channel_15(&mut bus);
+    bus.write32(RADIO, CMD_RX_START).unwrap();
+
+    let mut frame = zigbee_nwk_frame();
+    frame[13] = 0x5a; // neighbours are 0x00 and 0x00; length+2 is 35, RSSI -60, LQI 200
+    assert!(bus.radio154_receive(&frame, -60, 200));
+    bus_rounds_until(&mut bus, |b| b.periph.radio.events & EVENT_RX_DONE != 0);
+    assert_eq!(bus.read8(SRAM + 0x1_0000).unwrap(), (frame.len() + 2) as u8);
+    assert_eq!(bus.read8(SRAM + 0x1_0000 + 1 + 13).unwrap(), 0x5a, "PSDU byte 13 in the guest RX buffer");
+    for (i, b) in frame.iter().enumerate() {
+        assert_eq!(bus.read8(SRAM + 0x1_0000 + 1 + i as u32).unwrap(), *b, "RX buffer byte {i}");
+    }
+    assert_eq!(bus.read8(SRAM + 0x1_0000 + 1 + frame.len() as u32).unwrap(), (-60i8) as u8, "RSSI trails the frame");
+    assert_eq!(bus.read8(SRAM + 0x1_0000 + 2 + frame.len() as u32).unwrap(), 200, "LQI trails the RSSI");
+}

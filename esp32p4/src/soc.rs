@@ -211,6 +211,11 @@ impl esp_soc::SocBus for SocBus {
     /// registers behind regi2c kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
         self.sleep_mode = 0;
+        // The LP core is held in reset by a chip reset (LP RAM keeps its contents;
+        // HP firmware reloads and re-runs it on every boot, as on the C5).
+        self.lp_cpu = None;
+        self.lp_asleep = false;
+        self.lp_acc = 0;
         let cause = self.periph.lp.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac, self.wafer));
         let p = &mut self.periph;
@@ -249,7 +254,7 @@ impl esp_soc::SocBus for SocBus {
         p.psram1.psram_mr = old.psram1.psram_mr;      // the PSRAM keeps its mode registers
         p.gpio.g.strap = old.gpio.g.strap;
         p.gpio.g.restore_external(&old.gpio.g);         // the board still drives its inputs
-        p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
+        p.i2s0.take_capture(&mut old.i2s0); p.i2s1.take_capture(&mut old.i2s1); p.i2s2.take_capture(&mut old.i2s2);   // keep the captured audio continuous
         // The card in the socket keeps its power and its state; IDF's init resets it with CMD0.
         p.sdmmc.devices = old.sdmmc.devices;
         p.sdmmc.stats = old.sdmmc.stats;
@@ -337,9 +342,10 @@ impl esp_soc::SocBus for SocBus {
     }
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
-    fn audio(&self) -> (&[i16], u32) { (&self.periph.i2s1.pcm, self.periph.i2s1.sample_rate) }
-    fn audio_frames(&self) -> u64 { self.periph.i2s1.frames_out }
-    fn keep_audio(&mut self) { self.periph.i2s1.keep_pcm = true; }
+    fn audio(&self) -> (&[i16], u32) { let i = self.audio_i2s(); (&i.pcm, i.sample_rate) }
+    fn audio_frames(&self) -> u64 { self.audio_i2s().frames_out }
+    fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; self.periph.i2s1.keep_pcm = true; self.periph.i2s2.keep_pcm = true; }
+    fn i2s_input(&mut self, port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { match port { 0 => Some(self.periph.i2s0.rx_input()), 1 => Some(self.periph.i2s1.rx_input()), 2 => Some(self.periph.i2s2.rx_input()), _ => None } }
     /// `line` is the CPU interrupt line, CLIC ID - 16.
     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches

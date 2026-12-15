@@ -143,15 +143,15 @@ fn board_reset_deadlines_interrupts_and_output_enable() {
     b.attach_board_devices();
     route(b, 6, 7);
     assert_eq!(read_i2c(b), (true, 0xa5));
-    b.periph.intmtx.map[esp32c61::periph::src::I2C_EXT0] = 4;
-    b.periph.intc.lines.enable = 1 << 4;
-    b.periph.intc.lines.pri[4] = 1;
+    b.periph.intmtx.map[esp32c61::periph::src::I2C_EXT0] = 20; // CLIC ID 20 (line 4 + 16)
+    // CLIC ID 20: priority 1 and IE (clic_reg.h:74-110,160-166).
+    b.periph.clic.write(0x1000 + 20 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
     b.write32(0x6000_4028, 1 << 7).unwrap();
     b.refresh_irq();
-    assert_eq!(b.periph.intc.lines.pending(), Some(4));
+    assert_eq!(b.periph.clic.candidate().map(|(id, _)| id), Some(20));
     b.write32(0x6000_4024, u32::MAX).unwrap();
     b.refresh_irq();
-    assert_eq!(b.periph.intc.lines.pending(), None);
+    assert_eq!(b.periph.clic.candidate(), None);
     b.reboot([0; 6]);
     assert!(!read_i2c(b).0);
     route(b, 6, 7);
@@ -167,9 +167,8 @@ fn board_reset_deadlines_interrupts_and_output_enable() {
     b.tick(16000);
     b.write32(0x6009_100c, 16).unwrap();
     b.write32(0x6009_10d4 + 4 * 5, 3 << 7 | 1 << 13).unwrap();
-    b.periph.intmtx.map[esp32c61::periph::src::GPIO] = 3;
-    b.periph.intc.lines.enable = 1 << 3;
-    b.periph.intc.lines.pri[3] = 1;
+    b.periph.intmtx.map[esp32c61::periph::src::GPIO] = 19; // CLIC ID 19 (line 3 + 16)
+    b.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf); // CLIC ID 19, priority 1, IE
     b.irq_dirty = false;
     assert!(b.next_deadline().unwrap() <= 32000);
     b.tick(31999);
@@ -178,7 +177,7 @@ fn board_reset_deadlines_interrupts_and_output_enable() {
     assert_ne!(b.gpio_input() & 32, 0);
     assert!(b.irq_dirty);
     b.refresh_irq();
-    assert_eq!(b.periph.intc.lines.pending(), Some(3));
+    assert_eq!(b.periph.clic.candidate().map(|(id, _)| id), Some(19));
     b.write32(0x6009_107c, 32).unwrap();
     b.tick(160000);
     assert_eq!(b.gpio_input() & 32, 0);
@@ -211,18 +210,18 @@ fn c61_route_rejects_inversion_invalid_pins_and_disabled_output() {
 }
 
 #[test]
-#[ignore = "set ESP32SIM_TRANSPORT_BUILD to the PlatformIO build directory; needs esp32c61_rev0_rom.elf (ESP32SIM_ROM_DIR or ESP-IDF)"]
+#[ignore = "set ESP32SIM_TRANSPORT_BUILD to the PlatformIO build directory; needs esp32c61_rev100_rom.elf (ESP32SIM_ROM_DIR or ESP-IDF)"]
 fn external_c61_arduino_pin_transport() {
     let build = std::path::PathBuf::from(std::env::var_os("ESP32SIM_TRANSPORT_BUILD")
         .expect("ESP32SIM_TRANSPORT_BUILD must name the PlatformIO build directory containing firmware.factory.bin"));
-    let rom = esp_soc::rom::require("esp32c61_rev0_rom.elf");
+    let rom = esp_soc::rom::require("esp32c61_rev100_rom.elf");
     let state = Arc::new(Mutex::new(State::default()));
     let mut m = esp32c61::machine([2, 0, 0, 0, 0, 1], 4 << 20);
     m.bus.board = Box::new(Board(state.clone()));
     m.bus.attach_board_devices();
     m.console.capture = true;
     m.console.mask = 2;
-    m.load_rom(&std::fs::read(rom).expect("readable esp32c61_rev0_rom.elf")).unwrap();
+    m.load_rom(&std::fs::read(rom).expect("readable esp32c61_rev100_rom.elf")).unwrap();
     m.write_flash(
         0,
         &std::fs::read(build.join("firmware.factory.bin"))

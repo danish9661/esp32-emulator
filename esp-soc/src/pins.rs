@@ -37,6 +37,20 @@ impl ChipPins {
     /// 256, the OUT_SEL reset default. GPIO0's pad is at IO_MUX +0x0
     /// (io_mux_reg.h:122, PERIPHS_IO_MUX_XTAL_32K_P_U), so mux_base 0.
     pub const C61: Self = Self { valid: (1 << 30) - 1, input_select: 0x100, output_mask: 0x3ff, mux_base: 0 };
+    /// ESP32-H21 (IDF v5.5.4): 26 pins (`SOC_GPIO_PIN_COUNT` 26, `SOC_GPIO_IN_RANGE_MAX` 25 —
+    /// soc/esp32h21/include/soc/soc_caps.h:195,214); `input_select` is `GPIO_SIGn_IN_SEL`
+    /// bit 7 (FUNCn_IN_SEL bits[5:0], IN_INV_SEL bit 6 — register/soc/gpio_reg.h:1716-1734);
+    /// `output_mask` covers OUT_SEL bits[8:0] plus OUT_INV_SEL bit 9 (gpio_reg.h:4173-4182),
+    /// so the software signal is 256, the OUT_SEL reset default (:4173) — the C5 electricals
+    /// at the H21 pin count and input bit. GPIO0's pad is at IO_MUX +0x0 (io_mux_reg.h:157),
+    /// so mux_base 0.
+    pub const H21: Self = Self { valid: (1 << 26) - 1, input_select: 0x80, output_mask: 0x3ff, mux_base: 0 };
+    /// ESP32-H4 (IDF v5.5.4): 40 pins (`SOC_GPIO_PIN_COUNT` 40, `SOC_GPIO_IN_RANGE_MAX` 39 —
+    /// soc/esp32h4/include/soc/soc_caps.h:198,216); `input_select` is `GPIO_SIGn_IN_SEL`
+    /// bit 8 (gpio_reg.h:3687, the C5 matrix layout); `output_mask` covers OUT_SEL bits 8:0
+    /// plus OUT_INV_SEL bit 9 (gpio_reg.h:8025: OUT_SEL [8:0] default 256), so the software
+    /// signal is 256 as on the C5. GPIO0's pad is at IO_MUX +0x0 (io_mux_reg.h:192), mux_base 0.
+    pub const H4: Self = Self { valid: (1u64 << 40) - 1, input_select: 0x100, output_mask: 0x3ff, mux_base: 0 };
     pub const S3: Self = Self { valid: ((1u64 << 49) - 1) & !(15 << 22), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };
     /// Classic ESP32 routes read the linear, S3-numbered pad copy kept by its GPIO adapter.
     pub const ESP32: Self = Self { valid: ((1u64 << 40) - 1) & !((1 << 20) | (1 << 24) | (15 << 28)), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };
@@ -177,6 +191,30 @@ mod tests {
         let routes = ChipPins::H2.routes(&gpio, &mux);
         assert!(routes.valid_pin(27), "GPIO27 is the last pin (SOC_GPIO_IN_RANGE_MAX 27, soc_caps.h:233)");
         assert!(!routes.valid_pin(28) && !routes.valid_pin(30), "C6/clone pins 28-30 do not exist on the H2");
+    }
+
+    #[test]
+    fn h21_entry_matches_the_header_widths() {
+        assert_eq!(ChipPins::H21.valid, (1 << 26) - 1, "SOC_GPIO_PIN_COUNT 26 (soc_caps.h:195)");
+        assert_eq!(ChipPins::H21.input_select, 0x80, "SIGn_IN_SEL bit 7 (gpio_reg.h:1734)");
+        assert_eq!(ChipPins::H21.output_mask, 0x3ff, "OUT_SEL 8:0 + OUT_INV 9 (gpio_reg.h:4173,4182)");
+        assert_eq!(ChipPins::H21.mux_base, 0, "GPIO0 pad at IO_MUX +0x0 (io_mux_reg.h:157)");
+        let (gpio, mux) = (Gpio::new(), RegRam::new());
+        let routes = ChipPins::H21.routes(&gpio, &mux);
+        assert!(routes.valid_pin(25), "GPIO25 is the last pin (SOC_GPIO_IN_RANGE_MAX 25, soc_caps.h:214)");
+        assert!(!routes.valid_pin(26) && !routes.valid_pin(27), "H2/clone pins 26-27 do not exist on the H21");
+    }
+
+    #[test]
+    fn h4_entry_matches_the_header_widths() {
+        assert_eq!(ChipPins::H4.valid, (1u64 << 40) - 1, "SOC_GPIO_PIN_COUNT 40 (soc_caps.h:198,213)");
+        assert_eq!(ChipPins::H4.input_select, 0x100, "SIGn_IN_SEL bit 8 (gpio_reg.h:3687)");
+        assert_eq!(ChipPins::H4.output_mask, 0x3ff, "OUT_SEL 8:0 + OUT_INV 9 (gpio_reg.h:8025)");
+        assert_eq!(ChipPins::H4.mux_base, 0, "GPIO0 pad at IO_MUX +0x0 (io_mux_reg.h:192)");
+        let (gpio, mux) = (Gpio::new(), RegRam::new());
+        let routes = ChipPins::H4.routes(&gpio, &mux);
+        assert!(routes.valid_pin(39), "GPIO39 is the last pin (SOC_GPIO_IN_RANGE_MAX 39, soc_caps.h:216)");
+        assert!(!routes.valid_pin(40), "GPIO40 does not exist on the H4");
     }
 
     #[test]

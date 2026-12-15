@@ -117,6 +117,14 @@ use 468, 466 and 6: CASET 6..473, RASET 0..465. The framebuffer stride is 468,
 not the round glass's 466-pixel diameter. RAMWR starts at the window origin;
 RAMWRC and split pixel transfers continue the same row-major RGB565 stream.
 
+A command header is `02|32 00 command 00`: the instruction, then a 24-bit address
+with the command in its middle byte. Parameters and pixels follow in the header's
+transfer (Arduino_GFX) or in later transfers without one (esp_lcd, and the
+2048-byte transfers Arduino_GFX continues a pixel run with). The model is not told
+where a chip-select starts, so that shape is all that separates a header from what
+follows it. A pixel transfer that begins with exactly those four bytes is still read
+as a header: `0x0200` then `0x0100`, two dark greens, is a software reset.
+
 The model retains STE (`0x44`, two-byte big-endian row), TE on (`0x35`) and TE off
 (`0x34`). A board can opt into `with_scan(Co5300Scan { lines, period, pulse_width,
 pin })` and delegate its `advance_to`, `next_deadline`, `take_edges` and
@@ -133,8 +141,28 @@ is followed by a falling edge `pulse_width` cycles later. Changing STE during a
 high pulse preserves that falling deadline; crossings while already high do not
 extend the pulse. TE off immediately drives a high signal low and cancels future
 edges. Reset clears RAM and command state, disables TE and retains the board's
-geometry, scan parameters and absolute phase. Sleep, display power, analog rails,
-porches and progressive scanout are not modeled.
+geometry, scan parameters and absolute phase.
+
+The model keeps sleep (`0x10`/`0x11`), display on/off (`0x28`/`0x29`) and the
+brightness value (`0x51`, 0 to 255), from commands on the user page (`0xFE` with a
+high nibble of 0). After a reset (`0x01`, the reset pin, a board's power gate) the
+panel is asleep, the display is off and brightness is 0, as CO5300 Datasheet V0.01
+(Chipone, 24 Jul 2023) gives them: SLPIN §7.5.11, DISPOFF §7.5.19, WRDISBV §7.5.38 and
+the page register `0xFE` §7.5.61. While the display is off or the panel asleep,
+`display()` is black, and so are `--tft-png` and the page: DISPOFF inserts a blank
+page and Sleep In stops panel scanning. Frame memory keeps the last picture written
+and takes writes in any state; `--gram-png` shows it where a board exposes frame
+memory. Brightness is reported, not drawn. The page gets a new picture only when the firmware
+draws, as for the other panels, so after `0x28` or `0x10` alone it keeps the last one
+until the next drawing. `mosaico` and a `custom` board's
+`co5300` print the state; `waveshare-amoled18-v2` and `stopwatch` keep it and do not
+print it. Not modeled: brightness control enable and dimming (`0x53`), high brightness
+mode (`0x63`, `0x66`), sunlight enhancement (`0x58`), inversion, all pixels off/on,
+idle and partial modes, deep standby (`0x4F`: the panel reads as asleep and keeps
+taking commands, where the chip needs a reset pulse), every read, the 120 ms settling
+times, analog rails, porches and progressive scanout. Window, memory-write and tear
+commands are decoded on any page. The header limit above holds here too: a pixel
+transfer that begins `02 00 28 00` turns the display off.
 
 The directed tests choose 500 lines, a 15,000-cycle period and a 120-cycle pulse.
 Treating a test cycle as one microsecond, alternating STE 0 and 320 gives gaps of
@@ -398,6 +426,8 @@ Models, and where they answer:
 | `cardkb2` | I2C 0x5F | keyboard FIFO; host input wiring is not yet exposed by the CLI |
 | `tcs34725` | I2C 0x29 | RGBC counts, integration time and gain |
 | `pn532` | I2C 0x24 | NFC reader with a default MIFARE Classic tag, UID DE AD BE EF; the simulator accepts any configured address, although hardware uses 0x24 (UM0701-02 Rev. 02 §6.2.4) |
+| `pcf8523` | I2C 0x68 | RTC; starts at 2000-01-01 with oscillator-stop flag set, advances in emulated time; firmware can set the clock |
+| `pcf85063` | I2C 0x51 | RTC (PCF85063A); same power-on state, STOP and software reset, state shared across chip resets; `--rtc-epoch` starts it set |
 | `vl6180x` | I2C 0x29 by default; any configured address, and the guest can move it through I2C_SLAVE__DEVICE_ADDRESS (0x212) | single-shot proximity and ambient light |
 | `max30102` | I2C 0x57 | red/IR optical FIFO, sample rate and LED amplitude; SparkFun's default three-LED setup assumes a MAX30105, so select two LEDs for MAX30102 |
 | `htu21d`, `sht21`, `si7021` | I2C 0x40 | temperature and humidity, CRC-checked frame |
@@ -410,7 +440,7 @@ Models, and where they answer:
 | `st7735` / `ili9341` | three output pins + D/C | 160×80 / 240×320 panel |
 | `ili9486` / `ili9488` | three output pins + D/C | 320×480 panel; SPI uses three-byte RGB666 even if COLMOD 0x55 is requested (ILI9486_SPEC_V001 §7.7.2; ILI9488_IDT_V100_20121128 §4.7.2.2); SPI-to-16-bit front ends are not modelled |
 | `nt7534` | three output pins + RS | 128×64 monochrome LCD; the glass shows GDDRAM columns 1..128 |
-| `co5300` | GP-SPI host | QSPI panel with its geometry |
+| `co5300` | GP-SPI host | QSPI panel with its geometry; the report prints sleep, display on/off and brightness |
 
 Two rules the CLI enforces, because the board has one slot for each: no two devices may share a
 (bus, address), and no second panel of a kind (a second `st7735`, `ili9341`, `ili9486`, `ili9488`, `nt7534`, `sh1106` or

@@ -8,9 +8,10 @@ const RECV_PKT: u32 = 1 << 2;
 
 fn queued_packet() -> esp32c61::Machine {
     let mut m = esp32c61::machine([0; 6], 1024);
-    m.bus.periph.intmtx.map[src::USB_SERIAL_JTAG] = 3;
-    m.bus.periph.intc.lines.enable = 1 << 3;
-    m.bus.periph.intc.lines.pri[3] = 1;
+    m.bus.periph.intmtx.map[src::USB_SERIAL_JTAG] = 19; // CLIC ID 19 (line 3 + 16)
+    // CLIC ID 19: CTL priority 1 (byte bits 7:5) and IE
+    // (IDF v5.5.4 soc/esp32c61/register/soc/clic_reg.h:74-110,160-166).
+    m.bus.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
     // IDF v5.5.4 components/soc/esp32c61/register/soc/usb_serial_jtag_reg.h:
     // EP1, INT_ENA/CLR and SERIAL_OUT_RECV_PKT (bit 2).
     m.bus.write32(FIFO + 0x10, RECV_PKT).unwrap();
@@ -20,7 +21,7 @@ fn queued_packet() -> esp32c61::Machine {
     m.bus.write32(FIFO + 0x14, RECV_PKT).unwrap();
     m.sync_irq();
     assert!(!m.bus.irq_dirty);
-    assert_eq!(m.bus.periph.intc.lines.pending(), None);
+    assert_eq!(m.bus.periph.clic.candidate(), None);
     m
 }
 
@@ -40,7 +41,7 @@ fn next_usb_packet_irq_is_presented_after_guest_fifo_read() {
     m.run(256);
     assert!(m.bus.periph.usb.irq(), "final byte must present packet two");
     assert_eq!(m.cores[0].x[5], 0x41, "guest must execute the FIFO load");
-    assert_eq!(m.cores[0].mcause, 0x8000_0003, "packet two must reach the CPU");
+    assert_eq!(m.cores[0].mcause, 0x8000_0013, "packet two must reach the CPU as CLIC ID 19 (line 3 + 16)");
     assert!(m.cores[0].x[8] > 0, "interrupt handler must run");
 }
 
@@ -59,7 +60,7 @@ fn fifo_read_widths_preserve_invalidation_until_sync() {
         m.bus.tick(1);
         assert!(m.bus.irq_dirty);
         m.sync_irq();
-        assert_eq!(m.bus.periph.intc.lines.pending(), Some(3));
+        assert_eq!(m.bus.periph.clic.candidate().map(|(id, _)| id), Some(19));
         assert!(!m.bus.irq_dirty);
     }
 }
@@ -68,7 +69,7 @@ fn fifo_read_widths_preserve_invalidation_until_sync() {
 fn unrelated_reads_do_not_invalidate_a_clean_irq_gate() {
     let mut m = esp32c61::machine([0; 6], 1024);
     m.sync_irq();
-    for addr in [FIFO + 4, FIFO + 8, FIFO + 12, 0x6000_001c, 0x6000_a040, 0x2000_1094, 0x6009_103c] {
+    for addr in [FIFO + 4, FIFO + 8, FIFO + 12, 0x6000_001c, 0x6000_a040, 0x2080_1050, 0x6009_1064] { // last: GPIO_IN at the C61 offset (+0x64, gpio_reg.h:173)
         m.bus.read32(addr).unwrap();
         assert!(!m.bus.irq_dirty, "unrelated read {addr:#x}");
     }

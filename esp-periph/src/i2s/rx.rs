@@ -100,8 +100,18 @@ impl I2s {
         };
         Self::clock_rate(self.ram.read(0x30), self.ram.read(0x38), conf1, frame_bits)
     }
-    /// C6's RX clock lives in PCR instead of the I2S block.
+    /// C6's RX clock lives in PCR instead of the I2S block. On a v2-layout instance
+    /// (C5/H2, `new_v2_pcr`) the same PCR words — DIV_NUM [19:12], SEL [21:20], EN [22]
+    /// in CONF, z/y/x/yn1 in DIV_CONF (IDF v5.5.4 soc/esp32c5 pcr_reg.h:912-950, the
+    /// esp32h2 twin at :865-897) — are repacked into the v2 CTRL0/DIV_CTRL0 words
+    /// `v2_rate` decodes (EN 0, SEL [2:1], DIV_N [10:3]; x and z swap fields).
     pub fn rx_pcr_clock(&mut self, conf: u32, div: u32) {
+        if self.v2 {
+            let ctrl0 = ((conf >> 22) & 1) | (((conf >> 20) & 3) << 1) | (((conf >> 12) & 0xff) << 3);
+            let div = ((div >> 18) & 0x1ff) | (div & (0x1ff << 9)) | ((div & 0x1ff) << 18) | (div & (1 << 27));
+            self.set_v2_rx_clock(ctrl0, div);
+            return;
+        }
         self.ram.write(
             0x30,
             ((conf >> 12) & 0xff) | (((conf >> 20) & 3) << 27) | (((conf >> 22) & 1) << 26),

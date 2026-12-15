@@ -10,9 +10,9 @@ fn alarm(bus: &mut SocBus) {
     s.target[0] = 10;
     s.armed[0] = true;
     s.int_ena = 1;
-    bus.periph.intmtx.map[src::SYSTIMER_T0] = 3;
-    bus.periph.intc.lines.enable = 1 << 3;
-    bus.periph.intc.lines.pri[3] = 1;
+    bus.periph.intmtx.map[src::SYSTIMER_T0] = 19; // CLIC ID 19 (line 3 + 16)
+    // CLIC ID 19: priority 1 and IE (clic_reg.h:74-110,160-166).
+    bus.periph.clic.write(0x1000 + 19 * 4, (1 << 5) << 24 | 1 << 8, 0xf);
 }
 
 #[test]
@@ -33,18 +33,18 @@ fn timer_tick_requests_refresh_at_assertion_not_on_unchanged_level() {
     b.refresh_irq();
     b.irq_dirty = false;
     assert_eq!(b.tick(90), 0);
-    assert_eq!(b.periph.intc.lines.pending(), None);
+    assert_eq!(b.periph.clic.candidate(), None);
     assert_ne!(b.tick(10), 0);
     b.refresh_irq();
     b.irq_dirty = false;
-    assert_eq!(b.periph.intc.lines.pending(), Some(3));
+    assert_eq!(b.periph.clic.candidate().map(|(id, _)| id), Some(19));
     assert_eq!(b.tick(64), 0);
     // An MMIO write still invalidates even with no new clocked source transition.
     b.write32(0x6000_a06c, 1).unwrap();
     assert!(b.irq_dirty);
     b.refresh_irq();
     b.irq_dirty = false;
-    assert_eq!(b.periph.intc.lines.pending(), None);
+    assert_eq!(b.periph.clic.candidate(), None);
     assert_eq!(b.tick(64), 0);
 }
 
@@ -61,7 +61,7 @@ fn sleeping_core_wakes_when_the_timer_source_changes() {
     m.cores[0].waiting = true;
     m.max_cycles = 256;
     m.run(256);
-    assert_eq!(m.cores[0].mcause, 0x8000_0003);
+    assert_eq!(m.cores[0].mcause, 0x8000_0013, "CLIC ID 19 = line 3 + 16");
     assert!(!m.cores[0].waiting);
     assert!(m.cores[0].retired_count > 0);
     assert!(m.cores[0].x[8] > 0);

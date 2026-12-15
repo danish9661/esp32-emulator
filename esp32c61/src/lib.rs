@@ -7,8 +7,10 @@
 //! groups, GPIO, SPI flash controller, SHA/ECC), so their models come from `esp-periph`.
 //! Absent on this silicon (no caps define, base macro, interrupt source or clock section in
 //! IDF v5.5.4): AES/RSA/DS/HMAC, MCPWM, PCNT, RMT, TWAI, PARLIO, UHCI — those devices are
-//! unmounted and their blocks fall to register RAM. The C61 is a CLIC chip; the cloned
-//! PLIC/INTPRI front-end is kept pending a CLIC model (named in `C61-DELTA.md`).
+//! unmounted and their blocks fall to register RAM. The C61 is a CLIC chip
+//! (`SOC_INT_CLIC_SUPPORTED` 1, `SOC_INT_PLIC_SUPPORTED` 0, soc_caps.h:132-133): the
+//! interrupt front-end is the CLIC at 0x2080_0000 + CLINT_M IDs 3/7, ported from the
+//! esp32c5 pattern (see `C61-DELTA.md`).
 pub mod board;
 pub mod bus;
 pub mod net;

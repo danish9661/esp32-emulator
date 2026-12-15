@@ -1054,7 +1054,7 @@ exports, no change to the 15 existing bridge exports or `esp32sim_new`:
 | --- | --- |
 | `esp32sim_bridge_i2c_txn_take(e, ptr, cap) -> bytes` | Whole records only. Each: `u8 bus, u8 addr, u8 flags(bit0 read, bit1 nack, bit2 truncated), u8 reserved, u16le len, u16le seq, u8[len] data, u8 stop(1=STOP, 0=repeated start)`. `data` is guest-written bytes or bytes actually received, address excluded. |
 | `esp32sim_bridge_spi_txn_take(e, host, ptr, cap) -> bytes` | Same header, `bus`=2/3, `addr`=requested MISO length, `data`=MOSI bytes of one controller USR transfer. Per-host streams. |
-| `esp32sim_bridge_i2s_take(e, port, ptr, cap) -> i16 count` | Cumulative captured TX PCM (S3 GDMA path only), i16le; C3/C6 return 0 because their `Soc::audio()` is empty. |
+| `esp32sim_bridge_i2s_take(e, port, ptr, cap) -> i16 count` | Consume-offset captured TX PCM, i16le, from the chip's GDMA OUT I2S TX path where modelled (S3, C3, C6, C5, H2 family; see each crate's `tests/i2s_tx.rs`); chips without that path return 0. |
 
 I2C records are written from `I2cDevice::{start,write,read,stop}` on the host
 device, which the I2C controller invokes at its own RSTART/WRITE/READ/STOP

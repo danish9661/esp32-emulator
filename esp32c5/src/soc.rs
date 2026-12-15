@@ -332,11 +332,12 @@ impl esp_soc::SocBus for SocBus {
         self.periph.adc.analog.set_stream_clock_offset(offset);
     }
     // 6 SARADC channels on the C5 (IDF v5.5.4 soc/esp32c5/include/soc/soc_caps.h:116,
-    // SOC_ADC_CHANNEL_NUM 6; the C6 has 7), so channels/pads 0..=5 only.
-    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { pin <= 5 && self.periph.adc.analog.set_raw(pin, raw) }
+    // SOC_ADC_CHANNEL_NUM 6; the C6 has 7) on GPIO1..6 (adc_channel.h:9-25:
+    // ADC1 ch0..5 = GPIO1..6), so pads 1..=6 only.
+    fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { (1..=6).contains(&pin) && self.periph.adc.analog.set_raw(pin, raw) }
     fn temp_set(&mut self, millidegrees: i32) -> bool { self.periph.adc.set_temperature_celsius(millidegrees as f32 / 1000.0) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
-        (pin <= 5).then(|| self.periph.adc.analog.observation(pin))
+        (1..=6).contains(&pin).then(|| self.periph.adc.analog.observation(pin))
     }
     fn gpio_release_input(&mut self, pin: u8) {
         self.irq_dirty |= esp_soc::gpio::release_and_report(&mut self.periph.gpio, &mut self.gpio_events, self.cycles, pin);

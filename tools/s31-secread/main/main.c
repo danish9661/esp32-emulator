@@ -24,8 +24,10 @@
 #define HAVE_IDF_SECBOOT 1
 #endif
 
-static volatile uint32_t *const EFUSE = (volatile uint32_t *)0x20715000u;
-#define R(off) EFUSE[(off) / 4]
+/* Named EFUSE_REGS: plain EFUSE collides with soc/efuse_periph.h's
+ * extern efuse_dev_t EFUSE (pulled in via esp_secure_boot.h). */
+static volatile uint32_t *const EFUSE_REGS = (volatile uint32_t *)0x20715000u;
+#define R(off) EFUSE_REGS[(off) / 4]
 
 void app_main(void)
 {
@@ -42,10 +44,15 @@ void app_main(void)
            flash_enc, cnt, d2 & 31u);
     printf("SECBOOT_ENABLED=%d SECBOOT_SHA384=%d\n", secboot, secboot_sha384);
 #ifdef HAVE_IDF_FLASH_ENC
-    printf("IDF_FLASHENC_ENABLED=%d\n", esp_flash_encrypt_enabled() ? 1 : 0);
+    /* Verify-first (v6.1 tree): the API is esp_flash_encryption_enabled()
+     * (bootloader_support/include/esp_flash_encrypt.h:42). */
+    printf("IDF_FLASHENC_ENABLED=%d\n", esp_flash_encryption_enabled() ? 1 : 0);
 #endif
 #ifdef HAVE_IDF_SECBOOT
-    printf("IDF_SECBOOT_V2_ENABLED=%d\n", esp_secure_boot_v2_enabled() ? 1 : 0);
+    /* Verify-first: no esp_secure_boot_v2_enabled in v6.1; the unified
+     * esp_secure_boot_enabled() (esp_secure_boot.h:104) reads v1/v2-selected
+     * eFuse. Bare decode above remains authoritative. */
+    printf("IDF_SECBOOT_ENABLED=%d\n", esp_secure_boot_enabled() ? 1 : 0);
 #endif
     printf("SECREAD_DONE\n");
     fflush(stdout);

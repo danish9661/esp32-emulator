@@ -24,7 +24,7 @@ fn load(net: &mut Network, i: usize, rom: &[u8], dir: &str) {
 /// preamble byte, the receiver's address filter passes it and the application sees the payload.
 #[test] #[ignore = "needs the ESP32-C61 mask ROM ELF and CONTIKI_C6_DIR (a Contiki-NG nullnet build)"]
 fn external_two_motes_exchange_nullnet_broadcasts() {
-    let rom = std::fs::read(common::rom("esp32c61_rev0")).expect("rom elf");
+    let rom = std::fs::read(common::rom("esp32c61_rev100")).expect("rom elf");
     let dir = contiki_dir();
     let mut net = Network::new();
     // different MACs: Contiki takes its link-layer address from the efuses and drops a frame

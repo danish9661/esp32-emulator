@@ -2,8 +2,9 @@
 //!
 //! The data-path IP is the C3's — UART, USB-Serial/JTAG, systimer, timer groups, GPIO, the SPI
 //! flash controller, SHA/AES/RSA have the same register layouts — so those models come from
-//! `esp-periph`. Written here: the address map, the interrupt matrix with its PLIC/INTPRI
-//! front-ends, the L1 cache controller, the always-on LP blocks (reset cause, software reset,
+//! `esp-periph`. Written here: the address map, the interrupt matrix feeding the CLIC (the
+//! standard-CLIC core's `mintthresh` CSR gates what the CLIC presents; see `Soc::irqs`), the
+//! L1 cache controller, the always-on LP blocks (reset cause, software reset,
 //! RTC timer, store registers, watchdog), PCR, PMU and the RNG.
 
 use crate::radio::Ieee802154;
@@ -15,11 +16,25 @@ use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efus
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
 
 pub const CPU_HZ: u64 = 160_000_000;
+/// Modelled CLINT_M `mtime` rate. Neither `clint_reg.h` nor the C61 headers publish a separate
+/// timer-counter clock for this block, so the counter advances 1:1 with CPU (bus) cycles —
+/// unverified against silicon and named as such in C61-DELTA.md. `ClintM::tick` takes CPU
+/// cycles and relies on this equality; change both together.
+pub const MTIME_HZ: u64 = CPU_HZ;
 pub const PERIPH_BASE: u32 = 0x6000_0000;
 pub const PERIPH_END: u32 = 0x6010_0000;
-/// The CPU-subsystem window: PLIC (machine 0x000, user 0x400) and CLINT (0x800, 0xc00).
-pub const CPU_SUB_BASE: u32 = 0x2000_1000;
-pub const CPU_SUB_END: u32 = 0x2000_2000;
+/// The CLIC window (IDF v5.5.4 soc/esp32c61/register/soc/clic_reg.h:16-17): configuration at
+/// 0x2080_0000 (cliccfg/clicinfo/mintthresh mirror) and one control word per ID at
+/// 0x2080_1000 (`CLIC_INT_CTRL_REG(i)`, :74); 48 IDs (`RV_TOTAL_INT_COUNT`,
+/// components/hal/include/hal/interrupt_clic_ll.h:22) end the window at +0xc0.
+pub const CLIC_BASE: u32 = 0x2080_0000;
+pub const CLIC_END: u32 = 0x2080_1100;
+/// CLINT_M (IDF v5.5.4 soc/esp32c61/register/soc/reg_base.h:63): software/timer sources on
+/// CLIC IDs 3/7, modelled by `ClintM`. The window is 64 KB — mtimecmp at +0x4000 and mtime
+/// at +0xbff8 lie beyond the first 4 KB. There is no PLIC window at 0x2000_1000 on this
+/// chip (`SOC_INT_PLIC_SUPPORTED` 0, CLIC 1, soc_caps.h:132-133).
+pub const CLINT_BASE: u32 = 0x2000_0000;
+pub const CLINT_END: u32 = 0x2001_0000;
 
 /// Interrupt sources, numbered by the order of the `INTMTX_CORE0_*_MAP_REG` registers (which is
 /// also `soc/interrupts.h`'s order on this chip). Only the sources we can assert are listed.
@@ -44,8 +59,8 @@ pub mod src {
     pub const COUNT: usize = 66;
 }
 
-/// The interrupt matrix (`INTMTX`, 0x60010000): 66 peripheral sources, each mapped to one of the
-/// 31 CPU interrupt lines, then the three read-only status registers.
+/// The interrupt matrix (`INTMTX`, 0x60010000): 66 peripheral sources, each mapped to one CLIC
+/// interrupt ID, then the three read-only status registers.
 pub struct IntMatrix {
     pub map: [u32; src::COUNT],
     /// `INTMTX_CORE0_INT_STATUS_REG_0..2`: the asserted sources, published by
@@ -72,7 +87,16 @@ impl IntMatrix {
     /// The status registers are read-only: a write to them lands in register RAM that
     /// `read` shadows.
     pub fn write(&mut self, off: u32, v: u32) {
-        match off { off if off < src::COUNT as u32 * 4 => self.map[(off / 4) as usize] = v & 0x1f, _ => self.ram.write(off, v) }
+        // The routed value is the CLIC interrupt ID itself: IDF's `intr_matrix_route`
+        // writes `intr_num + RV_EXTERNAL_INT_OFFSET` (16) into the map register (IDF
+        // v5.5.4 components/riscv/interrupt_clic.c:17, include/esp_private/
+        // interrupt_clic.h:60-66 for the C61 standard-CLIC target), masked to 6 bits
+        // (`RV_INT_MASK`, components/hal/include/hal/interrupt_clic_ll.h:25,46; the C61
+        // map field is [5:0], interrupt_matrix_reg.h ECDSA_INTR_MAP 0x3F). External
+        // lines 0..31 therefore route as IDs 16..47; 0 (`ETS_INVALID_INUM`,
+        // soc/esp32c61/include/soc/soc.h:224) is unrouted, so `refresh_lines` drops
+        // IDs below 16.
+        match off { off if off < src::COUNT as u32 * 4 => self.map[(off / 4) as usize] = v & 0x3f, _ => self.ram.write(off, v) }
     }
 }
 impl Device for IntMatrix {
@@ -80,63 +104,135 @@ impl Device for IntMatrix {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { IntMatrix::write(self, off, v); WriteEffect::NONE }
 }
 
-/// The CPU interrupt controller: enable, type, priority and threshold per line, reachable as
-/// the PLIC (0x20001000, what ESP-IDF drives) and as INTPRI (0x600C5000, the same state with the
-/// C3's register order plus the four software-interrupt latches). A line is taken when it is
-/// enabled, its priority is at or above the threshold, and `mstatus.MIE` is set; the CPU then
-/// vectors to `mtvec + 4*line`. Level lines follow the source; edge lines latch until cleared.
-pub struct Intc {
-    pub lines: esp_periph::intmtx::Lines,
+/// INTPRI (0x600C5000, reg_base.h:59): on the C61 this block is only the four
+/// software-interrupt latches `CPU_INTR_FROM_CPU_0..3` at +0x90..=+0x9c
+/// (register/soc/intpri_reg.h:17,29,41,53 — the file is identical to the C5's), each raising
+/// its `FROM_CPU` source through the matrix like any peripheral. The C6 clone's PLIC-mirror
+/// registers here and at 0x2000_1000 do not exist on the C61 (the CLIC replaced them;
+/// `SOC_INT_PLIC_SUPPORTED` 0, soc_caps.h:132); priority/threshold live in the CLIC
+/// (`esp_periph::clic::ClicCore`, configured at 0x2080_0000) and the core's `mintthresh` CSR.
+pub struct IntPri {
     /// INTPRI_CPU_INTR_FROM_CPU_0..3
     pub sw_int: u32,
     ram: RegRam,
 }
-impl Default for Intc { fn default() -> Self { Self::new() } }
-impl Intc {
-    pub fn new() -> Self { Intc { lines: Default::default(), sw_int: 0, ram: RegRam::new() } }
-
-    /// INTPRI register order.
-    pub fn intpri_read(&self, off: u32) -> u32 {
+impl Default for IntPri { fn default() -> Self { Self::new() } }
+impl IntPri {
+    pub fn new() -> Self { IntPri { sw_int: 0, ram: RegRam::new() } }
+    pub fn read(&self, off: u32) -> u32 {
         match off {
-            0x00 => self.lines.enable, 0x04 => self.lines.int_type, 0x08 => self.lines.level | self.lines.edge_pending,
-            0x0c..=0x88 => self.lines.pri[((off - 0x0c) / 4) as usize], 0x8c => self.lines.thresh,
             0x90..=0x9c => (self.sw_int >> ((off - 0x90) / 4)) & 1,
-            0xa8 => 0,
             _ => self.ram.read(off),
         }
     }
-    pub fn intpri_write(&mut self, off: u32, v: u32) {
+    pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x00 => self.lines.enable = v, 0x04 => self.lines.int_type = v,
-            0x0c..=0x88 => self.lines.pri[((off - 0x0c) / 4) as usize] = v & 0xf, 0x8c => self.lines.thresh = v & 0xf,
             0x90..=0x9c => { let b = (off - 0x90) / 4; if v & 1 != 0 { self.sw_int |= 1 << b } else { self.sw_int &= !(1 << b) } }
-            0xa8 => self.lines.edge_pending &= !v,
-            _ => self.ram.write(off, v),
-        }
-    }
-    /// PLIC register order: enable, type, clear, EIP status, 32 priorities, then the threshold at
-    /// 0x90 (the interrupt handler raises it to the taken line's priority + 1 before enabling
-    /// nesting) and the claim register. The user-level copy at 0x400 is accepted and ignored.
-    pub fn plic_read(&self, off: u32) -> u32 {
-        match off {
-            0x00 => self.lines.enable, 0x04 => self.lines.int_type, 0x08 => 0, 0x0c => self.lines.level | self.lines.edge_pending,
-            0x10..=0x8c => self.lines.pri[((off - 0x10) / 4) as usize], 0x90 => self.lines.thresh,
-            0x94 => self.lines.pending().unwrap_or(0),          // CLAIM: the line being taken
-            _ => self.ram.read(off),
-        }
-    }
-    pub fn plic_write(&mut self, off: u32, v: u32) {
-        match off {
-            0x00 => self.lines.enable = v, 0x04 => self.lines.int_type = v, 0x08 => self.lines.edge_pending &= !v,
-            0x10..=0x8c => self.lines.pri[((off - 0x10) / 4) as usize] = v & 0xf, 0x90 => self.lines.thresh = v & 0xff,
             _ => self.ram.write(off, v),
         }
     }
 }
-impl Device for Intc {
-    fn read(&mut self, off: u32) -> u32 { Intc::intpri_read(self, off) }
-    fn write(&mut self, off: u32, v: u32) -> WriteEffect { Intc::intpri_write(self, off, v); WriteEffect::NONE }
+impl Device for IntPri {
+    fn read(&mut self, off: u32) -> u32 { IntPri::read(self, off) }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { IntPri::write(self, off, v); WriteEffect::NONE }
     fn irq_sources(&self) -> u64 { (self.sw_int & 0xf) as u64 }
+}
+
+/// CLINT_M: the core-local software/timer sources. IDs 3 (msip) and 7 (mtip) — the CLIC
+/// specification's basic IDs, retained on this standard-CLIC chip (IDF v5.5.4
+/// components/riscv/include/esp_private/interrupt_clic.h:60-66). Registers (IDF v5.5.4
+/// soc/esp32c61/register/soc/clint_reg.h:14,22,30,38,58,66 — the file is identical to the
+/// C5's): msip +0x0, mtimecmplo/hi +0x4000/+0x4004, mtimectl +0x4010, mtimelo/hi
+/// +0xbff8/+0xbffc. Both halves of mtimecmp are R/W and mtimelo/hi are RO in the TRM
+/// (the generated header marks hi RO and lo R/W); the mtimeloadlo/hi pair at
+/// +0x4008/+0x400c is absent from the header — a write to either half loads the full
+/// counter from the pair. mtimectl resets with MTIME_EN set (the header's template
+/// default 0 is not applied), MTIME_OVF sets when the counter reaches MAX and software
+/// clears it by writing 0 (writing 1 has no effect), and MTIME_SAM latches the other
+/// half on a read for an atomic 64-bit readback. The mtimeload/SAM/OVF/EN-reset details
+/// are carried from the esp32c5 `ClintM` pattern (its TRM §2.8.3) and are not re-sourced
+/// from a C61 TRM here — see C61-DELTA.md. Both sources are level-type and gated by the
+/// CLIC words for IDs 3/7 — `clicintie[3]` enables msip, the timer pending is
+/// `clicintip[7]` and de-asserts by clearing `clicintie[7]` or writing mtimecmp ahead —
+/// so pending here only feeds the CLIC input (`refresh_lines`); arbitration stays in
+/// `ClicCore`/`Soc::irqs`.
+pub struct ClintM {
+    pub msip: bool,
+    pub mtime: u64,
+    pub cmp: u64,
+    load: u64,
+    ctl: u32,   // MTIME_SAM (bits 5:4) + MTIME_EN (bit 0), as written; OVF is `ovf`
+    ovf: bool,
+    samp: [u32; 2],
+    samp_ok: [bool; 2],
+    ram: RegRam,   // unmodelled offsets below +0x1000 keep the old storage behaviour
+}
+impl Default for ClintM { fn default() -> Self { Self::new() } }
+impl ClintM {
+    pub fn new() -> Self { ClintM { msip: false, mtime: 0, cmp: u64::MAX, load: 0, ctl: 1, ovf: false, samp: [0; 2], samp_ok: [false; 2], ram: RegRam::new() } }
+    /// Timer pending: the comparator is combinational (`mtime >= mtimecmp`, the standard
+    /// CLINT expiry), independent of MTIME_EN.
+    pub fn mtip(&self) -> bool { self.mtime >= self.cmp }
+    /// Pending bits in CLIC-input positions: msip -> ID 3, mtip -> ID 7.
+    pub fn input_bits(&self) -> u64 { (self.msip as u64) << 3 | (self.mtip() as u64) << 7 }
+    /// Advance `mtime` by `cycles` CPU cycles (bus cycles; MTIME_HZ == CPU_HZ modelled —
+    /// see `MTIME_HZ`). True when the timer pending bit moved. No allocation, and with no
+    /// compare armed (`cmp == MAX`) the work is the counter add and two compares.
+    pub fn tick(&mut self, cycles: u64) -> bool {
+        if self.ctl & 1 == 0 { return false; }
+        let was = self.mtip();
+        self.mtime = self.mtime.wrapping_add(cycles);
+        if self.mtime == u64::MAX { self.ovf = true; }
+        was != self.mtip()
+    }
+    /// CPU cycles until `mtime` reaches `cmp`; `u32::MAX` when the counter is stopped or no
+    /// compare is armed. Bounds an idle skip the way a systimer deadline does.
+    pub fn cycles_until_cmp(&self) -> u32 {
+        if self.ctl & 1 == 0 || self.cmp == u64::MAX { return u32::MAX; }
+        self.cmp.saturating_sub(self.mtime).min(u32::MAX as u64) as u32
+    }
+    pub fn read(&mut self, off: u32) -> u32 {
+        let (lo, hi) = (self.mtime as u32, (self.mtime >> 32) as u32);
+        let sam = (self.ctl >> 4) & 3;
+        match off & !3 {
+            0x0000 => self.msip as u32,
+            0x4000 => self.cmp as u32,
+            0x4004 => (self.cmp >> 32) as u32,
+            0x4008 => self.load as u32,
+            0x400c => (self.load >> 32) as u32,
+            0x4010 => self.ctl | (self.ovf as u32) << 3,
+            // MTIME_SAM: mode 1/3 sample the upper half on a MTIMELO read, mode 2/3 sample
+            // the lower half on a MTIMEHI read; the sampled half then reads back latched.
+            0xbff8 => {
+                if sam == 1 || sam == 3 { self.samp[1] = hi; self.samp_ok[1] = true; }
+                if (sam == 2 || sam == 3) && self.samp_ok[0] { self.samp[0] } else { lo }
+            }
+            0xbffc => {
+                if sam == 2 || sam == 3 { self.samp[0] = lo; self.samp_ok[0] = true; }
+                if (sam == 1 || sam == 3) && self.samp_ok[1] { self.samp[1] } else { hi }
+            }
+            off if off < 0x1000 => self.ram.read(off),
+            _ => 0,
+        }
+    }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off & !3 {
+            0x0000 => self.msip = v & 1 != 0,
+            0x4000 => self.cmp = (self.cmp & !0xffff_ffff) | v as u64,
+            0x4004 => self.cmp = (self.cmp & 0xffff_ffff) | ((v as u64) << 32),
+            0x4008 => { self.load = (self.load & !0xffff_ffff) | v as u64; self.load_counter(); }
+            0x400c => { self.load = (self.load & 0xffff_ffff) | ((v as u64) << 32); self.load_counter(); }
+            0x4010 => { self.ctl = v & 0x31; if v & 8 == 0 { self.ovf = false; } }
+            0xbff8 | 0xbffc => {}   // RO counter halves
+            off if off < 0x1000 => self.ram.write(off, v),
+            _ => {}
+        }
+    }
+    fn load_counter(&mut self) {
+        self.mtime = self.load;
+        self.samp_ok = [false; 2];
+        if self.mtime == u64::MAX { self.ovf = true; }
+    }
 }
 
 /// The L1 cache controller. As on the C3 only the "operation finished" bits matter: the ROM and
@@ -525,6 +621,21 @@ impl Pcr {
             0xe8 => (v & 0x00ff_0000) | 40 << 24 | 2 << 8,
             0xec => v | 0x5,                                  // CPU_WAITI_CONF +0xec (pcr_reg.h:1666): CPUPERIOD_SEL 1, PLL_FREQ_SEL 1 (HRO)
             0xfc => 480 << 8 | 20,                            // SYSCLK_FREQ_QUERY_0 +0xfc (pcr_reg.h:1741): PLL 480 MHz, FOSC 20 MHz
+            // *_READY bits (RO, default 1, "query after reset"): the mask ROM's
+            // uart_hal_init_reset polls PCR_UART0_READY bit 2 after its reset pulse
+            // (ROM disassembly, 2026-12-15), so a plain RegRam readback hangs boot
+            // there. Audited from the C61 pcr_reg.h (not the C5 offsets — MSPI is
+            // +0x24 here, not +0x18 there): UART0:32, UART1:120, UART2:208,
+            // LEDC:428, SYSTIMER:663, USB_DEVICE:993, INTMTX:1019, SPI2:1132,
+            // AES:1187, SHA:1213, RSA:1239, ECC:1291, DS:1343, HMAC:1369,
+            // ECDSA:1395, TCM_MEM_MONITOR:1462, PSRAM_MEM_MONITOR:1488, ETM:2137
+            // (all bit 2); TG0:495-512 / TG1:579-596 bits 2,3,4; I2S RX/TX:710,717
+            // bits 2,3; MSPI bit 3:303. Always ready here because peripheral resets
+            // complete synchronously in this model.
+            0x24 => v | 1 << 3,                                   // MSPI_READY bit 3
+            0x40 | 0x4c => v | 0b1_1100,                          // TGn WDT/TIMER0/TIMER1 READY bits 2,3,4
+            0x60 => v | 0b1100,                                   // I2S RX/TX READY bits 2,3
+            0x00 | 0x0c | 0x18 | 0x34 | 0x58 | 0x80 | 0x84 | 0x94 | 0x9c | 0xa0 | 0xa4 | 0xac | 0xb4 | 0xb8 | 0xbc | 0xc8 | 0xcc | 0x13c => v | 1 << 2,
             0xffc => 0x2207_0400,
             _ => v,
         }
@@ -611,7 +722,13 @@ pub struct Peripherals {
     /// the 802.11 MAC, as far as the WiFi library has asked for it (`wifi.rs`)
     pub wifi_mac: WifiMac,
     pub intmtx: IntMatrix,
-    pub intc: Intc,
+    /// INTPRI (0x600C5000): the four software-interrupt latches only (see `IntPri`).
+    pub intpri: IntPri,
+    /// The CLIC register block at 0x2080_0000 (shared arbitration model,
+    /// `esp_periph::clic::ClicCore`): configured through the bus window, presented to the
+    /// core by `Soc::irqs`. Its memory-mapped threshold stays 0 on this standard-CLIC chip —
+    /// the threshold firmware drives is the core's `mintthresh` CSR (see C61-DELTA.md).
+    pub clic: esp_periph::clic::ClicCore,
     pub cache: Cache,
     pub lpsys: LpSys,
     /// PMU at 0x600B0000: HP<->LP triggers, LP-core sleep/wake control (the LP core itself is
@@ -623,8 +740,9 @@ pub struct Peripherals {
     pub ana_mst: AnaMst,
     pub assist_debug: AssistDebug,
     pub rng: Rng,
-    /// the CPU-subsystem window behind the PLIC: user-level PLIC and the CLINT, unmodelled
-    pub cpu_sub: RegRam,
+    /// CLINT_M at 0x2000_0000 (see `ClintM`): msip drives CLIC ID 3, the mtime/mtimecmp
+    /// timer drives ID 7. Fed into the CLIC input by `refresh_lines`, not the matrix.
+    pub clint: ClintM,
     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
     pub misc: Misc,
     pub spi_exec: bool,
@@ -705,7 +823,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xb2 "LPPERI_RNG" (rng) @ 0x808..=0x80b => [];
     0xb2 "LPPERI" (lpperi) delta -0x800 @ 0x800..=0xbff => [];
     0xc2 "ASSIST_DEBUG" (assist_debug) => [];
-    0xc5 "INTPRI" (intc) => [src::FROM_CPU0, src::FROM_CPU0 + 1, src::FROM_CPU0 + 2, src::FROM_CPU0 + 3];
+    0xc5 "INTPRI" (intpri) => [src::FROM_CPU0, src::FROM_CPU0 + 1, src::FROM_CPU0 + 2, src::FROM_CPU0 + 3];
     0xc8 "CACHE" (cache) => [];
 }
 
@@ -746,10 +864,10 @@ impl Peripherals {
             spi1: SpiMemC61({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C61
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
             rmt: RmtC61::new(CPU_HZ), gdma: GdmaC61::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), ecdsa: RegRam::new(), wifi_mac: WifiMac::new(),
-            intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lp_uart: LpUart::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
-            rng: Rng::with_seed(mac_rng_seed(mac)), cpu_sub: RegRam::new(),
+            intmtx: IntMatrix::new(), intpri: IntPri::new(), clic: Default::default(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lp_uart: LpUart::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
+            rng: Rng::with_seed(mac_rng_seed(mac)), clint: ClintM::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
-            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
+            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new_v2_pcr(CPU_HZ, [40_000_000, 120_000_000, 160_000_000, 0]), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
             flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM),
         }
     }
@@ -855,14 +973,15 @@ impl Peripherals {
         self.refresh_optional(0x8b);
     }
 
-    /// The CPU-subsystem window (0x20001000): the machine-level PLIC is the interrupt controller;
-    /// the user-level PLIC and the CLINT read back what was written.
-    pub fn cpu_sub_read(&mut self, off: u32) -> u32 {
-        if off < 0x400 { self.intc.plic_read(off) } else { self.cpu_sub.read(off) }
-    }
-    pub fn cpu_sub_write(&mut self, off: u32, v: u32) {
-        if off < 0x400 { self.intc.plic_write(off, v) } else { self.cpu_sub.write(off, v) }
-    }
+    /// The CLINT_M window (0x2000_0000..0x2000_FFFF, reg_base.h:63): modelled registers in
+    /// `ClintM`. The CLIC window beside it is served by the bus straight from `clic`.
+    pub fn clint_read(&mut self, off: u32) -> u32 { self.clint.read(off) }
+    pub fn clint_write(&mut self, off: u32, v: u32) { self.clint.write(off, v) }
+
+    /// Advance CLINT_M `mtime` by `cycles` CPU cycles (MTIME_HZ == CPU_HZ modelled); true
+    /// when the timer pending bit moved, so the caller marks the IRQ lines dirty. The bus
+    /// calls this from its device tick, beside the dispatch tick.
+    pub fn clint_tick(&mut self, cycles: u64) -> bool { self.clint.tick(cycles) }
 
     /// Drain every ETM source counter without firing (events predate the channel enable).
     fn etm_drain_counters(&mut self) {
@@ -950,7 +1069,9 @@ impl Peripherals {
 
     /// Advance every clocked device by `cycles` CPU cycles (16 MHz systimer, 80 MHz APB-domain
     /// timers, the RTC slow clock), with delivered-tick accounting so a slow clock never drifts.
-    pub fn tick(&mut self, cycles: u64) { Dispatch::tick(self, cycles); }
+    /// CLINT_M `mtime` advances on the same budget (the bus tick calls `clint_tick` itself;
+    /// this entry point is the direct-call twin unit tests use).
+    pub fn tick(&mut self, cycles: u64) { self.clint.tick(cycles); Dispatch::tick(self, cycles); }
 
     /// Light-sleep tick (sleep.rs): silicon gates the HP/APB clocks for the
     /// whole sleep while the LP (RTC slow) clock keeps running (IDF
@@ -968,7 +1089,7 @@ impl Peripherals {
     /// CPU cycles until the earliest device deadline (systimer, TIMG, the radio's air-time and
     /// timer countdowns, a running RMT channel), conservative by one device tick;
     /// `u32::MAX` when nothing is armed. What a host that skips idle time may skip.
-    pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
+    pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self).min(self.clint.cycles_until_cmp()) }
     /// CPU cycles since this peripheral set was built.
     pub(crate) fn clock_cycles(&self) -> u64 { self.clock.cycles() }
 
@@ -987,12 +1108,31 @@ impl Peripherals {
         s
     }
 
-    /// Refresh the interrupt matrix; returns true if any source changed.
+    /// Refresh the interrupt matrix and present the asserted sources to the CLIC through
+    /// it; returns true if any source changed. Each source's map value is the CLIC ID
+    /// it routes to (IDF's `intr_matrix_route` stores external line + 16, interrupt_clic.c:17;
+    /// 0 = unrouted, `ETS_INVALID_INUM` soc.h:224), so external routes present at IDs
+    /// 16..47 exactly as stored — adding the offset again (the C6-clone line semantics)
+    /// shifted every routed source to a disabled ID.
     pub fn refresh_lines(&mut self) -> bool {
         let st = self.source_status();
-        let changed = st != self.intmtx.status;
+        let mut input = 0u64;
+        for (w, &word) in st.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let s = w * 32 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if let Some(&id) = self.intmtx.map.get(s) {
+                    if (16..48).contains(&id) { input |= 1u64 << id; }
+                }
+            }
+        }
+        // CLINT_M's level sources bypass the matrix: msip -> ID 3, mtip -> ID 7. Their
+        // CLIC IE/level words gate them inside `ClicCore`.
+        input |= self.clint.input_bits();
+        let changed = st != self.intmtx.status || input != self.clic.input;
         self.intmtx.status = st;
-        self.intc.lines.update(&self.intmtx.map, &st);
+        self.clic.set_input(input);
         changed
     }
 }
@@ -1051,19 +1191,89 @@ mod intmtx_status_tests {
     #[test]
     fn refresh_lines_publishes_the_asserted_source_to_the_status_registers() {
         let mut p = Peripherals::new([0; 6]);
-        p.intmtx.map[src::FROM_CPU0] = 1;
+        // The map register holds the CLIC ID (external line 1 -> ID 17, interrupt_clic.c:17).
+        p.intmtx.map[src::FROM_CPU0] = 17;
         assert_eq!(p.read32(0x6001_0108), 0);
 
         p.write32(0x600c_5090, 1); // INTPRI_CPU_INTR_FROM_CPU_0
         assert!(p.refresh_lines());
         assert_eq!(p.read32(0x6001_0108), 1 << src::FROM_CPU0);
-        assert_eq!(p.intc.lines.level, 1 << 1);
+        // The stored ID is the input bit, not a PLIC level bit.
+        assert_eq!(p.clic.input, 1u64 << 17);
         assert!(!p.refresh_lines());
 
         p.write32(0x600c_5090, 0);
         assert!(p.refresh_lines());
         assert_eq!(p.read32(0x6001_0108), 0);
-        assert_eq!(p.intc.lines.level, 0);
+        assert_eq!(p.clic.input, 0);
+
+        // A map value below the external ID range is unrouted (0 is ETS_INVALID_INUM):
+        // the old line semantics presented it at ID 17 and double-shifted real routes.
+        p.intmtx.map[src::FROM_CPU0] = 1;
+        p.write32(0x600c_5090, 1);
+        assert!(p.refresh_lines());
+        assert_eq!(p.clic.input, 0);
+    }
+}
+
+#[cfg(test)]
+mod clic_tests {
+    use esp_periph::clic::ClicCore;
+
+    /// Program one ID's control word the way the ROM does: byte stores to IP/IE/ATTR/CTL
+    /// (esp_rom `esprv_intc_int_enable/set_type/set_priority`, at CTRL + id*4 + 1/2/3).
+    fn prog(c: &mut ClicCore, id: usize, prio: u32, trig: u32, shv: bool) {
+        c.write(0x1000 + 4 * id as u32, (prio << 5) << 24 | (trig << 17) | u32::from(shv) << 16 | 1 << 8, 0xf);
+    }
+
+    #[test]
+    fn claim_returns_highest_priority_pending_id() {
+        let mut c = ClicCore::default();
+        prog(&mut c, 19, 1, 0, false);
+        prog(&mut c, 20, 2, 0, false);
+        c.set_input((1u64 << 19) | (1 << 20));
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(20), "level-shifted priority 2 beats 1");
+        c.set_input(1 << 19);
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(19), "level pending follows its input");
+        c.set_input(0);
+        assert_eq!(c.candidate(), None);
+    }
+
+    #[test]
+    fn threshold_masks_at_and_below_its_level() {
+        let mut c = ClicCore::default();
+        prog(&mut c, 19, 1, 0, false);
+        prog(&mut c, 20, 2, 0, false);
+        // Threshold byte for level 1: (1 << 5) | 0x1f, at bits 31:24 (clic_reg.h:66-72;
+        // the standard-CLIC CSR form is NLBITS_TO_BYTE, interrupt_clic.h NLBITS_TO_BYTE).
+        c.write(0x8, ((1 << 5) | 0x1f) << 24, 0xf);
+        c.set_input((1u64 << 19) | (1 << 20));
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(20), "level 2 is strictly above a level-1 threshold");
+        c.set_input(1 << 19);
+        assert_eq!(c.candidate(), None, "level 1 is not strictly above a level-1 threshold");
+    }
+
+    #[test]
+    fn edge_latches_until_taken_then_rearms() {
+        let mut c = ClicCore::default();
+        prog(&mut c, 21, 1, 1, true); // rising-edge (TRIG=01), hardware-vectored
+        c.set_input(1 << 21);
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(21));
+        c.set_input(0);
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(21), "edge pending survives the input falling");
+        c.taken(21); // the core took it hardware-vectored: complete
+        assert_eq!(c.candidate(), None);
+        c.set_input(1 << 21); // next rising edge re-arms
+        assert_eq!(c.candidate().map(|(id, _)| id), Some(21));
+    }
+
+    #[test]
+    fn config_and_info_readbacks_match_the_header() {
+        let c = ClicCore::default();
+        // INT_INFO: NUM_INT 48 at [12:0], VERSION 0 at [20:13], CTLBITS 3 at [24:21]
+        // (clic_reg.h:45-64); INT_CONFIG: NVBITS reads 1 (esp_periph clic model).
+        assert_eq!(c.read(0x4), 48 | 3 << 21);
+        assert_eq!(c.read(0x0) & 1, 1);
     }
 }
 

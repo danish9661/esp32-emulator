@@ -21,7 +21,12 @@ pub struct Efuse {
 }
 impl Default for Efuse {
     fn default() -> Self {
-        Self { image: None, shadow: [0; SHADOW_WORDS], errors: [0; 10], pgm: [0; 11], clk: 2, conf: 0, status: 0,
+        // EFUSE_STATUS (+0x1d4) STATE[3:0]: 0 = reset, 1 = idle (efuse_reg.h
+        // EFUSE_STATUS_REG/STATE; efuse_ll.h EFUSE_CONTROLLER_STATE_IDLE=1).
+        // The controller loads the shadows at power-up (see set_read_image), so
+        // even the blank default idles at 1; pmu_sleep_finish (pmu_sleep.c:396)
+        // spins on this bit after every HP sleep wake.
+        Self { image: None, shadow: [0; SHADOW_WORDS], errors: [0; 10], pgm: [0; 11], clk: 2, conf: 0, status: 1,
             cmd: 0, int_raw: 0, int_ena: 0, date: 38834580, dac: 24 | 255 << 9,
             rd_tim: 1 | 2 << 8 | 1 << 16 | 27 << 24, wr_tim1: 1 | 14746 << 8 | 1 << 24,
             wr_tim2: 480 | 240 << 16, bypass: 1 << 13 }

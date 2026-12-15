@@ -1905,7 +1905,7 @@ pub unsafe extern "C" fn esp32sim_bridge_i2s_pcm(e: *mut Emu, port: u32, ptr: *c
 /// (`<= len / 4`; the per-controller queue caps at 65536 frames), or the `u32::MAX`
 /// sentinel the FE service checks for: a null emulator, a null `ptr` with `len > 0`, a
 /// length not divisible by four, or a port the chip does not have (`i2s_input` is `None`:
-/// classic/S3/S31 ports 0-1, C3/C6/C5 port 0, P4 none modelled). This is the same seam
+/// classic/S3/S31 ports 0-1, C3/C6/C5 port 0, P4 ports 0-2). This is the same seam
 /// as the pre-existing `esp32sim_bridge_i2s_pcm`, kept working for pinned callers; `_feed`
 /// is the canonical RX name at the next wasm repin.
 ///
@@ -2119,6 +2119,23 @@ mod tests {
             assert_eq!(bus.read32(RAM + 72).unwrap(), 0x7530_8ad0, "frame 2 [-30000, 30000]");
             assert_eq!(bus.read32(RAM + 76).unwrap(), 0x0001_ffff, "frame 3 [-1, 1]");
         }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    #[test]
+    fn i2s_feed_accepts_pcm_on_p4_ports_0_to_2() {
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "P4 bridge factory");
+        // Two stereo i16le frames, the probe pattern every other board accepts.
+        let mut bytes = Vec::new();
+        for s in [0x1234i16, -2345, 0x5678, 0x1111] { bytes.extend_from_slice(&s.to_le_bytes()); }
+        // SAFETY: p is live and exclusively borrowed; bytes readable for len.
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 0, bytes.as_ptr(), bytes.len()) }, 2, "P4 port 0 frames accepted");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 1, bytes.as_ptr(), bytes.len()) }, 2, "P4 port 1 frames accepted");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 2, bytes.as_ptr(), bytes.len()) }, 2, "P4 port 2 frames accepted");
+        assert_eq!(unsafe { esp32sim_bridge_i2s_feed(p, 3, bytes.as_ptr(), bytes.len()) }, u32::MAX, "P4 has ports 0 to 2 only");
         // SAFETY: p is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(p) };
     }
@@ -3147,6 +3164,63 @@ mod tests {
         assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, 1000.0);
         assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, 32768);
         // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    fn h4_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::H4(m) = &mut emu.m else { panic!("H4 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    /// H4 factory routing + LEDC bridge snapshot: `esp32sim_new_bridge("esp32h4")`
+    /// constructs a MachineKind::H4 through the bridge allowlist, and a
+    /// guest-programmed LEDC channel (PCR LEDC_CONF/SCLK_CONF at the cloned
+    /// offsets, SEL 0 = XTAL 32 MHz on the H4) is visible through
+    /// esp32sim_bridge_pwm_hz/duty at 1000 Hz. Mirrors the H2 snapshot test.
+    #[test]
+    fn h4_bridge_factory_and_pwm_snapshot() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32h4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "H4 bridge factory");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            assert!(matches!(emu.m, MachineKind::H4(_)), "esp32h4 routes to MachineKind::H4");
+            emu.m.attach_devices(); // re-attach path must not panic for H4
+        }
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, -1.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, u32::MAX);
+        // PCR LEDC_CONF +0x48 (cloned offset at the H4 PCR base 0x6009_4000): bus clock on.
+        h4_write(p, 0x6009_4048, 1);
+        // PCR LEDC_SCLK_CONF +0x4c: SCLK_EN bit 22, SEL=0 = XTAL (32 MHz on the H4).
+        h4_write(p, 0x6009_404c, 1 << 22);
+        h4_write(p, 0x6009_3038, 1 << 4); // GPIO ENABLE_W1TS pin4 (C5-layout ENABLE +0x34, W1TS +0x38)
+        // LEDC timer0 (LEDC base 0x6001_b000): 8-bit, clk_div 32000 (Q8: 32 MHz -> 1000 Hz), PARA_UP.
+        h4_write(p, 0x6001_b0a0, 8 | (32000 << 5) | (1 << 26));
+        h4_write(p, 0x6001_b008, 128 << 4); // CH0_DUTY: duty 128 at 8-bit resolution
+        h4_write(p, 0x6001_b00c, 1 << 31); // DUTY_START
+        h4_write(p, 0x6001_b000, 4 | (1 << 4)); // SIG_OUT_EN | PARA_UP, timer 0
+        h4_write(p, 0x6009_3ae4, 0); // GPIO4 matrix: LEDC ch0 (signal 0)
+        {
+            use emu_core::Bus as _;
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::H4(m) = &mut emu.m else { panic!("H4 bridge machine") };
+            m.bus.tick(1_000_000); // duty latches at the first 1 ms timer wrap
+        }
+        // SAFETY: p live; bridge reads the machine bus snapshot.
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, 1000.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, 32768);
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // The bare (non-bridge) factory routes "h4" the same way.
+        let p = unsafe { crate::esp32sim_new(b"h4".as_ptr(), 2, 4, 0) };
+        assert!(!p.is_null(), "h4 bare factory");
         unsafe { crate::esp32sim_delete(p) };
     }
 

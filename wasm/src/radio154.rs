@@ -63,6 +63,13 @@ pub unsafe extern "C" fn esp32sim_radio154_receive_ch(e: *mut Emu, ptr: *const u
             m.sync_irq();
             taken
         }
+        // H21 radio is the Deferred H2 clone (caps commented in IDF v5.5.4 — see esp32h21/H21-DELTA.md).
+        MachineKind::H21(m) => {
+            if channel != 0 && channel != u32::from(m.bus.periph.radio.channel()) { return 4; }
+            let taken = m.bus.radio154_receive(frame, rssi, lqi);
+            m.sync_irq();
+            taken
+        }
         _ => return 1,
     };
     if taken { 0 } else { 3 }
@@ -86,6 +93,7 @@ pub unsafe extern "C" fn esp32sim_radio154_set_pending(e: *mut Emu, short_addr: 
         MachineKind::C6(m) => m.bus.periph.radio.set_frame_pending(short_addr as u16, pending != 0),
         MachineKind::C5(m) => m.bus.periph.radio.set_frame_pending(short_addr as u16, pending != 0),
         MachineKind::H2(m) => m.bus.periph.radio.set_frame_pending(short_addr as u16, pending != 0),
+        MachineKind::H21(m) => m.bus.periph.radio.set_frame_pending(short_addr as u16, pending != 0),
         _ => return 1,
     }
     0
@@ -104,6 +112,7 @@ pub unsafe extern "C" fn esp32sim_radio154_take(e: *mut Emu) -> usize {
         MachineKind::C6(m) => m.bus.radio154_take(),
         MachineKind::C5(m) => m.bus.radio154_take(),
         MachineKind::H2(m) => m.bus.radio154_take(),
+        MachineKind::H21(m) => m.bus.radio154_take(),
         _ => Vec::new(),
     };
     e.radio154_out.len()

@@ -1,9 +1,10 @@
 // Direct-ABI proof of the S3 I2S TX capture behind `esp32sim_bridge_i2s_take`.
 //   node wasm/openhw-probe/i2s-take-proof.mjs
 // The guest is an Arduino-ESP32 3.x sketch (fw/s3-i2s-tx/i2s_tx.ino) using the
-// IDF 5 `i2s_std` driver. The engine's GDMA→I2S0 TX path is the only chip with
-// `SocBus::audio()` PCM; C3/C6 return zero samples. This is host truth from the
-// real WASM ABI, not a synthesized PCM value.
+// IDF 5 `i2s_std` driver. This proof runs on the S3; C3/C6 model the same
+// GDMA OUT trigger-3 TX capture natively (esp32c3/c6 tests/i2s_tx.rs,
+// guest-MMIO start included) and surface it through the same `audio()` tap.
+// This is host truth from the real WASM ABI, not a synthesized PCM value.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';

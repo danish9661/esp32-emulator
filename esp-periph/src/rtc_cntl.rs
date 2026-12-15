@@ -5,7 +5,7 @@ use emu_core::ClockDomain;
 // ------------------------------------------------------------------ RTC controller
 /// Reset causes (RTC_CNTL_RESET_CAUSE_PROCPU), as the ROM prints them.
 pub const RST_POWERON: u32 = 1; pub const RST_SW_SYS: u32 = 3; pub const RST_RTCWDT_SYS: u32 = 9; pub const RST_SW_CPU: u32 = 12;
-pub const RST_RTCWDT_CPU: u32 = 13; pub const RST_RTCWDT_RTC: u32 = 16;
+pub const RST_RTCWDT_CPU: u32 = 13; pub const RST_RTCWDT_RTC: u32 = 16; pub const RST_DEEPSLEEP: u32 = 5;
 pub fn reset_cause_name(c: u32) -> &'static str {
     match c { 1 => "POWERON", 3 => "RTC_SW_SYS_RESET", 5 => "DEEPSLEEP", 7 => "TG0WDT_SYS_RESET", 8 => "TG1WDT_SYS_RESET", 9 => "RTCWDT_SYS_RESET", 11 => "TG0WDT_CPU_RESET",
             12 => "RTC_SW_CPU_RESET", 13 => "RTCWDT_CPU_RESET", 15 => "RTCWDT_BROWN_OUT_RESET", 16 => "RTCWDT_RTC_RESET", 17 => "TG1WDT_CPU_RESET", 18 => "SUPER_WDT_RESET", _ => "?" }
@@ -37,7 +37,11 @@ pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, 
                       /// through the S3 SocBus dispatch): None preserves the fixed 0x80
                       /// boot stub at SENS_SAR_TSENS_CTRL (+0x850). The C3 mount never sets it.
                       temperature_celsius: Option<f32>,
-                     pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64 }
+                     pub sens_adc: bool, pub analog: crate::analog::AnalogInputs, pub now_cycles: u64,
+                     /// Deep sleep: the digital domain is off until a wake resets it. Only the classic chip
+                     /// sets it (from its bus sleep entry); the S3/C3 mounts track sleep in their buses.
+                     /// `wdt_tick` reads `wdt_base == 0x8c` as "classic" for its deep-sleep stage actions.
+                     pub deep_sleep: bool }
 impl RtcCntl {
     pub fn preset_after_bootloader(&mut self) { self.ram.write(0xc0, 0xFFD7_0028); self.ram.write(0xc4, 0xFF0F_00F0); }
     /// Slow-clock ticks left on the sleep timer, only while SLEEP_EN is set and the timer
@@ -155,6 +159,11 @@ impl RtcCntl {
             self.wdt_count = 0; self.wdt_stage += 1;
             match action {
                 1 => { self.ram.write(0x44, self.ram.read(0x44) | (1 << 3)); }   // INT_RAW.WDT
+                // Classic deep sleep: nothing powered to reset; the next stage starts counting. IDF v5.5.5
+                // soc/esp32/register/soc/rtc_cntl_reg.h:1702-1703, v4.4.8 soc/esp32/include/soc/rtc_cntl_reg.h:
+                // 1719-1720; two ESP32-D0WDQ6 v1.0 boards (EX276). this fork keys "classic" on `wdt_base == 0x8c` (upstream: `deep_sleep_regs.is_none()`);
+                // the S3 and C3 model still resets here (their silicon was not measured).
+                2 | 3 if self.deep_sleep && self.wdt_base == 0x8c => {}
                 2 => self.request_reset(RST_RTCWDT_CPU),
                 3 => self.request_reset(RST_RTCWDT_SYS),
                 4 => self.request_reset(RST_RTCWDT_RTC),
@@ -166,10 +175,12 @@ impl RtcCntl {
     }
     pub fn new() -> Self { let mut r = Self::with_wdt_base(0x98); r.sens_adc = true; r }
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
+    /// `wdt_tick` reads `wdt_base == 0x8c` as "classic" and gives its measured deep-sleep stage
+    /// actions (EX276); a new chip built through here must not use 0x8c unless it is the classic.
     pub fn with_wdt_base(wdt_base: u32) -> Self {
         let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false, wdt_half: 0,
                               touch_touched: [false; 14], touch_active: 0, temperature_celsius: None,
-                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0 };
+                              sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0, deep_sleep: false };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
         r.ram.write(0x74, 0);                        // CLK_CONF
         r
@@ -304,5 +315,34 @@ mod wdt_tests {
         assert!(!r.sw_reset);
         r.wdt_tick(1);
         assert!(r.sw_reset);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In deep sleep the S3 and C3 RTC watchdog still resets the system and ignores WDT_PAUSE_IN_SLP, as
+    /// before the classic change (EX276), which pauses it in `ClassicRtc`. This pins the model only:
+    /// neither chip was measured on silicon. WDT_PAUSE_IN_SLP is WDTCONFIG0 bit 9 on both, IDF v5.5.5
+    /// soc/esp32s3/register/soc/rtc_cntl_reg.h:2052, soc/esp32c3/register/soc/rtc_cntl_reg.h:1642 (v4.4.8
+    /// soc/esp32{s3,c3}/include/soc/rtc_cntl_reg.h:2058, :1666). Bits 7:0 there are WDT_CHIP_RESET_WIDTH
+    /// (v5.5.5 :2064, :1654), not the classic chip's pause bit 7.
+    #[test]
+    fn s3_and_c3_deep_sleep_keeps_the_rtc_watchdog_system_reset() {
+        for mut r in [RtcCntl::new(), RtcCntl::new_c3()] {
+            let wdt = r.wdt_base;
+            r.write(wdt + 0x18, 0x50D8_3AA1);
+            r.write(wdt + 4, 100);
+            r.write(wdt, 1 << 31 | 3 << 28 | 1 << 9);
+            // Upstream enters deep sleep through STATE0/DIG_PWC writes; this fork's buses track
+            // sleep, so the shared model's flag is set directly (the classic bus does the same).
+            r.deep_sleep = true;
+            // This fork's S3/C3 watchdog counts slow ticks/2 (see wdt_tick), so 201 slow ticks
+            // reach the 100-tick stage-0 timeout where upstream's 101 do.
+            Device::tick(&mut r, 201);
+            assert!(r.sw_reset);
+            assert_eq!(r.reset_cause, RST_RTCWDT_SYS);
+        }
     }
 }

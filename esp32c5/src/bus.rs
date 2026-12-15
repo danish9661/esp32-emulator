@@ -1103,9 +1103,13 @@ impl SocBus {
     }
 
     // ESP-IDF v5.5.5 components/soc/esp32c5/include/soc/gdma_channel.h:13, I2S0 trigger 3.
+    // The RX clock words are PCR_I2S_RX_CLKM_CONF +0x80 / DIV_CONF +0x84 (IDF v5.5.4
+    // soc/esp32c5/register/soc/pcr_reg.h:911,950); +0x78/+0x7c are the TX clock words
+    // (:841,874), so an RX-only guest (TX clock never enabled) read EN=0 there and the
+    // receiver produced no frames at all.
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
-        self.periph.optional.i2s0.rx_pcr_clock(self.periph.pcr.read(0x78), self.periph.pcr.read(0x7c));
+        self.periph.optional.i2s0.rx_pcr_clock(self.periph.pcr.read(0x80), self.periph.pcr.read(0x84));
         let bytes = self.i2s_receive(cycles);
         let eof = self.periph.optional.i2s0.read(0x64);
         let mut channel = self.periph.gdma.gdma.inp[ch];
@@ -1354,8 +1358,8 @@ mod parlio_dma_tests {
         const ADC: u32 = 0x6000_e000;
         let (desc, buf) = (SRAM_LOW + 0x100, SRAM_LOW + 0x200);
         let mut bus = SocBus::new(1024, [0; 6]);
-        bus.periph.adc.analog.set_raw(0, 0x800);
-        bus.periph.adc.analog.set_raw(1, 0x400);
+        bus.periph.adc.analog.set_raw(1, 0x800); // ADC1 ch0 = GPIO1 (adc_channel.h:9-10)
+        bus.periph.adc.analog.set_raw(2, 0x400); // ADC1 ch1 = GPIO2 (adc_channel.h:12-13)
         bus.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap();
         bus.write32(ADC, 1 << 15).unwrap(); // SAR_PATT_LEN=1 -> 2 items
         bus.write32(ADC + 0x50, (1 << 31) | 4).unwrap(); // TRANS | EOF_NUM=4 words per frame
@@ -1377,7 +1381,7 @@ mod parlio_dma_tests {
         assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words");
         assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
         assert!(c.running, "circular ring keeps running");
-        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // C5 type2: 4-bit channel [15:12]
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // C5 type2: 4-bit channel [16:13] (adc_types.h:228,236-238)
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i}");
         }
@@ -1688,19 +1692,46 @@ mod pcnt_tests {
     use emu_core::Bus;
 
     /// Rising edges on a pin routed to PCNT unit 0 reach its threshold; source 66 asserts and
-    /// clears with INT_CLR (pcnt_reg.h: CONF0 POS_MODE 19:18, THR_THRES0_EN 14; INT_ENA 0x48).
+    /// clears with INT_CLR (pcnt_reg.h: CONF0 POS_MODE 19:18, THR_THRES0_EN 14; INT_ENA +0x58 at
+    /// :935, INT_CLR +0x5c at :968 on the C5's 16-byte-per-unit map).
     #[test]
     fn pulse_counter_interrupt_reaches_the_source_status() {
         let mut bus = SocBus::new(0x1_0003, [0; 6]);
         bus.write32(0x6009_12d4 + 4 * 101, 0x100 | 5).unwrap();         // PCNT_SIG_CH0_IN0 from GPIO5 (SIG_IN_SEL bit 8, gpio_reg.h:2818)
         bus.write32(0x6001_2000, (1 << 18) | (1 << 14)).unwrap();
         bus.write32(0x6001_2004, 2).unwrap();
-        bus.write32(0x6001_2048, 1).unwrap();
+        bus.write32(0x6001_2058, 1).unwrap();
         for level in [false, true, false, true] { esp_soc::SocBus::gpio_set_input(&mut bus, 5, level); bus.tick(64); }
         assert_eq!(bus.periph.pcnt.cnt[0], 2);
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PCNT - 64)), 1 << (crate::periph::src::PCNT - 64));
-        bus.write32(0x6001_204c, 1).unwrap();
+        bus.write32(0x6001_205c, 1).unwrap();
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PCNT - 64)), 0);
+    }
+
+    /// The IDF5 new-driver sequence the guest sketch runs (esp_driver_pcnt
+    /// pulse_cnt.c: pcnt_new_unit sets H/L limits and stops/clears the count,
+    /// pcnt_new_channel routes the edge pin to PCNT_SIG_CH0_IN0 and, with
+    /// level_gpio_num=-1, constant-zero to PCNT_CTRL_CH0_IN0;
+    /// pcnt_channel_set_edge_action INCREASE/HOLD sets POS_MODE=1, NEG_MODE=0;
+    /// clear_count/start_count drive CTRL), replayed at the C5 register
+    /// offsets, then five looped pulses read back through PCNT_U0_CNT_REG
+    /// (+0x40, pcnt_reg.h:821) as pcnt_unit_get_count does.
+    #[test]
+    fn driver_sequence_pulses_read_back_at_cnt_reg() {
+        let mut bus = SocBus::new(0x1_0003, [0; 6]);
+        bus.write32(0x6009_12d4 + 4 * 101, 0x100 | 5).unwrap();     // edge GPIO5 -> PCNT_SIG_CH0_IN0 (101, gpio_sig_map.h:178)
+        bus.write32(0x6009_12d4 + 4 * 103, 0x100 | 0x60).unwrap();  // level -1: GPIO_MATRIX_CONST_ZERO_INPUT (0x60, gpio_pins.h:14) -> PCNT_CTRL_CH0_IN0 (103, gpio_sig_map.h:182)
+        bus.write32(0x6001_2008, 1000 | ((0u16.wrapping_sub(1000) as u32) << 16)).unwrap();  // CONF2: H_LIM 1000, L_LIM -1000
+        bus.write32(0x6001_2000, 1 << 18).unwrap();                 // CONF0: CH0_POS_MODE=1 (INCREASE, pcnt_reg.h:90), rest 0
+        bus.write32(0x6001_2070, 1).unwrap();                       // CTRL: CNT_RST_U0 pulse (pcnt_ll_clear_count)
+        bus.write32(0x6001_2070, 0).unwrap();                       // CTRL: CNT_PAUSE_U0=0 (pcnt_ll_start_count)
+        esp_soc::SocBus::gpio_set_input(&mut bus, 5, false); bus.tick(64);   // guest drives the looped pin LOW first
+        for _ in 0..5 {
+            esp_soc::SocBus::gpio_set_input(&mut bus, 5, true); bus.tick(64);
+            esp_soc::SocBus::gpio_set_input(&mut bus, 5, false); bus.tick(64);
+        }
+        assert_eq!(bus.periph.pcnt.cnt[0], 5, "edges counted internally");
+        assert_eq!(bus.read32(0x6001_2040).unwrap() as i16 as i32, 5, "guest readback at PCNT_U0_CNT_REG (+0x40)");
     }
 }
 

@@ -18,7 +18,7 @@ fn usage(chip: &str) -> ! { help(chip, 2) }
 
 /// `--help` prints this and exits 0; a usage error prints it and exits 2.
 fn help(chip: &str, code: i32) -> ! {
-    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|c5|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
+    eprintln!("usage: esp32sim [--chip esp32|s3|c3|c6|c5|h2|h4|p4|s31] --boot rom|app --bootloader B.bin --ptable P.bin --app A.bin [--elf X.elf]... [options]");
     eprintln!("       esp32sim --flash-image flash.bin --boot rom [options]            (a whole flash dump instead of the three images)");
     eprintln!("       default chip here: {}; esp32sim-c3/c6/c5/p4/s31 are --chip c3 / c6 / c5 / p4 / s31", chip);
     eprintln!();
@@ -26,6 +26,8 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, none;");
     eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; C61: waveshare-c61-lcd147, xiao-esp32c61, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; H21: waveshare-h21-lcd147, xiao-esp32h21, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; H4: waveshare-h4-lcd147, xiao-esp32h4, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
     eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, esp32dev, none;");
     eprintln!("                        waveshare-ros-driver,sim=HOST:PORT links a physics simulation and implies --realtime;");
     eprintln!("                        classic, S3, C6: socket:PATH or tcp:HOST:PORT, a board in another process: docs/socket-board.md)");
@@ -457,6 +459,16 @@ pub fn run_cli(default_chip: &str) {
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
         c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, c61, p4 or s31", c); std::process::exit(2) }
+        "h21" | "esp32h21" => { let m = setup_h21(&o); run(m, &o) }
+        "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
+        "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
+        "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, h21, p4 or s31", c); std::process::exit(2) }
+        "h4" | "esp32h4" => { let m = setup_h4(&o); run(m, &o) }
+        "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
+        "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
+        "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, h4, p4 or s31", c); std::process::exit(2) }
     }
 }
 
@@ -1016,6 +1028,66 @@ fn p4_rev3(o: &Opts) -> bool {
         .or_else(|| o.app.as_deref().and_then(|p| head(p, 0)))
         .or_else(|| placed(false).find_map(|p| head(p, 0)))
         .or_else(|| o.flash_image.as_deref().and_then(|p| head(p, 0x2000))).unwrap_or(false)
+}
+
+/// The ESP32-H21: cloned from the H2 setup (see esp32h21/H21-DELTA.md for what is
+/// and is not yet verified on the H21). No socket-board routing here, mirroring
+/// the S31 setup, and no Wi-Fi: there is no `SOC_WIFI_SUPPORTED` in the H21 caps
+/// file, so the Wi-Fi flags are refused up front (the trait defaults would error
+/// anyway) instead of attaching a phantom access point.
+fn setup_h21(o: &Opts) -> esp32h21::Machine {
+    let mut m = esp32h21::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf]), o.flash_mb.unwrap_or(4) << 20);
+    m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
+    for (flag, on) in [("--wifi", !o.wifi.is_empty()), ("--wifi-sta", o.wifi_sta.is_some()), ("--wifi-radius", o.wifi_radius.is_some()), ("--wifi-nearby", !o.wifi_nearby.is_empty())] {
+        if on { eprintln!("{} is not available on the H21: ESP32-H21 has no Wi-Fi (no Wi-Fi MAC)", flag); std::process::exit(2); }
+    }
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+        if on { eprintln!("{} is not available on the H21", flag); std::process::exit(2); }
+    }
+    if let Some(p) = &o.efuse_regs {
+        // H21 DR_REG_EFUSE_BASE 0x600b4000 (IDF v5.5.4
+        // soc/esp32h21/register/soc/reg_base.h:58 — moved from the H2 0x600b0800).
+        let n = load_shared_efuse_regs(&mut m.bus.periph.efuse.ram, 0x600b_4000, p);
+        eprintln!("[emu] loaded {} efuse words from {}", n, p);
+    }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = esp32c61::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-c61-lcd147 or xiao-esp32c61 on the C61", name); std::process::exit(2) });
+    m.bus.attach_board_devices();
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
+    m.bus.board = esp32h21::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-h21-lcd147 or xiao-esp32h21 on the H21", name); std::process::exit(2) });
+    m.bus.attach_board_devices();
+    m
+}
+
+/// The ESP32-H4: cloned from the H2 setup (see esp32h4/H4-DELTA.md — the H4 is a
+/// preview-target scaffold in IDF v5.5.4: dual-core CLIC at 96 MHz, radios/PSRAM/LP
+/// core caps commented out or absent, and no mask ROM exists upstream). No socket-board
+/// routing here, mirroring the H2/S31 setups, and no Wi-Fi/BLE/PSRAM: the Wi-Fi and
+/// PSRAM flags are refused up front (the trait defaults would error anyway) instead of
+/// attaching phantom devices.
+fn setup_h4(o: &Opts) -> esp32h4::Machine {
+    let mut m = esp32h4::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf]), o.flash_mb.unwrap_or(4) << 20);
+    m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
+    for (flag, on) in [("--wifi", !o.wifi.is_empty()), ("--wifi-sta", o.wifi_sta.is_some()), ("--wifi-radius", o.wifi_radius.is_some()), ("--wifi-nearby", !o.wifi_nearby.is_empty())] {
+        if on { eprintln!("{} is not available on the H4: ESP32-H4 is a preview scaffold in IDF v5.5.4 with no modelled Wi-Fi/BLE/802.15.4 radio (radio caps commented out, no radio bases)", flag); std::process::exit(2); }
+    }
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+        if on { eprintln!("{} is not available on the H4", flag); std::process::exit(2); }
+    }
+    if let Some(p) = &o.efuse_regs {
+        // H4 DR_REG_EFUSE_BASE 0x600b1800 (IDF v5.5.4
+        // soc/esp32h4/register/soc/reg_base.h:64).
+        let n = load_shared_efuse_regs(&mut m.bus.periph.efuse.ram, 0x600b_1800, p);
+        eprintln!("[emu] loaded {} efuse words from {}", n, p);
+    }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = esp32h4::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-h4-lcd147 or xiao-esp32h4 on the H4", name); std::process::exit(2) });
+    m.bus.attach_board_devices();
+    m
 }
 
 /// The ESP32-P4, a bare module: 16 MB of flash unless told otherwise, PSRAM with `--psram-mb`.

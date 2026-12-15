@@ -488,6 +488,12 @@ impl Pcr {
     pub fn new() -> Self {
         let mut p = Pcr { ram: RegRam::new() };
         p.ram.write(0x124, 0x3f);           // PLL_DIV_CLK_EN: bits 0..5 each default 1 (pcr_reg.h:1988+)
+        // SARADC_CONF reset defaults CLK_EN=1|REG_CLK_EN=1 (pcr_reg.h:935,949);
+        // SARADC_CLKM_CONF reset DIV_NUM=4|CLKM_EN=1 (pcr_reg.h:982,997). The ADC
+        // drivers RMW both words, but the reset readback is the silicon value
+        // (adc_ll_digi_clk_sel / controller_clk_div read-modify-write them).
+        p.ram.write(0x80, 0x5);
+        p.ram.write(0x84, (1 << 22) | (4 << 12));
         p
     }
     pub fn read(&self, off: u32) -> u32 {
@@ -734,7 +740,7 @@ impl Peripherals {
             // approx — soc/esp32h2/include/soc/clk_tree_defs.h:41-48), not the shared
             // classic pair; the guest's rtc_clk_cal derives every slow-clock timeout
             // (sleep wake targets included) from them.
-            timg: { let mut t = [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)]; for g in &mut t { g.cali_xtal_hz = 32_000_000; g.cali_rtc_slow_hz = 136_000; } t }, gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
+            timg: { let mut t = [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)]; for g in &mut t { g.cali_xtal_hz = 32_000_000; g.cali_rtc_slow_hz = 136_000; } t }, gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: { let mut m = Mcpwm::new(87, 8); m.tick_hz = 32_000_000; m }, pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
             efuse: efuse_h2(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemH2({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemH2({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the H2
@@ -744,7 +750,10 @@ impl Peripherals {
             intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::with_seed(mac_rng_seed(mac)), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
-            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new() }), work_pending: false,
+            // H2 I2S0 is the v2 field layout (MONO bit 6, BITS_MOD [18:14], HALF_SAMPLE_BITS
+            // [26:19], BCK_DIV_NUM in CONF [26:21]; i2s_reg.h:186,282,478,488) with its RX
+            // clock in PCR (sources by SEL: XTAL 32M, PLL_F96M, PLL_F64M, external).
+            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new_v2_pcr(CPU_HZ, [32_000_000, 96_000_000, 64_000_000, 0]), ecc: Default::default(), parlio: crate::parlio::Parlio::new() }), work_pending: false,
             flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM),
         }
     }
@@ -820,7 +829,7 @@ impl Peripherals {
             self.i2c1.set_pins(self.i2c_pin(56).zip(self.i2c_pin(55)));
         }
         if addr == PERIPH_BASE + 0x9603c && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }   // PCR LEDC_CONF +0x3c (pcr_reg.h)
-        if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { self.mcpwm = Mcpwm::new(87, 8); }
+        if addr == PERIPH_BASE + 0x9609c && v & 2 != 0 { let mut m = Mcpwm::new(87, 8); m.tick_hz = 32_000_000; self.mcpwm = m; }
         if addr == PERIPH_BASE + 0x96098 && v & 2 != 0 { self.etm.reset(); self.etm_drain_counters(); }
         let fx = mmio::write32(self, addr, v);
         if (0x6001_3000..=0x6001_3014).contains(&addr) { self.etm_drain_counters(); }
@@ -849,9 +858,17 @@ impl Peripherals {
         }
         if addr == PERIPH_BASE + 0x9609c || addr == PERIPH_BASE + 0x960a0 {
             let conf = self.pcr.read(0x9c); let clock = self.pcr.read(0xa0);
-            // PWM_CLKM_SEL 1 = PLL_F96M (clk_tree_defs.h MCPWM default; the pcr_reg.h
-            // "160MHz" text is a stale C6 template — see H2-DELTA.md). 2 = XTAL, 3 = FOSC.
-            let source = match (clock >> 20) & 3 { 1 => 96_000_000, 2 => 32_000_000, 3 => 17_500_000, _ => 0 };
+            // PWM_CLKM_SEL as the H2 guest HAL encodes it (IDF v5.5.4 hal/esp32h2/include/hal/
+            // mcpwm_ll.h:131-135 mcpwm_ll_group_set_clock_source): 0 = XTAL 32 MHz
+            // (clk_tree_defs.h:148), 2 = PLL_F96M 96 MHz (clk_tree_defs.h:145, the :268
+            // MCPWM_TIMER_CLK_SRC_DEFAULT); 1 and 3 name no guest source (the ll asserts).
+            // This is NOT the C6 encoding (1 = PLL_F160M, hal/esp32c6 mcpwm_ll.h:133-134) nor
+            // the pcr_reg.h:1172-1174 "160MHz" doc text, a stale C6 template. With the C6 table
+            // the IDF driver's default sel=2 read as XTAL, so source/(group*table prescale)
+            // ran at 1/3 rate (16.67 Hz for a programmed 50 Hz, 4500 us for a 1500 us pulse).
+            // `tick_hz` is likewise the H2 Apb-domain rate (96 MHz CPU ÷3, soc.h:140 APB 32 MHz)
+            // at construction; the shared 80 MHz default would advance the counter at 2/5 pace.
+            let source = match (clock >> 20) & 3 { 0 => 32_000_000, 2 => 96_000_000, _ => 0 };
             self.mcpwm.source_hz = source / (((clock >> 12) & 0xff) + 1) as u64;
             self.mcpwm.clock_enabled = conf & 3 == 1 && clock & (1 << 22) != 0 && source != 0;
             self.refresh_optional(0x14);
@@ -1171,7 +1188,7 @@ mod etm_tests {
         Device::write(&mut p.mcpwm, 4, (99 << 8) | 9);
         Device::write(&mut p.mcpwm, 8, 2 | (1 << 3));
         wire(&mut p, 0, 61, 92, true);                       // MCPWM TEZ t0 -> TG0 stop
-        Device::tick(&mut p.mcpwm, 16_000);                  // one wrap
+        Device::tick(&mut p.mcpwm, 6_400);                   // one wrap (6400 Apb ticks at 32 MHz x 80/32)
         assert_ne!(p.timg[0].t[0].config & (1 << 31), 0, "still running before dispatch");
         p.etm_dispatch();
         assert_eq!(p.timg[0].t[0].config & (1 << 31), 0, "TEZ stopped the timer at its tick");

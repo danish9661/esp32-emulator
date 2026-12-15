@@ -15,8 +15,8 @@
 use super::{bytes, Emu, MachineKind};
 use esp_periph::twai::{CanFrame, Twai, FLAG_BRS, FLAG_EXT, FLAG_FD, FLAG_RTR};
 
-/// The controller `ctrl` of a machine, if the chip has one: S3/C3/classic/H2 have TWAI0 only,
-/// the C6 TWAI0/1, the P4 TWAI0/1/2. The P4+C6 co-simulation and the S31 (no CAN base or
+/// The controller `ctrl` of a machine, if the chip has one: S3/C3/classic/H2/H21 have TWAI0 only (H21 TWAI is the Deferred H2 clone, see esp32h21/H21-DELTA.md),
+/// the C5/C6 TWAI0/1, the P4 TWAI0/1/2. The P4+C6 co-simulation and the S31 (no CAN base or
 /// interrupt is verified for it in this tree: IDF v6.1 headers are absent here, and
 /// `esp32s31` references no TWAI/CAN register) answer `None` — unsupported.
 fn ctrl_mut(m: &mut MachineKind, ctrl: u32) -> Option<&mut Twai> {
@@ -25,7 +25,9 @@ fn ctrl_mut(m: &mut MachineKind, ctrl: u32) -> Option<&mut Twai> {
         MachineKind::C3(m) if ctrl == 0 => Some(&mut m.bus.periph.twai),
         MachineKind::Esp32(m) if ctrl == 0 => Some(&mut m.bus.periph.twai),
         MachineKind::C6(m) => m.bus.periph.twai.get_mut(ctrl as usize),
+        MachineKind::C5(m) => m.bus.periph.twai.get_mut(ctrl as usize),
         MachineKind::H2(m) if ctrl == 0 => Some(&mut m.bus.periph.twai[0]),
+        MachineKind::H21(m) if ctrl == 0 => Some(&mut m.bus.periph.twai[0]),
         MachineKind::P4(m) => m.bus.periph.twai.get_mut(ctrl as usize),
         MachineKind::P4Rev3(m) => m.bus.periph.twai.get_mut(ctrl as usize),
         _ => None,
@@ -66,7 +68,9 @@ pub unsafe extern "C" fn esp32sim_can_receive(e: *mut Emu, ctrl: u32, ptr: *cons
         MachineKind::S3(m) => m.sync_irq(),
         MachineKind::C3(m) => m.sync_irq(),
         MachineKind::C6(m) => m.sync_irq(),
+        MachineKind::C5(m) => m.sync_irq(),
         MachineKind::H2(m) => m.sync_irq(),
+        MachineKind::H21(m) => m.sync_irq(),
         MachineKind::Esp32(m) => m.sync_irq(),
         MachineKind::P4(m) => m.sync_irq(),
         MachineKind::P4Rev3(m) => m.sync_irq(),
@@ -94,7 +98,9 @@ pub unsafe extern "C" fn esp32sim_can_take(e: *mut Emu) -> usize {
         MachineKind::C3(m) => drain(&mut m.bus.periph.twai, 0, &mut out),
         MachineKind::Esp32(m) => drain(&mut m.bus.periph.twai, 0, &mut out),
         MachineKind::C6(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
+        MachineKind::C5(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
         MachineKind::H2(m) => drain(&mut m.bus.periph.twai[0], 0, &mut out),
+        MachineKind::H21(m) => drain(&mut m.bus.periph.twai[0], 0, &mut out),
         MachineKind::P4(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
         MachineKind::P4Rev3(m) => for (i, t) in m.bus.periph.twai.iter_mut().enumerate() { drain(t, i as u32, &mut out); },
         _ => {}
@@ -170,6 +176,57 @@ mod tests {
             assert_eq!(esp32sim_can_receive(e, 0, data.as_ptr(), 32, 0x100, FLAG_FD | FLAG_BRS), 2, "FD frame on a classic controller");
             assert_eq!(esp32sim_can_receive(e, 0, data.as_ptr(), 9, 0x100, 0), 2, "9-byte classic frame");
             assert_eq!(esp32sim_can_receive(e, 9, data.as_ptr(), 1, 0x100, 0), 1, "no such controller");
+            esp32sim_delete(e);
+        }
+    }
+
+    fn c5_write(e: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: e is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *e };
+        let MachineKind::C5(m) = &mut emu.m else { panic!("C5 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    fn c5_read(e: *mut Emu, addr: u32) -> u32 {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: e is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *e };
+        let MachineKind::C5(m) = &mut emu.m else { panic!("C5 bridge machine") };
+        m.bus.read32(addr).unwrap()
+    }
+
+    /// C5 dispatch mirrors C6 (`twai[0..2]`, classic): a reset-state controller answers
+    /// rc 3 (not rc 1, no controller), ctrl 2 is rc 1; after the guest exits reset mode
+    /// through MODE, an injected frame lands in the RX window, and a guest TX drains
+    /// through `esp32sim_can_take` on ctrl 0.
+    #[test]
+    fn c5_twai_reset_rc_inject_and_tx_drain() {
+        use crate::esp32sim_new_bridge;
+        let data = [0xab, 0xcd];
+        let tx = [3u8, 0x20, 0x00, 1, 2, 3]; // window: dlc 3, id 0x100 (<< 5, BE), data 1, 2, 3
+        // SAFETY: board name and data outlive the calls; the emulator is deleted below.
+        unsafe {
+            let e = esp32sim_new_bridge(b"esp32c5".as_ptr(), 7, 4, 0);
+            assert!(!e.is_null(), "bare C5 bridge emulator must construct");
+            assert_eq!(esp32sim_can_receive(e, 0, data.as_ptr(), 2, 0x123, 0), 3, "C5 TWAI0 in reset");
+            assert_eq!(esp32sim_can_receive(e, 1, data.as_ptr(), 2, 0x123, 0), 3, "C5 TWAI1 in reset");
+            assert_eq!(esp32sim_can_receive(e, 2, data.as_ptr(), 2, 0x123, 0), 1, "no C5 TWAI2");
+            for i in 0..4 { c5_write(e, 0x6000_b050 + 4 * i as u32, 0xff); } // AMR: accept-all (reset-mode window)
+            c5_write(e, 0x6000_b000, 1 << 3); // TWAI0 MODE: AFM set, RM clear (exit reset)
+            assert_eq!(esp32sim_can_receive(e, 0, data.as_ptr(), 2, 0x123, 0), 0, "running TWAI0 takes the frame");
+            assert_eq!(c5_read(e, 0x6000_b074), 1, "RMC counts the injected frame");
+            let win: Vec<u8> = (0..5).map(|i| c5_read(e, 0x6000_b040 + 4 * i) as u8).collect();
+            assert_eq!(win, [2, 0x24, 0x60, 0xab, 0xcd], "RX window: dlc, id 0x123 << 5 BE, data");
+            for (i, b) in tx.iter().enumerate() { c5_write(e, 0x6000_b040 + 4 * i as u32, u32::from(*b)); }
+            c5_write(e, 0x6000_b004, 1); // CMR: TR
+            assert_eq!(esp32sim_can_take(e), 1, "guest TX drains");
+            assert_eq!(esp32sim_can_ctrl(e, 0), 0);
+            assert_eq!(esp32sim_can_id(e, 0), 0x100);
+            assert_eq!(esp32sim_can_len(e, 0), 3);
+            assert_eq!(std::slice::from_raw_parts(esp32sim_can_ptr(e, 0), 3), [1, 2, 3]);
             esp32sim_delete(e);
         }
     }

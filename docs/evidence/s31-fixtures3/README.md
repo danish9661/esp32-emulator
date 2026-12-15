@@ -1,47 +1,165 @@
-# ESP32-S31 FIXEDBIN stimulus fixtures #3 — BLOCKED-disk (audit prep only)
+# ESP32-S31 FIXEDBIN stimulus fixtures #3 — built + native-booted (resume lane)
 
-Branch `agent/s31-fixtures3`, base `39e6ba4d` (md tip at lane start). **No
-fixture was built or boot-proved in this lane**: the hard ≥8G-free disk gate
-failed at lane start and worsened, so per instructions this lane did audit
-prep only — sources, build script, and this evidence. There are no binaries
-in `esp32s31/firmware/` from this lane and no boot serials; every verdict
-below is `NOT RUN`, not a pass/fail claim. No engine files were changed.
+Branch `agent/s31-fixtures3`, base `39e6ba4d` (md tip at audit-lane start).
+Audit lane (`5b24408f`): sources + build script + this evidence only, disk
+≥8G gate failed throughout (see Environment history). **Resume lane
+(2026-12-15, this update)**: disk gate met (8.0G free, parent instruction:
+abort a phase BLOCKED-disk only below 6G, re-checked before each build),
+IDF v6.1 shallow-fetched into this worktree's scratch only, all five
+fixtures built (`ninja -j2`), merged, and booted natively with a CLI built
+from this worktree (shared target, `CARGO_BUILD_JOBS=2`). Results per rung
+below; verbatim serials are in the resume section. No engine files changed
+(`cargo test -p esp32s31 --lib`: 322 passed).
 
 ## Environment and gates (observed values)
 
-- Disk (`df -h /home`): **4.8G free at lane start** (167G volume, 159G used,
-  98%), 4.5G after worktree creation, **3.7G at last check** (other lanes
-  share the volume and were consuming it). Gate ≥8G: **FAILED throughout** —
-  no IDF fetch, no fixture builds, no cargo verification were started.
-- RAM (`free -m` available): 5977 MiB at first check, 5621 MiB, 5306 MiB at
-  last check — above the 5120 MiB gate, but irrelevant while disk-blocked.
-- IDF tree: **absent**. `wt-esp32-s31fix2/.tmp-vitest/esp-idf` does not exist
-  (lane #2 removed its scratch after capture, per
-  `docs/evidence/s31-fixtures2/README.md`), and a bounded find across
-  `~/Documents/simulator` found no other IDF tree / `esp_cam_ctlr_dvp.h`.
-  The camera-driver audit therefore rests on lane #2's recorded evidence at
-  the same pin (below), not a fresh tree grep.
-- Worktree: `/home/danish1075/Documents/simulator/wt-esp32-s31fix3` on
-  `agent/s31-fixtures3` from `md` (`39e6ba4d`). Scratch confined to its
-  `.tmp-vitest/` (one fake flasher-args JSON used to test the verification
-  snippet; deleted).
+Audit lane history: disk (`df -h /home`) **4.8G free at lane start**, 4.5G
+after worktree creation, **3.7G at last check** — ≥8G gate FAILED throughout,
+no builds started. RAM 5977→5306 MiB. IDF tree absent then (lane #2 removed
+its scratch); camera audit rested on lane #2 evidence at the same pin.
 
-## Ladder verdicts
+Resume lane (2026-12-15): disk **8.0G free at start**, re-checked before
+each build phase (13G at espnow, 14G at usbhost builds, 11–12G at
+camcap/sleep — other lanes' cleanups moved it both ways; never <6G abort
+threshold). RAM gate ≥5120 MiB bounded 20 min per build script invocation
+(waits observed: secread 4985→5917, usbhost 4313→5255 over ~2 min,
+camcap 5097→5316). IDF: shallow fetch `fff9895c…` + submodules into
+`.tmp-vitest/esp-idf` only (679M). Toolchain `esp-15.2.0_20251204` riscv32
++ gdb 17.1 already in `~/.espressif` (checked first, not re-fetched);
+`export.sh` was bypassed (it demands xtensa/gdb/ulp tool versions that are
+absent) in favour of the equivalent manual env: `IDF_PATH`, `IDF_PYTHON_ENV_PATH=idf6.1_py3.14_env`,
+`ESP_IDF_VERSION=6.1`, `ESP_ROM_ELF_DIR=~/.espressif/tools/esp-rom-elfs/20241011`,
+PATH = pyenv + riscv bin + `$IDF_PATH/tools`. ROM ELF for boots:
+`.tmp-vitest/esp32s31_rev0_rom.elf` (FE copy, sha256 `a52ad751…87`).
+Worktree: `wt-esp32-s31fix3`; scratch confined to its `.tmp-vitest/`.
+
+## Ladder verdicts (resume lane)
 
 | Rung | Fixture | Verdict |
 |---|---|---|
-| 1 | Secread (`s31-secread`) | NOT RUN (disk). Source + audit ready. |
-| 2 | ESP-NOW (`s31-espnow`) | NOT RUN (disk). Native = TX-side only; RX needs the wasm bridge (audit below). |
-| 3 | USB-host (`s31-usbhost`) | NOT RUN (disk). Guest shape proven on P4; S31 gadget-peer attach is wasm/engine-test only, no CLI flag (audit below). |
-| 4 | Camera capture (`s31-camcap`) | NOT RUN (disk). Driver presence: EXISTS at the pin per lane #2; capture attempt source ready, signature verify-first. |
-| 5 | Sleep (`s31-sleep`) | NOT RUN (disk). Engine model is unit-tested timer-only; deep-wake RTC retention is an open check. |
+| 1 | Secread | **BUILT + BOOTED PASS** (unseeded zero readback, `SECREAD_DONE`). |
+| 2 | ESP-NOW | **BUILT + BOOTED PASS (TX ceiling)**; RX needs wasm bridge (no CLI flag, no existing bridge RX harness in repo). |
+| 3 | USB-host | **BUILT + BOOTED PASS (bare baseline)** `INSTALL:0/CLIENT:0/NO_DEVICE/DONE no_device`; gadget-peer ENUM is bridge-only. |
+| 4 | Camera capture | **BUILT + BOOTED, capture BLOCKED at START** (`CAM_START err=0x106` NOT_SUPPORTED after buffer supplied; reaches `CAMCAP_DONE`, no frames — as expected with no sensor). |
+| 5 | Sleep | **BUILT, BOOT BLOCKED-engine**: light-sleep timer wake never delivered; `HP_SYS_HP_WDT0_RESET` instead, deep stage unreachable. |
 
-Prepared (this commit): `tools/s31-{secread,espnow,usbhost,camcap,sleep}/`
+Prepared (audit commit): `tools/s31-{secread,espnow,usbhost,camcap,sleep}/`
 (each `main/main.c` + `CMakeLists.txt` ×2 + `sdkconfig.defaults` mirroring
 `tools/s31-hello/`), `tools/build-s31-fixtures3.sh` (fixtures#2 conventions:
-≥8G disk gate, ≥5120 MiB RAM gate bounded 20 min, `ninja -j2`, merged bins,
-plus a `flasher_args.json` offset verification before merge; `sh -n` clean
-and the Python check exercised on a synthetic flasher-args file).
+≥5120 MiB RAM gate bounded 20 min, `ninja -j2`, merged bins, plus a
+`flasher_args.json` offset verification before merge; resume lane lowered
+its disk gate 8G→6G per parent instruction and re-checks per fixture).
+
+## Resume-lane results (2026-12-15)
+
+Builds: `ONLY=s31-<fix> sh tools/build-s31-fixtures3.sh` per fixture
+(disk+RAM gates in-script, logged values in Environment). Boots:
+`esp32sim-s31` built from this worktree (shared target, JOBS=2, 1m49s),
+`--rom .tmp-vitest/esp32s31_rev0_rom.elf --boot rom --board none --console
+uart0 --no-dump --flash-image esp32s31/firmware/s31-<fix>-merged.bin`.
+Every build's bootloader is `961c63ad…` (this toolchain; the hello pin is
+`d60f6fac…` — same divergence lane #1 recorded) and partition table
+`7f00b6c0…` (hello pin). Merged offsets verified vs `flasher_args.json`
+(0x2000/0x8000/0x10000) before every merge.
+
+| Fixture | app sha256 | merged sha256 | bytes (app/merged) |
+|---|---|---|---|
+| s31-secread | `442747d0…f2e` | `1cc445e1…677` | 183K / 247K |
+| s31-espnow | `fd79909f…b97` | `63a69312…841` | 837K / 901K |
+| s31-usbhost | `ab2f2f0f…a87` | `4adb7eb6…799` | 239K / 303K |
+| s31-camcap | `1b6beeaa…828` | `5ca851f7…299` | 216K / 280K |
+| s31-sleep | `dc8c137b…ec7` | `bdd5ce51…71571` | 202K / 266K |
+
+Verify-first outcomes (tree greps at pin `fff9895c…`, source fixes applied):
+- secread: API is `esp_flash_encryption_enabled()` (`esp_flash_encrypt.h:42`,
+  deprecated in favour of `esp_efuse_is_flash_encryption_enabled`);
+  `esp_secure_boot_v2_enabled` does not exist — `esp_secure_boot_enabled()`
+  (`esp_secure_boot.h:104`). Our reg pointer renamed `EFUSE`→`EFUSE_REGS`
+  (collides with `extern efuse_dev_t EFUSE` via `esp_secure_boot.h`).
+- espnow: no `esp_now` component in v6.1 (`esp_now.h` lives in `esp_wifi`;
+  REQUIRES `esp_wifi` only); send-cb type is
+  `(const esp_now_send_info_t *, esp_now_send_status_t)` (`esp_now.h:127`).
+- usbhost: no in-tree `components/usb`; host lib is registry
+  `espressif/usb` **1.6.1** (manifest added; its targets include esp32s31,
+  `SOC_USB_OTG_SUPPORTED=1`). API shapes matched source exactly; `esp_timer`
+  added to REQUIRES.
+- camcap: `esp_cam_ctlr_receive(handle, trans, timeout_ms)`
+  (`esp_cam_ctlr.h:80`), field is `received_size` (`esp_cam_ctlr_types.h:34`).
+  `bk_buffer_dis=1` without a buffer callback asserts at start
+  (`esp_cam_ctlr_dvp_cam.c:178`); `bk_buffer_dis=0` fails `CAM_NEW err=0x101`
+  (internal buffer alloc). Final shape: `on_get_new_trans` callback
+  supplying a user buffer (driver test-app pattern).
+- sleep: `esp_deep_sleep_start()` is `void __noreturn__` (`esp_sleep.h:692`).
+
+Verbatim boot serials (guest lines; full stdout boots committed beside this
+README as `docs/evidence/s31-fixtures3/<fix>-boot.stdout.txt`):
+
+Secread (PASS, 0 exceptions):
+```text
+EFUSE_DATE=0x02509194
+EFUSE_DATA1=0x00000000 DATA2=0x00000000 DATA3=0x00000000 DATA5=0x00000000
+FLASHENC_ENABLED=0 FLASHENC_CNT=0 KEY_PURPOSE0=0
+SECBOOT_ENABLED=0 SECBOOT_SHA384=0
+IDF_FLASHENC_ENABLED=0
+IDF_SECBOOT_ENABLED=0
+SECREAD_DONE
+```
+
+ESP-NOW (PASS TX ceiling; CLI has no espnow flag — `grep cli/src/` empty —
+and no bridge RX harness exists in `wasm/openhw-probe/`; stderr:
+`[emu] wifi: 1 frames sent by the station, 0 received`):
+```text
+ESPNOW_INIT err=0x0
+ESPNOW_SEND_CB status=0
+ESPNOW_SEND err=0x0
+ESPNOW_TX cb_seen=1 status=0
+ESPNOW_DONE
+```
+
+USB-host (PASS bare baseline; stderr note: 1 refused reg write `0x20359030`):
+```text
+USBHOST_READY
+USBHOST_INSTALL:0
+USBHOST_CLIENT:0
+USBHOST_NO_DEVICE
+USBHOST_DONE no_device
+```
+
+Camera capture (BLOCKED at START, reaches DONE; no frames as expected):
+```text
+CAM_BUF ok
+CAM_NEW err=0x0 handle=0x2f07b2f8
+CAM_CBS err=0x0
+CAM_ENABLE err=0x0
+CAM_START err=0x106 new_trans=1
+CAM_CTRL_AFTER_START=0x00000000 CAM_CTRL1_AFTER_START=0x00000000
+CAM_RECV skipped start_failed
+CAMCAP_DONE
+```
+`0x106` = `ESP_ERR_NOT_SUPPORTED` from the DVP `start_trans` chain
+(`esp_cache_msync`/`gdma_start`, `esp_cam_ctlr_dvp_cam.c:154-195`,
+`esp_cam_ctlr_dvp_gdma.c:162-176`) after the callback supplied the buffer;
+stderr also shows LCDCAM `0x20396004/08` writes refused (dropped) by the
+engine model. Earlier shapes: `bk_buffer_dis=1`+no callback →
+`assert failed: esp_cam_ctlr_dvp_start_trans …:178` reboot loop;
+`bk_buffer_dis=0` → `CAM_NEW err=0x101`/`CAMCAP_BAD stage=new`.
+
+Sleep (BLOCKED-engine; one `HP_SYS_HP_WDT0_RESET` in 20 emulated s,
+`SLEEP_LIGHT_WAKE` never printed, deep stage unreachable):
+```text
+SLEEP_BOOT stage=0x00000000 reset_reason=1
+SLEEP_LIGHT_ENTER
+SLEEP_LIGHT_ARM err=0x0
+rst:0x7 (HP_SYS_HP_WDT0_RESET),boot:0x10 (SPI_FAST_FLASH_BOOT)
+W (6) boot.esp32s31: PRO CPU has been reset by WDT.
+SLEEP_BOOT stage=0x00000000 reset_reason=6
+SLEEP_LIGHT_ENTER
+SLEEP_LIGHT_ARM err=0x0
+```
+Pinpoint: IDF light-sleep entry does not resume on the modelled PMU timer
+wake (`esp32s31/src/sleep.rs`); the HP WDT fires/reset during light sleep
+instead. RTC_NOINIT magic retention across deep wake remains untested
+(deep stage never reached).
 
 ## Rung audits (what the resume lane can rely on)
 
@@ -160,11 +278,15 @@ or the merged asset at offset 0. Flash 2 MiB, board `none` for all five
   addr=1`, `USBHOST_ENUM:303a:4001`, `USBHOST_DONE enumerated`. Without
   the gadget component: `USBHOST_NO_DEVICE` baseline.
 - **Camera capture** (candidate `esp32sim-camcap-s31`): board `none`, no
-  attrs. Expect `CAM_NEW err=0x0`, `CAM_ENABLE err=0x0`, `CAM_START err=…`,
-  `CAM_RECV err=… recv_size=0`, `CAMCAP_DONE`. Do not assert frames.
-- **Sleep** (candidate `esp32sim-sleep-s31`): board `none`. Expect
-  `SLEEP_LIGHT_WAKE … cause=… TIMER`, `SLEEP_DEEP_ENTER`, ROM deep-sleep
-  reset line, `SLEEP_DEEP_WAKE … TIMER`, `SLEEP_DONE` in one run.
+  attrs. Native-verified lines: `CAM_NEW/CAM_CBS/CAM_ENABLE err=0x0`,
+  `CAM_START err=0x106 new_trans=1`, `CAMCAP_DONE`. Do not assert frames
+  or start-ok until the engine LCDCAM/GDMA path accepts the start.
+- **Sleep** (candidate `esp32sim-sleep-s31`): board `none`. **Blocked
+  engine-side** (resume boot above): light wake never returns,
+  `HP_SYS_HP_WDT0_RESET` instead. Cell must stay skipped until the S31
+  light-sleep timer-wake model lands; then expect `SLEEP_LIGHT_WAKE …
+  cause=… TIMER`, `SLEEP_DEEP_ENTER`, `SLEEP_DEEP_WAKE … TIMER`,
+  `SLEEP_DONE` in one run.
 
 ## Resume checklist (when disk ≥8G free)
 
@@ -178,7 +300,7 @@ git -C .tmp-vitest/esp-idf checkout FETCH_HEAD
 git -C .tmp-vitest/esp-idf submodule update --init --depth 1 --jobs 4
 bash .tmp-vitest/esp-idf/install.sh esp32s31
 # 2. Verify-first greps (3 known-uncertain API surfaces):
-grep -rn "esp_flash_encrypt_enabled" $IDF_PATH/components/spi_flash/include/
+grep -rn "esp_flash_encryption_enabled" $IDF_PATH/components/bootloader_support/include/
 grep -rn "esp_secure_boot_v2_enabled\|esp_secure_boot_enabled" $IDF_PATH/components/bootloader_support/include/ $IDF_PATH/components/esp_hw_support/include/ 2>/dev/null
 grep -rn "esp_cam_ctlr_receive\|esp_cam_ctlr_trans_t" $IDF_PATH/components/esp_driver_cam/include/
 # 3. Build (disk/RAM gates in-script; ONLY= per fixture, ~2 fix rounds each):
@@ -194,12 +316,17 @@ TMPDIR=$PWD/.tmp-vitest CARGO_TARGET_DIR=<shared> CARGO_BUILD_JOBS=2 \
   cargo test -p esp32s31 --lib
 ```
 
-## Verification (this lane)
+## Verification (resume lane)
 
-- `sh -n tools/build-s31-fixtures3.sh` clean; its `flasher_args.json`
-  offset check exercised against a synthetic file (offsets → filenames OK).
-- `cargo test -p esp32s31 --lib`: **NOT RUN** — disk gate failed; the lane
-  changed no engine files, so the baseline claim is `git status`-based
-  (only `tools/s31-*`, `tools/build-s31-fixtures3.sh`, this evidence).
-- No merged/app binaries committed (none built). Scratch kept to
-  `<worktree>/.tmp-vitest/` only.
+- `sh -n tools/build-s31-fixtures3.sh` clean (gate edit only); every
+  build's `flasher_args.json` offsets verified in-script before merge.
+- Boots: secread/espnow/usbhost/camcap/sleep all booted from the committed
+  merged binaries on the worktree-built CLI (verbatim lines above;
+  camcap's first two guest shapes are recorded as findings, final shape
+  is the committed source). Sleep boot is BLOCKED-engine (above).
+- `TMPDIR=$PWD/.tmp-vitest CARGO_TARGET_DIR=<sperte>/target
+  CARGO_BUILD_JOBS=2 cargo test -p esp32s31 --lib`: **322 passed, 0 failed**
+  (no engine files changed; CLI binary rebuilt from this worktree in 1m49s,
+  shared target).
+- Scratch kept to `<worktree>/.tmp-vitest/` only (IDF tree, projects,
+  logs, ROM copy). Audit lane's `sh -n`/synthetic-flasher-args checks stand.

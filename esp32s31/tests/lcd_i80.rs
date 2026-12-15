@@ -172,6 +172,58 @@ fn lcdcam_block_is_gated_until_clocked() {
     assert_eq!(m.bus.read32(LCD_CAM + 0xfc).unwrap(), 38_814_224, "LC_DATE default");
 }
 
+/// The sourced DVP guest sequence (IDF v6.1 esp_cam_ctlr_dvp_init,
+/// esp_cam_ctlr_dvp_cam.c:351-360, which esp_cam_new_dvp_ctlr calls unless
+/// pin_dont_init is set — esp_cam_ctlr_dvp.h:75): cam_ll_enable_bus_clock
+/// (cam_ll.h:32-39) sets LCDCAM_CLK_EN bit2 at HP_SYS+0x154 and
+/// APB_CLK_EN/SYS_CLK_EN bits 0/2 at +0x14c, cam_ll_reset_register pulses
+/// rst bits 1/3 at +0x14c, cam_ll_enable_clk/select_clk_src set CAM_CLK_EN
+/// bit2 + src sel 1 at +0x158. Every write must be accepted in order (no
+/// engine refusal), and the CAM_CTRL/CAM_START writes that follow
+/// (cam_hal_init / cam_hal_start_streaming) latch with capture active.
+/// The s31-camcap fixture sets pin_dont_init=1 without calling dvp_init, so
+/// on silicon (and here) its CAM_CTRL writes are correctly dropped: the
+/// gate predicate is the guest-programmed APB_CLK_EN, not an engine guess.
+#[test]
+fn dvp_init_clock_sequence_opens_cam_gate_in_order() {
+    const LCDCAM_CORE: u32 = 0x2058_7154; // HP_SYS_CLKRST lcdcam_lcdcam_ctrl0 (+0x154)
+    const LCDCAM_CAM: u32 = 0x2058_7158; // HP_SYS_CLKRST lcdcam_cam_ctrl0 (+0x158)
+    let mut m = esp32s31::machine([0; 6], 1 << 20);
+    let rmw = |m: &mut esp32s31::Machine, addr: u32, f: &dyn Fn(u32) -> u32| {
+        let v = f(m.bus.read32(addr).unwrap());
+        m.bus.write32(addr, v).unwrap();
+    };
+    // Unclocked: the gate drops CAM_CTRL and counts the refusal.
+    m.bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap();
+    assert_eq!(m.bus.inner.periph.lcdcam.cam_ctrl, 0, "unclocked CAM_CTRL does not latch");
+    assert!(m.bus.inner.refused.contains_key(&(LCD_CAM + 4)), "unclocked write refused");
+    m.bus.inner.refused.clear();
+    // Startup LL default: shared core clock src sel = 1 while disabled (clk_gate_ll.h:158).
+    m.bus.write32(LCDCAM_CORE, 1).unwrap();
+    // cam_ll_enable_bus_clock: clk_en bit2 at +0x154 (RMW), apb+sys clk_en at +0x14c.
+    rmw(&mut m, LCDCAM_CORE, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | 1);
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 2));
+    // cam_ll_reset_register: apb_rst_en (bit1) and rst_en (bit3) pulses at +0x14c.
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 1));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v & !(1 << 1));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 3));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v & !(1 << 3));
+    // cam_ll_enable_clk + cam_ll_select_clk_src(PLL160M=1) at +0x158.
+    rmw(&mut m, LCDCAM_CAM, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CAM, &|v| (v & !3) | 1);
+    assert!(m.bus.inner.refused.is_empty(), "clock sequence refused somewhere: {:?}", m.bus.inner.refused);
+    assert_eq!(m.bus.read32(LCDCAM_CORE).unwrap() & 0b111, 0b101, "src sel 1 kept, LCDCAM_CLK_EN set");
+    assert_eq!(m.bus.read32(LCDCAM_CLOCK).unwrap(), 0b101, "APB+SYS clk_en set, reset bits cleared");
+    assert_eq!(m.bus.read32(LCDCAM_CAM).unwrap() & 0b111, 0b101, "CAM_CLK_EN + src sel 1");
+    // cam_hal_init/enable writes now latch: CAM_CLK_SEL=1, then CAM_START.
+    m.bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap();
+    m.bus.write32(LCD_CAM + 0x08, 1 << 29).unwrap();
+    assert!(m.bus.inner.refused.is_empty(), "CAM writes refused after dvp_init sequence: {:?}", m.bus.inner.refused);
+    assert_eq!(m.bus.read32(LCD_CAM + 0x04).unwrap() >> 29, 1, "CAM_CTRL latched");
+    assert!(m.bus.inner.periph.lcdcam.running() && m.bus.inner.periph.lcdcam.cam_active(), "started capture clocks");
+}
+
 /// AXI-GDMA topping of the i80 FIFO (trigger LCD0=0, gdma_channel.h:26,58;
 /// the S31 has no LCD DMA-enable/AHB-select bit in lcd_cam_reg.h, so the
 /// running state + a running trigger-0 OUT channel is the whole gate, as on
@@ -355,4 +407,94 @@ fn rgb_vsync_reaches_clic_source_13_and_clears_on_wtc() {
     assert_eq!(m.bus.read32(LCD_CAM + 0x68).unwrap(), 0, "WTC clears the raw bit");
     assert_eq!(m.bus.read32(esp32s31::interrupts::MATRIX_BASE + 0x2a8).unwrap() & (1 << 13), 0, "cleared at the matrix");
     assert_eq!(m.bus.inner.refresh_irq(0x1f), None, "CLIC withheld after WTC clear");
+}
+
+/// Regression for the s31-camcap `CAM_START err=0x106` pinpoint
+/// (docs/evidence/s31-camcap-0x106/): the guest-visible refusal is
+/// esp_cache_msync returning ESP_ERR_NOT_SUPPORTED for a frame buffer
+/// outside the S31 cacheable windows (flash 0x4000_0000.., PSRAM
+/// 0x5000_0000..; IDF v6.1 cache_ll.h cache_ll_vaddr_to_cache_level_id,
+/// esp_cache_msync.c) — guest software, before any LCDCAM/GDMA write.
+/// The fixture's second omission is engine-visible and asserted here:
+/// pin_dont_init=1 without esp_cam_ctlr_dvp_init means APB_CLK_EN is
+/// never set, so CAM_CTRL/CAM_CTRL1 writes are dropped (as on silicon).
+/// With the sourced dvp_init clock sequence the same writes latch,
+/// CAM_START runs, and a staged board frame scatters through the AXI-
+/// GDMA CAM0 IN channel into the guest descriptors.
+#[test]
+fn camcap_fixture_shape_refused_then_dvp_init_sequence_delivers_gdma_frame() {
+    const LCDCAM_CORE: u32 = 0x2058_7154; // HP_SYS_CLKRST lcdcam_lcdcam_ctrl0 (+0x154)
+    const LCDCAM_CAM: u32 = 0x2058_7158; // HP_SYS_CLKRST lcdcam_cam_ctrl0 (+0x158)
+    let mut m = esp32s31::machine([0; 6], 1 << 20);
+    let rec = Recorder {
+        camera: Some(Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8])),
+        ..Recorder::default()
+    };
+    m.bus.board = Box::new(rec);
+    // Fixture shape: no dvp_init clock sequence (pin_dont_init=1). The
+    // precise engine refusal point: nothing latches, both CAM writes refused.
+    m.bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap(); // CAM_CLK_SEL
+    m.bus.write32(LCD_CAM + 0x08, 1 << 29).unwrap(); // CAM_START
+    assert_eq!(m.bus.inner.periph.lcdcam.cam_ctrl, 0, "unclocked CAM_CTRL does not latch");
+    assert!(m.bus.inner.refused.contains_key(&(LCD_CAM + 4)), "CAM_CTRL refused pre-clock");
+    assert!(m.bus.inner.refused.contains_key(&(LCD_CAM + 8)), "CAM_CTRL1 refused pre-clock");
+    assert!(!m.bus.inner.periph.lcdcam.running() && !m.bus.inner.periph.lcdcam.cam_active());
+    m.bus.inner.refused.clear();
+    // Sourced esp_cam_ctlr_dvp_init sequence (see
+    // dvp_init_clock_sequence_opens_cam_gate_in_order for citations).
+    let rmw = |m: &mut esp32s31::Machine, addr: u32, f: &dyn Fn(u32) -> u32| {
+        let v = f(m.bus.read32(addr).unwrap());
+        m.bus.write32(addr, v).unwrap();
+    };
+    m.bus.write32(LCDCAM_CORE, 1).unwrap();
+    rmw(&mut m, LCDCAM_CORE, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | 1);
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 1));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v & !(1 << 1));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 3));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v & !(1 << 3));
+    rmw(&mut m, LCDCAM_CAM, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CAM, &|v| (v & !3) | 1);
+    assert!(m.bus.inner.refused.is_empty(), "dvp_init sequence refused: {:?}", m.bus.inner.refused);
+    // Arm the CAM0 IN channel (two IN descs, 4+6 byte slots into DST).
+    const DA: u32 = SRAM + 0x2000;
+    const DB: u32 = SRAM + 0x2100;
+    const DST: u32 = SRAM + 0x3000;
+    for a in 0..8u32 {
+        m.bus.write8(DST + a, 0).unwrap();
+    }
+    m.bus.write32(DA, (1 << 31) | 3).unwrap();
+    m.bus.write32(DA + 4, DST).unwrap();
+    m.bus.write32(DA + 8, DB).unwrap();
+    m.bus.write32(DB, (1 << 31) | 5).unwrap();
+    m.bus.write32(DB + 4, DST + 3).unwrap();
+    m.bus.write32(DB + 8, 0).unwrap();
+    let ch = &mut m.bus.inner.axi_dma.gdma.inp[0];
+    ch.running = true;
+    ch.peri_sel = 0; // CAM0 on AXI-GDMA trigger 0
+    ch.desc = DA;
+    m.bus.inner.periph.lcdcam.frame_cycles = 1000;
+    m.bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap(); // CAM_CLK_SEL = 1
+    m.bus.write32(LCD_CAM + 0x64, 1 << 2).unwrap(); // CAM_VSYNC int enable
+    tick(&mut m, 1000); // VSYNC stages the board frame
+    assert_eq!(m.bus.inner.periph.lcdcam.frames, 1);
+    m.bus.write32(LCD_CAM + 0x70, 1 << 2).unwrap(); // clear CAM_VSYNC raw
+    m.bus.write32(LCD_CAM + 0x04, 1 << 29).unwrap();
+    m.bus.write32(LCD_CAM + 0x08, (1 << 29) | 7).unwrap(); // CAM_START | REC_DATA_BYTELEN=7
+    assert!(m.bus.inner.periph.lcdcam.running() && m.bus.inner.periph.lcdcam.cam_active(), "started after dvp_init sequence");
+    assert!(m.bus.inner.refused.is_empty(), "CAM writes refused after dvp_init: {:?}", m.bus.inner.refused);
+    tick(&mut m, 50); // blanking scatters nothing
+    assert_eq!(m.bus.inner.axi_dma.gdma.inp[0].buf_pos, 0);
+    tick(&mut m, 125);
+    assert_eq!(m.bus.inner.axi_dma.gdma.inp[0].buf_pos, 2);
+    tick(&mut m, 375); // 8th byte hits REC_DATA_BYTELEN EOF
+    assert_eq!(m.bus.read32(DA).unwrap(), 3 | (3 << 12), "first IN desc closed full, owner back to CPU");
+    assert_eq!(m.bus.read32(DB).unwrap(), 5 | (5 << 12) | (1 << 30), "tail closed with SUC_EOF");
+    let inp = &m.bus.inner.axi_dma.gdma.inp[0];
+    assert_eq!(inp.int_raw & 3, 3, "IN_DONE + IN_SUC_EOF");
+    assert_eq!(inp.eof_desc, DB);
+    for i in 0..8u32 {
+        assert_eq!(m.bus.read8(DST + i).unwrap(), (i + 1) as u8, "guest buffer byte {i}");
+    }
 }

@@ -195,6 +195,42 @@ impl SocBus {
         match size { 1 => (w >> ((addr & 3) * 8)) & 0xff, 2 => (w >> ((addr & 2) * 8)) & 0xffff, _ => w }
     }
 
+    /// SYSTEM RTC fast-memory CRC completion, at the guest's CRC_START write
+    /// (`rtc_deep_sleep_start` entry, esp32c3/src/sleep.rs): synchronous, as
+    /// the classic mount's `memory_crc` (esp32/src/periph.rs). FINISH/result
+    /// are hardware-owned: a config write with START clear clears FINISH,
+    /// START computes over the configured words and sets FINISH, START stays
+    /// set until the guest clears it, and the result survives that clear.
+    /// ADDR is a word index [19:9], LEN is words-1 [30:20] (IDF v5.5.4
+    /// soc/esp32c3/register/soc/system_reg.h:734-758, result at +0x4c
+    /// :760-766); overflow of ADDR+LEN wraps the 11-bit word address, an
+    /// unverified model choice as on classic (no guest range in the suites
+    /// overflows: the guest uses addr 0, len 0x7ff). The C3 has only the one
+    /// 8 KiB RTC memory (soc/esp32c3/include/soc/soc.h:164-167), here
+    /// `rtc_slow` at 0x5000_0000, so the CRC covers that buffer. The shared
+    /// CRC-32/ISO-HDLC (`esp_soc::wifi::fcs`) is a deterministic
+    /// approximation: the hardware polynomial is not in the IDF headers, and
+    /// internal consistency (the ROM recomputes over the same buffer at
+    /// wake) is all this model claims.
+    #[cold]
+    #[inline(never)]
+    fn rtc_fastmem_crc(&mut self, conf: u32) {
+        if conf & (1 << 8) == 0 {
+            self.periph.system.ram.write(0x48, conf & !(1 << 31));
+            return;
+        }
+        let start = ((conf >> 9) & 0x7ff) as usize * 4;
+        let len = (((conf >> 20) & 0x7ff) as usize + 1) * 4;
+        let crc = if start + len <= self.rtc_slow.len() {
+            esp_soc::wifi::fcs(&self.rtc_slow[start..start + len])
+        } else {
+            let data: Vec<u8> = (0..len).map(|offset| self.rtc_slow[(start + offset) & 0x1fff]).collect();
+            esp_soc::wifi::fcs(&data)
+        };
+        self.periph.system.ram.write(0x4c, crc);
+        self.periph.system.ram.write(0x48, conf | (1 << 31));
+    }
+
     /// SHA DMA after a write, out of line so idle MMIO writes test only `dma_pending`.
     /// IDF v5.5.5 components/soc/esp32c3/include/soc/gdma_channel.h:15: SHA trigger 7.
     /// Bases: the same version's register/soc/reg_base.h:12-16.
@@ -225,6 +261,9 @@ impl SocBus {
             1 => { let old = self.periph.read32(a); let sh = (addr & 3) * 8; (old & !(0xff << sh)) | ((v & 0xff) << sh) }
             _ => { let old = self.periph.read32(a); let sh = (addr & 2) * 8; (old & !(0xffff << sh)) | ((v & 0xffff) << sh) }
         };
+        // SYSTEM RTC fastmem CRC_RES (+0x4c) is read-only: keep the
+        // hardware-owned word across the plain-RAM store (restored below).
+        let crc_res_keep = (a == 0x600c_004c).then(|| self.periph.system.ram.read(0x4c));
         let ena_port = match a { 0x6000_000c => Some(0), 0x6001_000c => Some(1), _ => None };
         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
         let drive = (self.periph.gpio.enable, self.periph.gpio.out);
@@ -265,6 +304,12 @@ impl SocBus {
             Some(i) => { if self.ena_latency.on_write(old_ena, self.periph.uart[i].int_ena) { self.irq_dirty = true; } else { self.uart_busy = true; } }
             None => self.irq_dirty = true,
         }
+        // SYSTEM RTC fastmem CRC entry (sleep.rs guest sequence): the deep
+        // guest polls CRC_FINISH after CRC_START and only then writes
+        // SLEEP_EN, so completion lands at this write (sub-word stores reach
+        // here merged, as the sleep hook below sees them).
+        if a == 0x600c_0048 { self.rtc_fastmem_crc(v); }
+        if let Some(keep) = crc_res_keep { self.periph.system.ram.write(0x4c, keep); }
         // sleep-entry hook (sleep.rs): STATE0.SLEEP_EN write at the C3 RTC_CNTL block
         // (0x6000_8000 + 0x18, rtc_cntl_reg.h:222), decode on write only
         if a == 0x6000_8018 && v & (1 << 31) != 0 { self.enter_sleep(); }
@@ -1133,6 +1178,85 @@ mod tests {
         wifi_air_round(&mut bus);
         assert_eq!(bus.periph.wifi.link.rx_frames(), 1, "peer frame landed in the guest RX ring");
         assert_eq!(bus.read8(RX_DESC + 0x200 + 48).unwrap(), 0xd0, "frame after the 48-byte rx_ctrl header");
+    }
+
+    /// Guest ESP-NOW TX through the MAC queue itself, not `station_tx` directly:
+    /// PLCP0 queue 0 at 0x60033d08 (0x60033000 + 0xd08; `WifiMac::write` in
+    /// esp-soc/src/wifi/mac.rs) with bit31 set and the descriptor address in
+    /// bits19:0. With no access point attached (pure `esp_now_init`) one tick
+    /// must complete the queue -- `txq_complete` (0xcb0) bit0 and the TX-complete
+    /// event (0xc3c) bit7, PLCP start bits cleared -- or a guest waiting on its
+    /// ESP-NOW send callback blocks for ever. The frame drains at the seam.
+    #[test]
+    fn espnow_guest_tx_through_the_mac_queue_completes_without_an_access_point() {
+        use esp_soc::SocBus as _;
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[0x10, 0x00, 0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        const DESC: u32 = 0x3fc9_0300;
+        const PKT: u32 = 0x3fc9_0400;
+        bus.write32(DESC, (frame.len() as u32) << 12).unwrap(); // dw0: length in bits23:12 (`wifi_tx_step`)
+        bus.write32(DESC + 4, PKT).unwrap();
+        for (i, b) in frame.iter().enumerate() { bus.write8(PKT + i as u32, *b).unwrap(); }
+        bus.write32(0x6003_3d08, (1 << 31) | (DESC & 0xf_ffff)).unwrap();
+        assert_eq!(bus.periph.wifi.tx_pending.len(), 1, "the MAC queued the transmission");
+        wifi_air_round(&mut bus);
+        assert!(bus.periph.wifi.tx_pending.is_empty(), "the queue completed in one round, no access point needed");
+        assert_ne!(bus.read32(0x6003_3cb0).unwrap() & 1, 0, "txq_complete bit0");
+        assert_ne!(bus.read32(0x6003_3c3c).unwrap() & (1 << 7), 0, "TX-complete event bit7");
+        assert_eq!(bus.read32(0x6003_3d08).unwrap() >> 30, 0, "PLCP0 start bits cleared by tx_done");
+        assert_eq!(bus.take_espnow_frames(), vec![frame], "guest ESP-NOW TX drains at the SocBus seam");
+    }
+
+    /// The driver sequence the raw PLCP test above skips, and the one an
+    /// Arduino guest (`esp32sim-wireless-chips` C3 cell) dies in: `esp_now_send`
+    /// builds its vendor-action frame through
+    /// `ieee80211_add_action_vendor_spec_esp` (IDF v5.5.4
+    /// `components/esp_wifi/lib/esp32c3/libpp.a`), which draws
+    /// `ic_get_random()` until the value differs from the word it stored on
+    /// the previous frame (initially 0). `ic_get_random` is `hal_random`:
+    /// one read of `WDEV_RND_REG` at 0x6003507c (the C3 ROM's `hal_random`
+    /// at 0x4003cac8; the same register the S3 header names,
+    /// `soc/esp32s3/include/soc/wdev_reg.h:20`). A model that answers that
+    /// read with the stored value forever never queues a frame -- the guest
+    /// spins in the draw loop and `esp_now_send` never returns. The loop
+    /// here is bounded so the pre-fix failure is a test failure, not a hang;
+    /// after it, the send completes through PLCP0 as above (TX-complete
+    /// event/`txq_complete`, the `SEND_CB` evidence) with no chip reset.
+    #[test]
+    fn espnow_driver_send_sequence_completes_through_the_mac_queue() {
+        use esp_soc::SocBus as _;
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let mut stored = 0u32;
+        let mut seq = None;
+        for _ in 0..100 {
+            let v = bus.read32(0x6003_507c).unwrap();
+            if v != stored { seq = Some(v); break; }
+            stored = v;
+        }
+        let seq = seq.expect("the driver sequence draw made no progress: WDEV_RND_REG returned the stored word on every read");
+        let mut frame = vec![0xd0, 0x00, 0x00, 0x00];
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 8]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&[2, 3, 4, 5, 6, 7]);
+        frame.extend_from_slice(&seq.to_le_bytes()[..2]);
+        frame.extend_from_slice(&[0x7f, 0x18, 0xfe, 0x34, 0x01, b'h', b'i']);
+        const DESC: u32 = 0x3fc9_0300;
+        const PKT: u32 = 0x3fc9_0400;
+        bus.write32(DESC, (frame.len() as u32) << 12).unwrap();
+        bus.write32(DESC + 4, PKT).unwrap();
+        for (i, b) in frame.iter().enumerate() { bus.write8(PKT + i as u32, *b).unwrap(); }
+        bus.write32(0x6003_3d08, (1 << 31) | (DESC & 0xf_ffff)).unwrap();
+        wifi_air_round(&mut bus);
+        assert!(bus.periph.wifi.tx_pending.is_empty(), "the queue completed in one round");
+        assert_ne!(bus.read32(0x6003_3cb0).unwrap() & 1, 0, "txq_complete bit0 (the SEND_CB evidence)");
+        assert_ne!(bus.read32(0x6003_3c3c).unwrap() & (1 << 7), 0, "TX-complete event bit7");
+        assert_eq!(bus.read32(0x6003_3d08).unwrap() >> 30, 0, "PLCP0 start bits cleared by tx_done");
+        assert_eq!(bus.take_espnow_frames(), vec![frame], "guest ESP-NOW TX drains at the SocBus seam");
+        assert!(!bus.periph.rtc.sw_reset, "no chip reset was requested by the send sequence");
     }
 
     /// EX265: reading ahead returns `fetch`'s bytes wherever it succeeds, `None` where it faults,

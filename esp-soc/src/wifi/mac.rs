@@ -25,6 +25,12 @@ pub const TXQ_COUNT: u32 = 11;
 ///       address); completion sets TXQ state type 2 (0xcb0) bit n and event bit 7.
 ///   RX: descriptor list head at 0x088 (`dma_list_item`: size:12 length:12 _:6 has_data:1 owner:1, buffer,
 ///       next), the descriptor the DMA fills next at 0x08c, the last one it filled at 0x090.
+///   RNG: `WDEV_RND_REG` at block 0x35 + 0x7c (IDF v5.5.4
+///   `soc/esp32s3/include/soc/wdev_reg.h:20` names 0x6003507C; the C3 ROM's
+///   `hal_random` at 0x4003cac8 reads the same address) returns a fresh
+///   random word on every read -- the ESP-NOW vendor-action builder draws
+///   `ic_get_random()` until the word changes, so a constant answer there
+///   spins `esp_now_send` for ever without queueing a frame.
 pub struct WifiMac {
     pub ram: RegRam,
     pub ram2: RegRam,
@@ -54,6 +60,8 @@ pub struct WifiMac {
     pub rx_handover: bool,
     /// the access point, the network and the counts, shared with the other chips
     pub link: super::StationLink,
+    /// `WDEV_RND_REG` generator state (xorshift64, as on the S3's Wdev block).
+    rnd_state: u64,
 }
 
 impl WifiMac {
@@ -64,9 +72,17 @@ impl WifiMac {
             tsf_offset: 0, tsf_latched: 0, now_cycles: 0, cycles_per_us: cpu_hz / 1_000_000,
             events: 0, pwr_events: 0, txq_complete: 0, txq_error: 0, tx_pending: Vec::new(),
             rx_base: 0, rx_next: 0, rx_last: 0, rx_handover: false, link: Default::default(),
+            rnd_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
     pub fn irq(&self) -> bool { self.events != 0 || self.pwr_events != 0 }
+    /// The next `WDEV_RND_REG` word: xorshift64, the S3 Wdev model's sequence.
+    fn next_random(&mut self) -> u32 {
+        let mut x = self.rnd_state;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        self.rnd_state = x;
+        (x >> 16) as u32
+    }
     /// SYSCON `WIFI_RST_EN` (+0x018) `MAC_RST`, bit 2 (`SYSTEM_WIFIMAC_RST`; IDF v5.5.4
     /// soc/esp32c3/register/soc/syscon_reg.h; esp-radio `reset_wifi_mac`, called by the blob's
     /// `wifi_reset_mac` on every driver init). The hardware forgets its place in the receive ring and
@@ -98,6 +114,7 @@ impl WifiMac {
             (0x33, 0x088) => self.rx_base & 0xf_ffff, (0x33, 0x08c) => self.rx_next & 0xf_ffff, (0x33, 0x090) => self.rx_last,
             (0x33, 0xca8) => self.txq_error & 0x7ff,                 // txq state types 0/1 (errors/collisions)
             (0x33, 0xcb0) => self.txq_complete & 0xf,                // txq state type 2: completed queues
+            (0x35, 0x07c) => self.next_random(),                          // WDEV_RND_REG: fresh word per read
             (0x35, 0x118) => self.pwr_events,
             (0x35, 0x18) => self.tsf_latched as u32,
             (0x35, 0x1c) => (self.tsf_latched >> 32) as u32,
@@ -221,5 +238,24 @@ mod tests {
         assert!(mac.rx_restart_at_base());
         assert_eq!(mac.rx_next, DMA_ADDR_BASE | 0x2_0000);
         assert!(!mac.rx_restart_at_base(), "one restart per base write");
+    }
+
+    /// `WDEV_RND_REG` (block 0x35 + 0x7c) yields a fresh word per read: the
+    /// ESP-NOW vendor-action builder redraws until the word differs from
+    /// the previous frame's, so a constant answer would spin it for ever
+    /// (the C3 guest hang this model carried before the register was wired).
+    #[test]
+    fn wdev_rnd_reg_returns_a_fresh_word_per_read() {
+        let mut mac = WifiMac::new(160_000_000);
+        let first = mac.read(0x35, 0x07c);
+        let mut stored = 0;
+        let mut progressed = false;
+        for _ in 0..100 {
+            let v = mac.read(0x35, 0x07c);
+            if v != stored { progressed = true; break; }
+            stored = v;
+        }
+        assert!(progressed, "the redraw-until-different loop made no progress");
+        assert_ne!(mac.read(0x35, 0x07c), first, "reads do not repeat the first word");
     }
 }

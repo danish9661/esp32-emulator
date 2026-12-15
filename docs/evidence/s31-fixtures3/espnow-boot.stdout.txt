@@ -1,0 +1,126 @@
+ESP-ROM:esp32s31-20251218
+Build:Dec 18 2025
+rst:0x1 (POWERON),boot:0x10 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x2f0740c0,len:0x166c
+load:0x2f06a2b0,len:0xc5c
+load:0x2f06cfb0,len:0x3370
+entry 0x2f06a2ba
+I (5) boot: ESP-IDF fff9895c 2nd stage bootloader
+I (5) boot: Multicore bootloader
+I (5) boot: chip revision: v0.0
+I (5) boot: efuse block revision: v0.0
+I (5) boot.esp32s31: SPI Speed      : 80MHz
+I (6) boot.esp32s31: SPI Mode       : DIO
+I (6) boot.esp32s31: SPI Flash Size : 2MB
+I (6) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (7) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00100000
+I (7) boot: End of partition table
+I (8) esp_image: segment 0: paddr=00010020 vaddr=400a0020 size=1db5ch (121692) map
+I (17) esp_image: segment 1: paddr=0002db84 vaddr=2f000000 size=02494h (  9364) load
+I (19) esp_image: segment 2: paddr=00030020 vaddr=40000020 size=9d3ach (644012) map
+I (67) esp_image: segment 3: paddr=000cd3d4 vaddr=2f002494 size=0f5cch ( 62924) load
+I (73) esp_image: segment 4: paddr=000dc9a8 vaddr=2f011a80 size=049a0h ( 18848) load
+I (79) boot: Loaded app from partition at offset 0x10000
+I (79) boot: Disabling RNG early entropy source...
+I (80) cpu_start: Multicore app
+I (111) cpu_start: GPIO 59 and 58 are used as console UART I/O pins
+I (111) cpu_start: Pro cpu start user code
+I (111) cpu_start: cpu freq: 320000000 Hz
+I (111) app_init: Application information:
+I (111) app_init: Project name:     s31_espnow
+I (111) app_init: App version:      s31-espnow-1
+I (111) app_init: ELF file SHA256:  135329dd4...
+I (111) app_init: ESP-IDF:          fff9895c
+I (111) efuse_init: Min chip rev:     v0.0
+I (111) efuse_init: Max chip rev:     v0.99 
+I (111) efuse_init: Chip rev:         v0.0
+I (111) heap_init: Initializing. RAM available for dynamic allocation:
+I (111) heap_init: At 2F01D230 len 0005DD80 (375 KiB): RAM
+I (111) heap_init: At 2F07AFB0 len 000041C0 (16 KiB): RAM
+I (111) heap_init: At 2E000000 len 00007FE8 (31 KiB): RTCRAM
+I (112) spi_flash: detected chip: generic
+I (112) spi_flash: flash io: dio
+I (112) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (112) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (112) coexist: coex firmware version: a830d28
+I (112) coexist: coexist rom version cdcf52b
+I (112) main_task: Started on CPU0
+I (112) main_task: Calling app_main()
+ESPNOW_NVS err=0x0
+ESPNOW_NETIF err=0x0
+ESPNOW_EVENTLOOP err=0x0
+I (112) pp: pp rom version: 395df10
+I (112) net80211: net80211 rom version: 395df10
+I (122) wifi:wifi driver task: 2f07e7a4, prio:23, stack:6656, core=0
+I (122) wifi:wifi firmware version: e12a754
+I (122) wifi:wifi certification version: v7.0
+I (122) wifi:config NVS flash: enabled
+I (122) wifi:config nano formatting: disabled
+I (122) wifi:mac_version:HAL_MAC_ESP32AX_764,ut_version:N, band mode:0x1
+I (122) wifi:Init data frame dynamic rx buffer num: 32
+I (122) wifi:Init static rx mgmt buffer num: 5
+I (122) wifi:Init management short buffer num: 32
+I (122) wifi:Init dynamic tx buffer num: 32
+I (122) wifi:Init static tx FG buffer num: 2
+I (122) wifi:Init static rx buffer size: 1700 (rxctrl:64, csi:512)
+I (122) wifi:Init static rx buffer num: 10
+I (122) wifi:Init dynamic rx buffer num: 32
+I (122) wifi_init: rx ba win: 6
+I (122) wifi_init: accept mbox: 6
+I (122) wifi_init: tcpip mbox: 32
+I (122) wifi_init: udp mbox: 6
+I (122) wifi_init: tcp mbox: 6
+I (122) wifi_init: tcp tx win: 5760
+I (122) wifi_init: tcp rx win: 5760
+I (122) wifi_init: tcp mss: 1440
+I (122) wifi_init: WiFi IRAM OP enabled
+I (122) wifi_init: WiFi RX IRAM OP enabled
+I (122) wifi_init: WiFi SLP IRAM OP enabled
+ESPNOW_WIFI_INIT err=0x0
+ESPNOW_WIFI_MODE err=0x0
+I (122) phy_init: phy_version 100,dd4c590,Jul 14 2026,10:33:03
+W (122) phy_init: failed to load RF calibration data (0x1102), falling back to full calibration
+W (152) wifi:(phy)rate:0x0(  LP-1Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x1(  LP-2Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x2(LP-5.5Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x3( LP-11Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x5(  SP-2Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x6(SP-5.5Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x7( SP-11Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x8(    48Mbps), pwr:18, txing:18
+W (152) wifi:(phy)rate:0x9(    24Mbps), pwr:19, txing:19
+W (152) wifi:(phy)rate:0xa(    12Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0xb(     6Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0xc(    54Mbps), pwr:18, txing:18
+W (152) wifi:(phy)rate:0xd(    36Mbps), pwr:19, txing:19
+W (152) wifi:(phy)rate:0xe(    18Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0xf(     9Mbps), pwr:20, txing:20
+W (152) wifi:(phy)rate:0x10, mcs:0x0, pwr(bw20:20, bw40:19), txing:20
+W (152) wifi:(phy)rate:0x11, mcs:0x1, pwr(bw20:20, bw40:19), txing:20
+W (152) wifi:(phy)rate:0x12, mcs:0x2, pwr(bw20:20, bw40:19), txing:20
+W (152) wifi:(phy)rate:0x13, mcs:0x3, pwr(bw20:20, bw40:19), txing:20
+W (152) wifi:(phy)rate:0x14, mcs:0x4, pwr(bw20:19, bw40:18), txing:19
+W (152) wifi:(phy)rate:0x15, mcs:0x5, pwr(bw20:19, bw40:18), txing:19
+W (152) wifi:(phy)rate:0x16, mcs:0x6, pwr(bw20:18, bw40:17), txing:18
+W (152) wifi:(phy)rate:0x17, mcs:0x7, pwr(bw20:18, bw40:17), txing:18
+W (152) wifi:(phy)rate:0x18, mcs:0x8, pwr(bw20:16, bw40:16), txing:16
+W (152) wifi:(phy)rate:0x19, mcs:0x9, pwr(bw20:15, bw40:15), txing:15
+I (152) wifi:11ax coex: WDEVAX_PTI0(0x55777555), WDEVAX_PTI1(0x00003377).
+
+I (152) wifi:mode : sta (00:00:00:00:00:00)
+I (152) wifi:enable tsf
+ESPNOW_WIFI_START err=0x0
+I (152) ESPNOW: espnow [version: 2.0] init
+ESPNOW_INIT err=0x0
+ESPNOW_RECV_CB err=0x0
+ESPNOW_SEND_CB_REG err=0x0
+ESPNOW_PEER err=0x0
+ESPNOW_SEND_CB status=0
+ESPNOW_SEND err=0x0
+ESPNOW_TX cb_seen=1 status=0
+ESPNOW_DONE

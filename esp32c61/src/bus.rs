@@ -5,7 +5,7 @@
 //! window at `0x4200_0000` behind a 256-entry MMU. The MMU is programmed through two SPI0
 //! registers (item index / item content), not a memory-mapped table as on the C3.
 
-use crate::periph::{Peripherals, CPU_SUB_BASE, CPU_SUB_END, PERIPH_BASE, PERIPH_END};
+use crate::periph::{Peripherals, CLIC_BASE, CLIC_END, CLINT_BASE, CLINT_END, PERIPH_BASE, PERIPH_END};
 use riscv_rv32::bus::{Bus, Fault, PREV_PAGE_BYTES, VPAGE_SHIFT};
 use riscv_rv32::Cpu;
 
@@ -251,14 +251,18 @@ impl SocBus {
     }
 
     #[inline]
-    fn is_periph(addr: u32) -> bool { (PERIPH_BASE..PERIPH_END).contains(&addr) || (CPU_SUB_BASE..CPU_SUB_END).contains(&addr) }
+    fn is_periph(addr: u32) -> bool { (PERIPH_BASE..PERIPH_END).contains(&addr) || (CLINT_BASE..CLINT_END).contains(&addr) || (CLIC_BASE..CLIC_END).contains(&addr) }
 
     fn periph_read(&mut self, addr: u32, size: u32) -> u32 {
         // IDF v5.5.4 components/soc/esp32c61/register/soc/gpio_reg.h: GPIO_IN +0x64 / IN1 +0x68 (:173,185).
         let gpio_in = 0x6009_1000 + self.periph.gpio.layout.input;
         if self.board_edges && matches!(addr & !3, a if a == gpio_in || a == gpio_in + 4) { self.irq_dirty |= esp_soc::gpio::deliver_board_inputs(&mut *self.board, &mut self.periph.gpio, &mut self.gpio_events, self.cycles); }
-        let w = if (CPU_SUB_BASE..CPU_SUB_END).contains(&addr) {
-            self.periph.cpu_sub_read(addr - CPU_SUB_BASE)
+        let w = if (CLIC_BASE..CLIC_END).contains(&addr) {
+            // The CLIC control words are four byte registers; the word read packs them and
+            // the size shift below picks the addressed byte (clic_reg.h:74,119-166).
+            self.periph.clic.read((addr & !3) - CLIC_BASE)
+        } else if (CLINT_BASE..CLINT_END).contains(&addr) {
+            self.periph.clint_read(addr - CLINT_BASE)
         } else if (addr & !0xfff) == PERIPH_BASE + 0x2000 && matches!(addr & 0xfff, SPI_MMU_ITEM_CONTENT | SPI_MMU_ITEM_INDEX | SPI_MMU_POWER_CTRL) {
             match addr & 0xfff {
                 SPI_MMU_ITEM_CONTENT => self.mmu[(self.mmu_index as usize) & (MMU_ENTRIES - 1)],
@@ -288,9 +292,18 @@ impl SocBus {
             1 => { let sh = (addr & 3) * 8; (old & !(0xff << sh)) | ((v & 0xff) << sh) }
             _ => { let sh = (addr & 2) * 8; (old & !(0xffff << sh)) | ((v & 0xffff) << sh) }
         };
-        if (CPU_SUB_BASE..CPU_SUB_END).contains(&a) {
-            let old = self.periph.cpu_sub_read(a - CPU_SUB_BASE);
-            self.periph.cpu_sub_write(a - CPU_SUB_BASE, merge(old));
+        if (CLIC_BASE..CLIC_END).contains(&a) {
+            // Byte lanes: the ROM and IDF write IP/IE/ATTR/CTL one byte at a time
+            // (clic_reg.h:119-166); a word write touches all four lanes.
+            let lanes = match size { 4 => 0xf, 1 => 1 << (addr & 3), _ => 3 << (addr & 2) };
+            let v = if size == 4 { v } else { merge(0) };
+            self.periph.clic.write(a - CLIC_BASE, v, lanes);
+            self.irq_dirty = true;
+            return;
+        }
+        if (CLINT_BASE..CLINT_END).contains(&a) {
+            let old = self.periph.clint_read(a - CLINT_BASE);
+            self.periph.clint_write(a - CLINT_BASE, merge(old));
             self.irq_dirty = true;
             return;
         }
@@ -898,7 +911,9 @@ impl SocBus {
     // ESP-IDF v5.5.5 components/soc/esp32c61/include/soc/gdma_channel.h:13, I2S0 trigger 3.
     fn i2s_rx_step(&mut self, cycles: u64) {
         let Some(ch) = self.periph.gdma.gdma.in_channel_for(3) else { return };
-        self.periph.optional.i2s0.rx_pcr_clock(self.periph.pcr.read(0x78), self.periph.pcr.read(0x7c));
+        // PCR_I2S_RX_CLKM_CONF +0x6c / DIV_CONF +0x70 (IDF v5.5.4 soc/esp32c61/register/soc/pcr_reg.h:798,837;
+        // SEL 2 = PLL_F160M, hal/esp32c61 i2s_ll.h:278-292). The C6 copy-paste at +0x78/+0x7c read other blocks.
+        self.periph.optional.i2s0.rx_pcr_clock(self.periph.pcr.read(0x6c), self.periph.pcr.read(0x70));
         let bytes = self.i2s_receive(cycles);
         let eof = self.periph.optional.i2s0.read(0x64);
         let mut channel = self.periph.gdma.gdma.inp[ch];
@@ -981,6 +996,9 @@ impl SocBus {
         // mirroring classic). One predictable branch while awake; deep sleep
         // keeps the full tick path unchanged.
         self.irq_dirty |= if self.sleep_mode == crate::sleep::SLEEP_LIGHT { self.periph.tick_rtc_slow(cycles as u64); false } else { esp_periph::Dispatch::tick(&mut self.periph, cycles as u64) };
+        // CLINT_M mtime advances on this same CPU-cycle budget (MTIME_HZ == CPU_HZ modelled;
+        // periph.rs `MTIME_HZ`); an expiry rising here marks the lines dirty like any device.
+        self.irq_dirty |= self.periph.clint_tick(cycles as u64);
         // A hardware ACK started in that tick (`ack_tx_count` moved, `tx_frame` is the ACK):
         // queue it for the host relay, without touching `tx_started`, which
         // `take_host_event` still owes a lock-step medium (`net`, `--cooja`).

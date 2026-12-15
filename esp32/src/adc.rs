@@ -156,6 +156,9 @@ pub struct ClassicAdc {
     digi_alter: u8,
     digi_meas: u32,
     digi_prev_ctrl: u32,
+    /// Previous DIGI trigger level (I2S RX_START or SYSCON START), for the
+    /// meas-counter reset on the trigger rising edge.
+    digi_prev_trig: bool,
     /// Last synced RTC_GPIO_IN_NEXT word, for edge detection in
     /// `rtc_gpio_sync_status`; 0 at boot (all INT_TYPEs are 0 then, so no
     /// boot level can latch spuriously).
@@ -192,6 +195,7 @@ impl ClassicAdc {
             digi_alter: 0,
             digi_meas: 0,
             digi_prev_ctrl: 0,
+            digi_prev_trig: false,
             rtc_gpio_prev_in: 0,
         }
     }
@@ -435,10 +439,14 @@ impl ClassicAdc {
     /// type1 u16s (data12 | channel<<12, hal adc_types.h ESP32 branch) for
     /// the I2S0 RX DMA stream (`data_to_i2s`); unselected units read 0.
     /// Hall/DAC loopback seams of the one-shot path do not apply here.
-    pub(crate) fn digi_frame(&mut self, ctrl: u32, ctrl2: u32, tabs: &[[u32; 4]; 2]) -> [u16; 2] {
+    /// `trig` is the DIGI trigger level from the I2S0 side (RX_START, or
+    /// SYSCON START for direct-register sequences): its rising edge resets
+    /// the meas counter, as the SYSCON START edge did here before.
+    pub(crate) fn digi_frame(&mut self, ctrl: u32, ctrl2: u32, tabs: &[[u32; 4]; 2], trig: bool) -> [u16; 2] {
         if ctrl & (1 << 23) != 0 && self.digi_prev_ctrl & (1 << 23) == 0 { self.digi_idx[0] = 0; }
         if ctrl & (1 << 24) != 0 && self.digi_prev_ctrl & (1 << 24) == 0 { self.digi_idx[1] = 0; }
-        if ctrl & 2 != 0 && self.digi_prev_ctrl & 2 == 0 { self.digi_meas = 0; } // START rising
+        if trig && !self.digi_prev_trig { self.digi_meas = 0; } // trigger rising
+        self.digi_prev_trig = trig;
         self.digi_prev_ctrl = ctrl;
         let mut out = [0u16; 2];
         match (ctrl >> 3) & 3 {

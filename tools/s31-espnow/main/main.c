@@ -27,9 +27,11 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int le
     fflush(stdout);
 }
 
-static void on_send(const uint8_t *mac, esp_now_send_status_t status)
+/* Verify-first: v6.1 esp_now_send_cb_t is (const esp_now_send_info_t *,
+ * esp_now_send_status_t) (esp_now.h:127). */
+static void on_send(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
-    (void)mac;
+    (void)info;
     s_send_status = (int)status;
     s_send_cb_seen = 1;
     printf("ESPNOW_SEND_CB status=%d\n", (int)status);

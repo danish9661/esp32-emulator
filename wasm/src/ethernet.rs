@@ -78,8 +78,9 @@ mod tests {
 
     /// Host PHY-link drive reaches the guest's MDIO BMSR on classic: seeded
     /// up, driven down (link bit clears), driven back up. S3 has no EMAC PHY
-    /// and refuses. EMAC_MAC at 0x3ff6a000: GMIIADDR +0x10 (reg<<6 | READ 1<<1),
-    /// GMIIDATA +0x14; BMSR is Clause-22 reg 1, link = bit 2.
+    /// and refuses. EMAC_MAC at 0x3ff6a000: GMIIADDR +0x10 (reg<<6 | busy 1<<0,
+    /// miiwrite bit1=0 = read per emac_mac_struct.h:87), GMIIDATA +0x14;
+    /// BMSR is Clause-22 reg 1, link = bit 2.
     #[test]
     fn ethernet_phy_link_drives_guest_bmsr() {
         // SAFETY: p live and exclusively owned until delete.
@@ -89,7 +90,7 @@ mod tests {
             // SAFETY: p live; the helper borrows the bus per access.
             let e = unsafe { &mut *p };
             let MachineKind::Esp32(m) = &mut e.m else { panic!("classic machine") };
-            m.bus.write32(0x3ff6_a010, (1 << 6) | (1 << 1)).unwrap();
+            m.bus.write32(0x3ff6_a010, (1 << 6) | 1).unwrap();
             m.bus.read32(0x3ff6_a014).unwrap() & 0xffff
         };
         assert_ne!(bmsr(p) & (1 << 2), 0, "seeded link up");

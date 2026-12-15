@@ -11,7 +11,7 @@ pub(super) trait MachineApi {
     fn write_flash(&mut self, off: usize, d: &[u8]) -> Result<(), String>;
     fn boot(&mut self, app_direct: bool) -> Result<(), String>;
     fn board_name(&self) -> String;
-    /// The chip, as the `Soc` names it (`esp32s3`, `esp32c3`, `esp32c6`, `esp32c5`, `esp32h2`, `esp32`, `esp32p4`, `esp32s31`).
+    /// The chip, as the `Soc` names it (`esp32s3`, `esp32c3`, `esp32c6`, `esp32c5`, `esp32h2`, `esp32h21`, `esp32`, `esp32p4`, `esp32s31`).
     fn chip(&self) -> &'static str;
     fn web(&self) -> Option<&WebServer>;
     fn run_slice(&mut self, cycles: u32) -> u32;
@@ -221,6 +221,8 @@ pub(super) enum MachineKind {
     C5(Box<esp32c5::Machine>),
     H2(Box<esp32h2::Machine>),
     C61(Box<esp32c61::Machine>),
+    H21(Box<esp32h21::Machine>),
+    H4(Box<esp32h4::Machine>),
     Esp32(Box<esp32::Machine>),
     P4(Box<esp32p4::Machine>),
     P4Rev3(Box<esp_soc::Machine<esp32p4::P4Rev3>>),
@@ -247,6 +249,8 @@ impl MachineKind {
             Self::C5(m) => m.bus.attach_board_devices(),
             Self::H2(m) => m.bus.attach_board_devices(),
             Self::C61(m) => m.bus.attach_board_devices(),
+            Self::H21(m) => m.bus.attach_board_devices(),
+            Self::H4(m) => m.bus.attach_board_devices(),
             Self::Esp32(m) => m.bus.attach_board_devices(),
             Self::P4(m) => m.bus.attach_board_devices(),
             Self::P4Rev3(m) => m.bus.attach_board_devices(),
@@ -269,6 +273,8 @@ impl MachineKind {
             Self::C5(m) => sum(m),
             Self::H2(m) => sum(m),
             Self::C61(m) => sum(m),
+            Self::H21(m) => sum(m),
+            Self::H4(m) => sum(m),
             Self::Esp32(m) => sum(m),
             Self::P4(m) => sum(m),
             Self::P4Rev3(m) => sum(m),
@@ -291,14 +297,14 @@ impl MachineKind {
 impl std::ops::Deref for MachineKind {
     type Target = dyn MachineApi;
     fn deref(&self) -> &Self::Target {
-        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::H2(m) => m.as_ref(), Self::C61(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
+        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::H2(m) => m.as_ref(), Self::C61(m) => m.as_ref(), Self::H21(m) => m.as_ref(), Self::H4(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
             Self::P4Rev3(m) => m.as_ref(), Self::P4C6(m) => m.as_ref(), Self::P4Rev3C6(m) => m.as_ref(), Self::S31(m) => m.as_ref() }
     }
 }
 
 impl std::ops::DerefMut for MachineKind {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::H2(m) => m.as_mut(), Self::C61(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
+        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::H2(m) => m.as_mut(), Self::C61(m) => m.as_mut(), Self::H21(m) => m.as_mut(), Self::H4(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
             Self::P4Rev3(m) => m.as_mut(), Self::P4C6(m) => m.as_mut(), Self::P4Rev3C6(m) => m.as_mut(), Self::S31(m) => m.as_mut() }
     }
 }

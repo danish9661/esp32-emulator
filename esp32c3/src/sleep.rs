@@ -16,7 +16,14 @@
 //! is the GPIO deep-sleep wakeup for pins 0..=5 (rtc_cntl_reg.h GPIO_WAKEUP at 0x110,
 //! :2343-2433; hal/esp32c3/include/hal/gpio_ll.h:704-714), mounted here as `gpio_wake`. The
 //! C3 PWC register at 0x84 (:1319-1325) carries only PAD_FORCE_HOLD bit 21 — there are no
-//! rtc_peri PD_EN/FORCE bits to gate on as the S3's PWC check does.
+//! rtc_peri PD_EN/FORCE bits to gate on as the S3's PWC check does. Deep
+//! entry differs from light before SLEEP_EN: `rtc_deep_sleep_start`
+//! (esp_hw_support/port/esp32c3/rtc_sleep.c:280-353, poll at :309-314) first
+//! runs the SYSTEM RTC fast-memory CRC; that synchronous completion is
+//! mounted in the bus write path (`rtc_fastmem_crc` in bus.rs) over
+//! `rtc_slow`, the C3's only RTC memory (soc.h:164-167) — without it the
+//! guest spins in `.Lwaitcrc` and the interrupt watchdog panics (see the
+//! guest-sequence test below).
 use crate::bus::SocBus;
 use esp_periph::rtc_cntl::SLEEP_REGS_C3;
 
@@ -174,6 +181,120 @@ mod tests {
             if b.read32(timg0 + 0x74).unwrap() & 2 != 0 { fired = true; break; }
         }
         assert!(fired, "TG0 INT_WDT still fires after wake (not permanently disabled)");
+    }
+
+    /// Guest-sequence replica of the FE light-then-deep sketch on the deep
+    /// path only C3 takes: IDF v5.5.4 sleep_modes.c deep_sleep_start calls
+    /// esp32c3/rtc_sleep.c `rtc_deep_sleep_start` (sleep_modes.c:911-917),
+    /// which before SLEEP_EN programs SYSTEM_RTC_FASTMEM_CONFIG
+    /// (SYSTEM+0x48; IDF v5.5.4 soc/esp32c3/register/soc/system_reg.h:
+    /// 734-758: CRC_FINISH bit31 RO, CRC_LEN [30:20], CRC_ADDR [19:9],
+    /// CRC_START bit8), polls CRC_FINISH (rtc_sleep.c:309-314), clears START
+    /// from the FINISH-masked read, stores SYSTEM_RTC_FASTMEM_CRC (+0x4c,
+    /// system_reg.h:760-766) into RTC_CNTL STORE7 (+0xc4; esp_rom/esp32c3/
+    /// rom/rtc.h:55,66), sets SLEEP_EN and polls INT_RAW reject|wakeup
+    /// (rtc_cntl_reg.h:661-672). Light sleep's `rtc_sleep_start` has no CRC
+    /// step, nor does the S3's deep path or the C6/C5 PMU path, which is why
+    /// only the C3 deep entry spun in `.Lwaitcrc` until the interrupt
+    /// watchdog panicked (FE pin 1b3a5525). The C3 has only the one 8 KiB
+    /// RTC memory (soc/esp32c3/include/soc/soc.h:164-167: "ESP32-C3 only has
+    /// RTC slow memory" at 0x5000_0000, the engine's `rtc_slow`), so the
+    /// guest range addr 0 / len 0x7ff words (rtc_sleep.c:299-300) is the
+    /// whole buffer. The timer wake must reboot with DEEPSLEEP cause 5
+    /// (rst:0x5; firmware reports esp_reset_reason 8 on that boot) and the
+    /// timer WAKEUP_CAUSE latched (firmware ESP_SLEEP_WAKEUP_TIMER 4).
+    #[test]
+    fn guest_sequence_light_then_deep_sleep_crc_entry_timer_wake() {
+        let mut b = SocBus::new(1024, [0; 6]);
+        let timg0 = 0x6001_f000u32;
+        let sys = 0x600c_0000u32;
+        // Interrupt watchdog armed as the Arduino guest leaves it (see the
+        // light-sequence test above): prescaler 2, stage-0 hold 5, fed.
+        b.write32(timg0 + 0x4c, 2 << 16).unwrap();
+        b.write32(timg0 + 0x50, 5).unwrap();
+        b.write32(timg0 + 0x48, (1 << 31) | (1 << 29)).unwrap();
+        b.write32(timg0 + 0x60, 1).unwrap();
+        b.write32(timg0 + 0x70, 2).unwrap();
+        tick(&mut b);
+        // Non-trivial RTC-memory contents (the wake stub lives here), so the
+        // CRC result below is a real function of the configured range. The
+        // polynomial is the shared CRC-32/ISO-HDLC approximation the classic
+        // mount uses (esp32/src/periph.rs memory_crc): the hardware
+        // polynomial is not in the IDF headers.
+        b.rtc_slow[..16].copy_from_slice(b"123456789abc\x00\x00\x00\x00");
+        b.rtc_slow[0x1ff0..].copy_from_slice(b"wake-stub-tail!!");
+        let expected_crc = esp_soc::wifi::fcs(&b.rtc_slow);
+        // Light stage, guest order: timer arm, WAKEUP_ENA, INT_CLR, DIG_PWC
+        // clear (rtc_sleep.c:221), SLEEP_EN.
+        let target = b.periph.rtc.slow_ticks + 7_500;
+        b.write32(RTC + 0x04, target as u32).unwrap();
+        b.write32(RTC + 0x08, ((target >> 32) as u32 & 0xffff) | (1 << 16)).unwrap();
+        b.write32(RTC + 0x3c, 1 << (15 + 3)).unwrap();
+        b.write32(RTC + 0x4c, 1).unwrap();
+        b.write32(RTC + 0x88, 0).unwrap();
+        b.write32(RTC + 0x18, 1 << 31).unwrap();
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        let mut woke = false;
+        for _ in 0..400 {
+            b.tick(100_000);
+            assert_eq!(b.read32(timg0 + 0x74).unwrap() & 2, 0, "TG0 INT_WDT fired during light sleep");
+            assert!(!b.periph.rtc.sw_reset, "no watchdog reset during light sleep");
+            if b.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "RTC timer woke light sleep within budget");
+        assert_eq!(b.read32(RTC + 0xf8).unwrap() & 0x1ffff, 1 << 3, "light WAKEUP_CAUSE timer");
+        // Deep stage: re-arm the timer and the wakeup enables, clear the
+        // wakeup/reject raw bits, then the rtc_deep_sleep_start CRC entry.
+        let target = b.periph.rtc.slow_ticks + 7_500;
+        b.write32(RTC + 0x04, target as u32).unwrap();
+        b.write32(RTC + 0x08, ((target >> 32) as u32 & 0xffff) | (1 << 16)).unwrap();
+        b.write32(RTC + 0x3c, 1 << (15 + 3)).unwrap(); // WAKEUP_ENA RTC_TIMER_TRIG_EN
+        b.write32(RTC + 0x4c, 0x3).unwrap(); // INT_CLR SLP_WAKEUP | SLP_REJECT (rtc_sleep.c deep entry)
+        assert_eq!(b.read32(RTC + 0x44).unwrap() & 0x3, 0, "INT_RAW reject|wakeup clear at deep entry");
+        b.write32(RTC + 0x88, 1 << 31).unwrap(); // DIG_PWC.DG_WRAP_PD_EN: deep (rtc_sleep.c:213)
+        let cfg = 0x7ff << 20; // CRC_ADDR 0, CRC_LEN 0x7ff words (rtc_sleep.c:299-300,342-343)
+        b.write32(sys + 0x48, cfg).unwrap();
+        b.write32(sys + 0x48, cfg | (1 << 8)).unwrap(); // CRC_START
+        let mut finished = false;
+        for _ in 0..100 {
+            tick(&mut b);
+            if b.read32(sys + 0x48).unwrap() & (1 << 31) != 0 { finished = true; break; }
+        }
+        assert!(finished, "guest .Lwaitcrc poll: CRC_FINISH (SYSTEM+0x48 bit31) never set after CRC_START");
+        let conf = b.read32(sys + 0x48).unwrap();
+        assert_eq!(conf & (1 << 8), 1 << 8, "START remains set until the guest clears it");
+        b.write32(sys + 0x48, conf & (1 << 31) & !(1 << 8)).unwrap(); // guest clear-START step
+        let result = b.read32(sys + 0x4c).unwrap();
+        assert_eq!(result, expected_crc, "CRC_RES over RTC memory words 0..=0x7ff");
+        b.write32(RTC + 0xc4, result).unwrap(); // RTC_MEMORY_CRC_REG = STORE7
+        assert_eq!(b.read32(RTC + 0xc4).unwrap(), result, "STORE7 holds the fastmem CRC");
+        // SLEEP_EN: deep entry, then the guest INT_RAW poll is parked by the
+        // sleep state until the RTC timer wakes the chip into reset.
+        b.write32(RTC + 0x18, 1 << 31).unwrap();
+        assert_eq!(b.sleep_mode, SLEEP_DEEP);
+        let mut woke = false;
+        for _ in 0..400 {
+            b.tick(100_000);
+            if b.sleep_mode == 0 { woke = true; break; }
+            assert!(!b.periph.rtc.sw_reset, "no reset before the deep timer alarm");
+        }
+        assert!(woke, "RTC timer woke deep sleep within budget");
+        assert!(b.periph.rtc.sw_reset);
+        assert_eq!(b.periph.rtc.reset_cause, 5, "DEEPSLEEP_RESET rst:0x5 (firmware esp_reset_reason=8)");
+        assert_eq!(b.read32(RTC + 0xf8).unwrap() & 0x1ffff, 1 << 3, "WAKEUP_CAUSE timer (ESP_SLEEP_WAKEUP_TIMER=4)");
+        assert_eq!(b.read32(RTC + 0x44).unwrap() & 1, 1, "SLP_WAKEUP_INT_RAW latched");
+        assert_eq!(b.read32(RTC + 0x18).unwrap() & (1 << 31), 0, "SLEEP_EN clears");
+        // FINISH/result are hardware-owned (classic memory_crc precedent).
+        assert_eq!(b.read32(sys + 0x48).unwrap() & (1 << 31), 0, "clear-START write cleared FINISH");
+        b.write32(sys + 0x4c, !result).unwrap();
+        assert_eq!(b.read32(sys + 0x4c).unwrap(), result, "CRC_RES is read-only");
+        b.write32(sys + 0x48, cfg | (1 << 31)).unwrap();
+        assert_eq!(b.read32(sys + 0x48).unwrap() & (1 << 31), 0, "FINISH cannot be forged without START");
+        // The deep reboot reports cause 5 and carries WAKEUP_CAUSE + STORE7.
+        assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 5);
+        assert_eq!(b.read32(RTC + 0xf8).unwrap() & 0x1ffff, 1 << 3, "WAKEUP_CAUSE preserved across reboot");
+        assert_eq!(b.read32(RTC + 0x38).unwrap() & 0x3f, 5, "RESET_STATE publishes DEEPSLEEP (rst:0x5)");
+        assert_eq!(b.read32(RTC + 0xc4).unwrap(), expected_crc, "STORE7 preserved across reboot");
     }
 
     #[test]

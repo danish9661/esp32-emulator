@@ -14,7 +14,7 @@ impl Soc for C61 {
     type Core = Cpu;
     type Bus = SocBus;
     const NAME: &'static str = "esp32c61";
-    const ROM_ELF: &'static str = "esp32c61_rev0_rom.elf";
+    const ROM_ELF: &'static str = "esp32c61_rev100_rom.elf";
     const CPU_HZ: u64 = periph::CPU_HZ;
     const CORES: usize = 1;
     const IDLE_CHUNK: u64 = 64;
@@ -22,7 +22,17 @@ impl Soc for C61 {
     const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
     const ROM_DATA_TABLE_END: &'static [&'static str] = &["_data_table_end"];
     const ROM_DATA_TABLE_STRIDE: u32 = 12;
-    fn new_core(_i: usize) -> Cpu { Cpu::new_rv32imac() }
+    fn new_core(_i: usize) -> Cpu {
+        // The C61 core is a standard-CLIC core (IDF v5.5.4
+        // components/riscv/include/esp_private/interrupt_clic.h:60-66: INTTHRESH_STANDARD 1,
+        // MINTTHRESH_CSR 0x347, MINTSTATUS_CSR 0xFB1 — the C61 is named alongside the C5
+        // there), so the RV32IMAC core runs with its CLIC mode (`mtvec` mode 3 / mtvt,
+        // levels, the mintthresh CSR).
+        let mut c = Cpu::new_rv32imac();
+        c.clic = true;
+        c.clic_std = true;
+        c
+    }
     fn function_hooks(bus: &SocBus) -> &[u32] { &bus.ble.hooks }
     fn function_hook(core: &mut Cpu, bus: &mut SocBus) -> bool { crate::ble::intercept(core, bus) }
     fn reset_core(c: &mut Cpu, _i: usize) { Cpu::reset(c); }
@@ -41,7 +51,28 @@ impl Soc for C61 {
         c.pc = entry;
         c.x[2] = 0x4084_EA70;                 // SOC_ROM_STACK_START (soc.h:198): a stack the bootloader would have left us
     }
-    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) { out[0] = bus.periph.intc.lines.pending(); }
+    /// The CLIC candidate for core 0, encoded as the core's CLIC mode takes it
+    /// (`riscv_rv32::exec::CLIC_IRQ_*`): external IDs 16+ as line (ID − 16) with level and
+    /// SHV, and the core-local CLINT IDs 3 (msip) / 7 (mtip) flagged `CLIC_IRQ_INTERNAL`
+    /// with the literal ID in bits 4:0 so they cannot alias external lines.
+    fn irqs(bus: &SocBus, out: &mut [Option<u32>]) {
+        use esp_periph::clic::CLIC_EXT_OFFSET;
+        use riscv_rv32::exec::{CLIC_IRQ_INTERNAL, CLIC_IRQ_LEVEL_SHIFT, CLIC_IRQ_SHV};
+        let c = &bus.periph.clic;
+        out[0] = c.candidate().map(|(id, level)| {
+            let line = if id >= CLIC_EXT_OFFSET as usize { id as u32 - CLIC_EXT_OFFSET } else { id as u32 | CLIC_IRQ_INTERNAL };
+            line | level << CLIC_IRQ_LEVEL_SHIFT | if c.vectored(id) { CLIC_IRQ_SHV } else { 0 }
+        });
+    }
+    /// A hardware-vectored edge interrupt is no longer pending once taken. `line` is the
+    /// `Trap::Interrupt` value: a bare external line, or a flagged internal ID.
+    fn interrupt_taken(bus: &mut SocBus, _core: usize, line: u32) {
+        use esp_periph::clic::CLIC_EXT_OFFSET;
+        use riscv_rv32::exec::CLIC_IRQ_INTERNAL;
+        let id = if line & CLIC_IRQ_INTERNAL != 0 { line & 0x1f } else { line + CLIC_EXT_OFFSET };
+        bus.periph.clic.taken(id as usize);
+        bus.irq_dirty = true;
+    }
 }
 
 impl esp_soc::SocBus for SocBus {
@@ -316,7 +347,9 @@ impl esp_soc::SocBus for SocBus {
     fn audio(&self) -> (&[i16], u32) { let a = &self.periph.optional.i2s0; (&a.pcm, a.sample_rate) }
     fn audio_frames(&self) -> u64 { self.periph.optional.i2s0.frames_out }
     fn keep_audio(&mut self) { self.periph.optional.i2s0.keep_pcm = true; }
-    fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intmtx.map[s] == line).collect() }
+    // The map register holds the CLIC ID (line + 16, interrupt_clic.c:17), so the sources
+    // behind a bare external line are those routed to ID line + 16 (as on C5/P4/S31).
+    fn irq_sources_of(&self, _core: usize, line: u32) -> Vec<usize> { (0..src::COUNT).filter(|&s| self.periph.intmtx.map[s] == line + esp_periph::clic::CLIC_EXT_OFFSET).collect() }
     fn report(&self) -> String {
         let mut r = Vec::new();
         if self.periph.spi2.transfers > 0 { r.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }

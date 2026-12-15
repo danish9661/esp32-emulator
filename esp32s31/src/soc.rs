@@ -1180,6 +1180,14 @@ impl esp_soc::SocBus for SocBus {
         // The deep-sleep wakeup cause survives the reboot it triggered: STATUS0
         // is carried across (sleep.rs), as firmware reads it via WAKEUP_CAUSE.
         inner.power.policy.set_wakeup_cause(self.inner.power.policy.wakeup_cause());
+        // The LP domain is not reset by an HP chip reset: LP RAM and the RTC
+        // timer keep their state, as on the C6 (soc.rs reboot). On a
+        // CORE_DEEP_SLEEP wake the 2nd-stage bootloader additionally skips
+        // reloading RTC segments (esp_image_format.c should_load), which is
+        // what makes RTC_NOINIT_ATTR staging words survive deep sleep on
+        // silicon; on other resets the bootloader reloads them as usual.
+        inner.lp = std::mem::take(&mut self.inner.lp);
+        inner.rtc_timer = std::mem::take(&mut self.inner.rtc_timer);
         // Non-volatile across a chip reset: NOR contents (with guest writes), mask ROM, PCB.
         let nor = self.inner.cache.take_flash();
         if !nor.is_empty() { self.flash = nor; }
@@ -1561,7 +1569,13 @@ impl Bus for SocBus {
                 if changed { self.irq_dirty = true; }
             }
         }
-        if self.timed != 0 { self.advance_timed(u64::from(cycles)); }
+        // Light sleep gates the HP/APB clocks in silicon (the guest programs the
+        // PMU HP_SLEEP clock gates before SLEEP_REQ, and IDF re-adjusts esp_timer
+        // after wake because the APB timers stopped): freeze the timed set
+        // (TIMG0/1 counters + MWDT stages, LEDC duty changes) for the whole
+        // sleep, as on C6/S3 (5afe25d7). The RTC-timer wake path below still
+        // advances on its slow clock; awake and deep-sleep ticks are unchanged.
+        if self.timed != 0 && self.inner.sleep_mode != crate::sleep::SLEEP_LIGHT { self.advance_timed(u64::from(cycles)); }
         if self.inner.mcpwm.iter().any(|m| m.clock_on()) {
             let before: [bool; 4] = std::array::from_fn(|n| self.inner.mcpwm[n].irq());
             for m in &mut self.inner.mcpwm { m.advance(u64::from(cycles), hz); }
@@ -1753,6 +1767,7 @@ mod tests {
         const RTCT: u32 = 0x2080_0000;
         let mut m = machine([0; 6], 1 << 20);
         let b = &mut m.bus;
+        b.write32(0x2e00_0100, 0x5333_3153).unwrap(); // LP RAM staging word (RTC_NOINIT_ATTR shape)
         b.write32(RTCT, 100).unwrap();
         b.write32(RTCT + 4, 1 << 31).unwrap(); // TAR0_EN
         b.write32(PMU + 0x158, 1 << 13).unwrap(); // CNTL2 RTC_TIMER
@@ -1771,6 +1786,7 @@ mod tests {
         assert_eq!(esp_soc::SocBus::reboot(b, [0; 6]), 5);
         assert_eq!(b.inner.sleep_mode, 0);
         assert_eq!(b.read32(PMU + 0x170).unwrap(), 1 << 13, "WAKEUP_CAUSE survives deep reboot");
+        assert_eq!(b.read32(0x2e00_0100).unwrap(), 0x5333_3153, "LP RAM survives deep reboot (RTC_NOINIT staging)");
         assert_eq!(b.read32(crate::interrupts::RESET_CAUSE0).unwrap(), 5 << 1);
     }
 
@@ -2128,6 +2144,9 @@ mod tests {
             bus.write32(spi, 1 << 24).unwrap();
             assert_eq!(bus.read32(spi).unwrap() & 1 << 24, 0, "USR done");
         };
+        // Sleep out and display on, which a firmware sends after reset before the glass shows frame memory.
+        send(&mut bus, 0x02, 0x11, &[]);
+        send(&mut bus, 0x02, 0x29, &[]);
         send(&mut bus, 0x02, 0x2a, &[0, 10, 0, 11]);
         send(&mut bus, 0x02, 0x2b, &[0, 20, 0, 20]);
         send(&mut bus, 0x32, 0x2c, &[0xf8, 0x00, 0x07, 0xe0]);
@@ -2339,6 +2358,52 @@ mod tests {
         bus.tick(1);
         assert!(bus.sw_reset, "unfed stage1 resets the system");
         assert_eq!(bus.reset_cause, 0x07, "RESET_REASON_CORE_MWDT0");
+    }
+
+    /// Guest-sequence light sleep (IDF v6.1 sleep_modes.c esp_light_sleep_start
+    /// -> esp32s31/pmu_sleep.c pmu_sleep_start/finish): the RTC-timer alarm is
+    /// armed, CNTL2 enables the RTC_TIMER wake source, SLEEP_REQ enters HP
+    /// sleep, and the guest polls PMU INT_RAW SOC_WAKEUP. The APB domain
+    /// freezes for the whole sleep (silicon gates the HP clocks; 5afe25d7 on
+    /// C6/S3), so MWDT0 must not fire while asleep, the timer wake must latch
+    /// STATUS0/INT_RAW, and EFUSE STATE must already read idle for the
+    /// pmu_sleep_finish poll that follows the wake.
+    #[test]
+    fn guest_sequence_light_sleep_wakes_and_freezes_timg_wdt() {
+        use emu_core::Bus as _;
+        const PMU: u32 = 0x2070_4000;
+        const RTCT: u32 = 0x2080_0000;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let t0 = crate::mwdt::BASES[0];
+        bus.write32(crate::mwdt::CLOCKS[0], 0x921).unwrap(); // APB + T0/T1/WDT clk_en, src sel 0
+        bus.write32(t0 + 0x64, 0x50d8_3aa1).unwrap(); // WDTWPROTECT unlock
+        bus.write32(t0 + 0x50, 3).unwrap(); // WDT0 hold: stage0 after 3 XTAL ticks
+        bus.write32(t0 + 0x54, 2).unwrap(); // WDT1 hold
+        bus.write32(t0 + 0x48, (1 << 31) | (1 << 29) | (3 << 27) | (1 << 22)).unwrap(); // EN | STG0 int | STG1 sys-reset | CONF_UPDATE
+        bus.write32(t0 + 0x70, 4).unwrap(); // INT_ENA WDT
+        bus.write32(t0 + 0x60, 0).unwrap(); // WDTFEED
+        bus.write32(RTCT, 100).unwrap(); // TAR0_LO
+        bus.write32(RTCT + 4, 1 << 31).unwrap(); // TAR0_HI | TAR_EN0
+        bus.write32(PMU + 0x158, 1 << 13).unwrap(); // CNTL2.WAKEUP_ENA: RTC_TIMER
+        bus.write32(PMU + 0x150, 1 << 31).unwrap(); // CNTL0.SLEEP_REQ (STORE8=0: light)
+        assert_eq!(bus.inner.sleep_mode, crate::sleep::SLEEP_LIGHT);
+        assert_eq!(bus.read32(crate::efuse::BASE + 0x1d4).unwrap() & 0xf, 1, "EFUSE STATE idle for pmu_sleep_finish");
+        let mut woke = false;
+        for _ in 0..400 {
+            bus.tick(100_000);
+            assert!(!bus.inner.periph.timg[0].irq_wdt(), "MWDT fired during light sleep: the APB domain must freeze while asleep");
+            assert!(!bus.sw_reset, "no watchdog reset during light sleep");
+            if bus.inner.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "RTC timer woke light sleep within budget");
+        assert_eq!(bus.read32(PMU + 0x170).unwrap(), 1 << 13, "WAKEUP_CAUSE rtc_timer (STATUS0 +0x170)");
+        assert_ne!(bus.read32(PMU + 0x18c).unwrap() & (1 << 31), 0, "SOC_WAKEUP raw latched for the guest poll");
+        let mut fired = false;
+        for _ in 0..100 {
+            bus.tick(1_000);
+            if bus.inner.periph.timg[0].irq_wdt() { fired = true; break; }
+        }
+        assert!(fired, "MWDT still fires after wake (freeze is sleep-scoped, not a disable)");
     }
 
     /// hal_get_tsf_time: setting bit n of 0x2010D814 latches emulated microseconds into

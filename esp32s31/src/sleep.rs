@@ -12,6 +12,10 @@
 //! PMU+0x18c bit 31, pmu_reg.h:3142,3174). Entry here is synchronous at that
 //! write, as on C5/C6; the HP_SLEEP/LP_SLEEP power/clock tables programmed
 //! beforehand are register storage and their analog sequencing is not simulated.
+//! The LP domain (LP RAM, RTC timer) is carried across the deep-wake reboot
+//! (`soc.rs` reboot, as on C6): the 2nd-stage bootloader skips reloading RTC
+//! segments on a CORE_DEEP_SLEEP wake (esp_image_format.c `should_load`), so
+//! RTC_NOINIT_ATTR staging words survive deep sleep end to end.
 //! Deep vs light: `inform_wakeup_type` sets bit 0 of `RTC_SLEEP_MODE_REG`,
 //! which on the S31 is LP_SYSTEM_STORE8 (esp_rom/esp32s31/include/esp32s31/
 //! rom/rtc.h:74; STORE8 at LP_SYS+0x4c, lp_system_reg.h:312) — the
@@ -247,6 +251,19 @@ mod tests {
         assert_eq!(b.sleep_mode, 0);
         assert!(!b.deep_wake);
         assert_eq!(b.read32(PMU + 0x170).unwrap(), 0, "no wakeup cause while awake");
+    }
+
+    /// `pmu_sleep_finish` (pmu_sleep.c:396) returns only once
+    /// `efuse_ll_get_controller_state() == EFUSE_CONTROLLER_STATE_IDLE` (1).
+    /// EFUSE_STATUS (+0x1d4) STATE[3:0] defaults to the reset value 0 in the
+    /// header table, but the controller idles at 1 after its power-on shadow
+    /// load (efuse_reg.h EFUSE_STATE prose), so the blank default must read
+    /// idle or a woken guest spins there until the MWDT resets the chip
+    /// (s31-sleep fixture: rst:0x7 HP_SYS_HP_WDT0_RESET, no SLEEP_LIGHT_WAKE).
+    #[test]
+    fn efuse_status_reports_controller_idle_for_pmu_sleep_finish() {
+        let mut b = S31Bus::new();
+        assert_eq!(b.read32(0x2071_51d4).unwrap() & 0xf, 1, "EFUSE_STATUS.STATE == IDLE (EFUSE base 0x20715000 +0x1d4)");
     }
 
     #[test]

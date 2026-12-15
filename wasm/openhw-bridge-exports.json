@@ -1,8 +1,8 @@
 {
   "artifact": "wasm/esp32sim-bridge.wasm",
-  "bytes": 8361777,
-  "sha256": "59d87497e18eb75df23bc36235334b319c3f106906ca419bc57338fda4d8c0a0",
-  "md5": "85c9bfec9bb7f3dc6a61cdc32bfc2bd5",
+  "bytes": 10214441,
+  "sha256": "58194abac67ed33be0d83f777dcbc9703672633cbb2f5bc19ade4923317c0401",
+  "md5": "6b68378d448b47bdf4c7efab45aabef3",
   "exports": [
     "esp32sim_new_bridge",
     "esp32sim_bridge_gpio_set",
@@ -25,7 +25,11 @@
     "esp32sim_bridge_spi_slave_transfer_hd_lanes",
     "esp32sim_bridge_i2s_feed",
     "esp32sim_ethernet_phy_link",
-    "esp32sim_bridge_temp_set"
+    "esp32sim_bridge_temp_set",
+    "esp32sim_espnow_receive",
+    "esp32sim_espnow_take",
+    "esp32sim_espnow_ptr",
+    "esp32sim_espnow_len"
   ],
   "required": [
     "esp32sim_new_bridge",

@@ -20,10 +20,14 @@ got=$(git -C "$IDF_PATH" rev-parse HEAD)
 [ "$got" = "$IDF_COMMIT" ] || { echo "IDF_PATH is at $got, need $IDF_COMMIT (v6.1)" >&2; exit 1; }
 mkdir -p "$DIR" .tmp-vitest/projects .tmp-vitest/logs
 
-# Disk gate: refuse to start under 8G free (other lanes share this volume).
-free_g=$(df -P . | awk 'NR==2 {print int($4/1048576)}')
-echo "disk avail GiB: $free_g"
-[ "$free_g" -ge 8 ] || { echo "BLOCKED-env: disk avail ${free_g}G < 8G" >&2; exit 1; }
+# Disk gate (resume-lane instruction 2026-12-15): re-check before EACH build
+# phase; abort that phase BLOCKED-disk if <6G free, preserving prior outputs.
+disk_gate() {
+  free_g=$(df -P . | awk 'NR==2 {print int($4/1048576)}')
+  echo "disk avail GiB: $free_g"
+  [ "$free_g" -ge 6 ] || { echo "BLOCKED-disk: disk avail ${free_g}G < 6G" >&2; exit 1; }
+}
+disk_gate
 
 # RAM gate: wait (bounded 20 min) until >=5120 MiB available, logging each check.
 waited=0
@@ -39,6 +43,7 @@ FIXTURES="s31-secread s31-espnow s31-usbhost s31-camcap s31-sleep"
 [ -n "${ONLY:-}" ] && FIXTURES=$ONLY
 
 for fix in $FIXTURES; do
+  disk_gate
   B=.tmp-vitest/projects/$fix
   rm -rf "$B"; mkdir -p .tmp-vitest/projects
   cp -R "tools/$fix" "$B"

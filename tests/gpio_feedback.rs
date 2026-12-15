@@ -95,13 +95,13 @@ fn released_inputs_resolve_pulls_outputs_and_irq() {
     let mut m = machine!();
     let b = &mut m.bus;
     let lay = b.periph.gpio.layout;
-    let mux = if GPIO == 0x6009_1000 { 0x6009_0000 } else { 0x6000_9000 };
+    let mux = if GPIO == 0x6009_1000 { 0x6009_0000 } else if GPIO == 0x6009_3000 { 0x6009_2000 } else { 0x6000_9000 }; // H4: GPIO 0x6009_3000, IO_MUX 0x6009_2000
     let bit = 1 << 4;
     b.gpio_events = Some(Vec::new());
     b.write32(GPIO + lay.pin0 + 4 * 4, 3 << 7 | 1 << 13).unwrap();
     b.gpio_set_input(4, false);
     // Pin 4's pad word: +0x14 on the C5 layout (pads from +0x0), +0x20 on the +0x4-pad chips.
-    let pad4 = mux + if b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61 { 4 * 4 } else { 20 };
+    let pad4 = mux + if b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61 || b.periph.gpio.layout == esp_periph::GpioLayout::H21 || b.periph.gpio.layout == esp_periph::GpioLayout::H4 { 4 * 4 } else { 20 };
     b.write32(pad4, 1 << 8).unwrap();
     assert_eq!(b.read32(GPIO + lay.input).unwrap() & bit, 0, "host overrides pull-up");
     b.write32(GPIO + lay.status + 8, bit).unwrap();
@@ -170,11 +170,11 @@ fn reboot_preserves_host_drives_but_resets_pad_state() {
     let mut m = machine!();
     let b = &mut m.bus;
     let lay = b.periph.gpio.layout;
-    let mux = if GPIO == 0x6009_1000 { 0x6009_0000 } else { 0x6000_9000 };
+    let mux = if GPIO == 0x6009_1000 { 0x6009_0000 } else if GPIO == 0x6009_3000 { 0x6009_2000 } else { 0x6000_9000 }; // H4: GPIO 0x6009_3000, IO_MUX 0x6009_2000
     b.gpio_set_input(4, false);
     b.gpio_set_input(5, true);
     // Pin 5's pad word: +0x14 on the C5 layout (pads from +0x0), +0x18 on the +0x4-pad chips.
-    let pad5 = mux + if b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61 { 4 * 5 } else { 24 };
+    let pad5 = mux + if b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61 || b.periph.gpio.layout == esp_periph::GpioLayout::H21 || b.periph.gpio.layout == esp_periph::GpioLayout::H4 { 4 * 5 } else { 24 };
     b.write32(pad5, 1 << 7).unwrap();
     b.write32(GPIO + lay.enable + 4, 1 << 6).unwrap();
     for _ in 0..2 {
@@ -265,8 +265,10 @@ fn matrix_output_queue_uses_chip_selector_width() {
     let b = &mut m.bus;
     let lay = b.periph.gpio.layout;
     let select = b.periph.gpio.input_select;
-    let c5 = b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61; // C61 shares the C5 map (pads +0x0, IN_SEL bit 8, matrix tables at +0x2d4/+0xad4)
-    assert_eq!(select, if c5 { 0x100 } else if CPU_HZ == 160_000_000 && GPIO == 0x6000_4000 { 0x40 } else { 0x80 });
+    // C5/C61/H21/H4 share the +0x2d4 matrix placement (and +0x0 pads above) but differ in the
+    // SIGn_IN_SEL bit (C5/C61/H4 bit 8, H21 bit 7) — carried on the layout itself.
+    let c5 = b.periph.gpio.layout == esp_periph::GpioLayout::C5 || b.periph.gpio.layout == esp_periph::GpioLayout::C61 || b.periph.gpio.layout == esp_periph::GpioLayout::H21 || b.periph.gpio.layout == esp_periph::GpioLayout::H4;
+    assert_eq!(select, if CPU_HZ == 160_000_000 && GPIO == 0x6000_4000 { 0x40 } else { b.periph.gpio.layout.input_select });
     b.write32(GPIO + lay.enable + 4, 1 << 4).unwrap();
     b.write32(GPIO + if c5 { 0x2d4 } else { 0x154 }, select | 4).unwrap();
     b.write32(GPIO + 8, 1 << 4).unwrap();

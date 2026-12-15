@@ -69,6 +69,13 @@ impl I2s {
     /// `set_v2_clock`), and SRC_SEL 0 XTAL, 1 APLL, 2 external, 3 PLL_F160M (IDF v5.5.4
     /// hal/esp32p4/include/hal/i2s_ll.h `i2s_ll_get_clk_src`, PLL_F160M from silicon rev 3).
     pub fn new_v2_p4(cpu_hz: u64) -> Self { I2s { v2_sources: [40_000_000, 0, 0, 160_000_000], ..Self::new_v2(cpu_hz) } }
+    /// The C5/H2 field layout (`new_v2` positions) with the RX clock in PCR instead of
+    /// HP_SYS_CLKRST: `sources[SEL]` is the rate PCR I2S_RX_CLKM_SEL picks (C5: XTAL
+    /// 48 MHz, PLL_F240M, PLL_F160M, external — IDF v5.5.4 hal/esp32c5 i2s_ll.h:273-292;
+    /// H2: XTAL 32 MHz, PLL_F96M, PLL_F64M, external — hal/esp32h2 i2s_ll.h:271-290),
+    /// fed through `rx_pcr_clock`. Zero cost while RX is inactive: no state beyond the
+    /// two clock words `new_v2` already carries.
+    pub fn new_v2_pcr(cpu_hz: u64, sources: [u64; 4]) -> Self { I2s { v2_sources: sources, ..Self::new_v2(cpu_hz) } }
     /// v2: the clock/reset block's TX clock words as `i2s_ll_tx_set_raw_clk_div` and
     /// `i2s_ll_tx_clk_set_src` leave them (S31 HP_SYS_CLKRST I2Sn_TX_CTRL0: CLK_EN 0, SRC_SEL 2:1
     /// (0 XTAL, 1 APLL, 2 RC_FAST, 3 external), DIV_N 10:3; I2Sn_TX_DIV_CTRL0: X 8:0, Y 17:9,

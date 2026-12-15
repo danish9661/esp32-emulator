@@ -12,7 +12,7 @@ pub struct Mcpwm {
     raw: u32,
     pub clock_enabled: bool,
     pub source_hz: u64,
-    /// The rate of the ticks `tick` counts (its Apb clock domain): 80 MHz, 40 MHz on the P4.
+    /// The rate of the ticks `tick` counts (its Apb clock domain): 80 MHz, 40 MHz on the P4, 32 MHz on the H2.
     pub tick_hz: u64,
     signal_base: u32,
     matrix_bits: u32,

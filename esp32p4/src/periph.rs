@@ -43,7 +43,12 @@ pub mod src {
     pub const RMT: usize = 43;
     /// ETS_PWM0_INTR_SOURCE, ETS_PWM1_INTR_SOURCE (same header).
     pub const PWM0: usize = 38;
+    /// ETS_I2S0/1/2_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h:46-48, counted from
+    /// ETS_LP_UART_INTR_SOURCE = 16 at :35: USB_SERIAL_JTAG 22, SDIO_HOST 23, DW_GDMA 24,
+    /// SPI2 25, SPI3 26).
+    pub const I2S0: usize = 27;
     pub const I2S1: usize = 28;
+    pub const I2S2: usize = 29;
     /// ETS_AHB_PDMA_IN_CH0..2 (56-58) and OUT_CH0..2 (59-61)
     pub const AHB_DMA_IN_CH0: usize = 56;
     pub const AHB_DMA_OUT_CH0: usize = 59;
@@ -75,7 +80,7 @@ pub mod src {
     pub fn name(s: usize) -> &'static str {
         match s {
             USB_SERIAL_JTAG => "USB_SERIAL_JTAG", SDIO_HOST => "SDIO_HOST", GPSPI2 => "SPI2", I2C1 => "I2C1", LEDC => "LEDC",
-            I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1", TG0_WDT => "TG0_WDT",
+            I2S0 => "I2S0", I2S1 => "I2S1", I2S2 => "I2S2", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1", TG0_WDT => "TG0_WDT",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", TG1_WDT => "TG1_WDT", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
             USB_OTG => "USB_OTG", ETH_MAC => "ETH_MAC", KM => "KM", RMT => "RMT", _ => "?",
@@ -266,9 +271,12 @@ pub struct LpAon {
     pub tar: [u64; 2],
     pub tar_en: [bool; 2],
     /// LP_TIMER HP-side raw interrupt latch: SOC_WAKEUP (alarm) bit 31, OVERFLOW bit 30
-    /// (lp_timer_reg.h:180-186), cleared through INT_CLR (+0x34). The LP-side LP_INT_*
-    /// registers stay register RAM: the P4 has no LP core to deliver them to.
+    /// (lp_timer_reg.h:180-186), cleared through INT_CLR (+0x34).
     pub lp_timer_hp_raw: u32,
+    /// LP_TIMER LP-side raw interrupt latch, same bits, cleared through LP_INT_CLR
+    /// (+0x44, lp_timer_reg.h:302-322): the LP core's alarm interrupt (cause 27 in
+    /// IDF's lp_core vector table, components/ulp/lp_core/lp_core/port/esp32p4/vector_table.S).
+    pub lp_timer_lp_raw: u32,
 }
 impl Default for LpAon { fn default() -> Self { Self::new() } }
 impl LpAon {
@@ -276,10 +284,15 @@ impl LpAon {
     pub fn new() -> Self {
         let mut ram = [RegRam::new(), RegRam::new(), RegRam::new()];
         ram[0].write(0x08, 0x1fff_c7f8);                              // LP_SYSTEM_REG_SYS_CTRL default
-        LpAon { ram, reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, tar: [0; 2], tar_en: [false; 2], lp_timer_hp_raw: 0 }
+        LpAon { ram, reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, tar: [0; 2], tar_en: [false; 2], lp_timer_hp_raw: 0, lp_timer_lp_raw: 0 }
     }
     fn request_reset(&mut self, cause: u32) { self.reset_cause = cause; self.sw_reset = true; }
     pub fn core1_boot_addr(&self) -> u32 { self.ram[0].read(Self::BOOT_ADDR_HP_CORE1) }
+    /// LP_SYSTEM_LP_CORE_BOOT_ADDR (+0x18, lp_system_reg.h:196-199; `lp_core_ll_set_boot_address`,
+    /// hal/esp32p4/include/hal/lp_core_ll.h): where the LP core starts when woken.
+    pub fn lp_boot_addr(&self) -> u32 { self.ram[0].read(0x18) }
+    /// LP_TIMER_LP_INT_ST (+0x3c): LP-side raw bits enabled in LP_INT_ENA (+0x40).
+    pub fn lp_timer_st(&self) -> u32 { self.lp_timer_lp_raw & self.ram[2].read(0x40) }
 }
 impl Device for LpAon {
     fn read(&mut self, off: u32) -> u32 {
@@ -298,6 +311,9 @@ impl Device for LpAon {
             (2, 0x28) => self.lp_timer_hp_raw,                        // LP_TIMER_INT_RAW
             (2, 0x2c) => self.lp_timer_hp_raw & self.ram[2].read(0x30),  // LP_TIMER_INT_ST
             (2, 0x34) => 0,                                           // LP_TIMER_INT_CLR is write-only
+            (2, 0x38) => self.lp_timer_lp_raw,                        // LP_TIMER_LP_INT_RAW
+            (2, 0x3c) => self.lp_timer_st(),                          // LP_TIMER_LP_INT_ST
+            (2, 0x44) => 0,                                           // LP_TIMER_LP_INT_CLR is write-only
             (b, o) if b < 3 => self.ram[b].read(o),
             _ => 0,
         }
@@ -319,6 +335,8 @@ impl Device for LpAon {
             (2, 0x0c) => { self.tar[1] = (self.tar[1] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[1] = v & (1 << 31) != 0; }
             (2, 0x28) => {}                                           // INT_RAW latches are hardware-set
             (2, 0x34) => self.lp_timer_hp_raw &= !v,                  // INT_CLR
+            (2, 0x38) => {}                                           // LP_INT_RAW latches are hardware-set
+            (2, 0x44) => self.lp_timer_lp_raw &= !v,                  // LP_INT_CLR
             (2, 0x10) => { if v & (1 << 28) != 0 { self.time_latch = self.slow_ticks; } self.ram[2].write(o, v); }
             (b, o) if b < 3 => self.ram[b].write(o, v),
             _ => {}
@@ -331,15 +349,17 @@ impl Device for LpAon {
         let prev = self.slow_ticks;
         self.slow_ticks += ticks;
         // An alarm fires when the (48-bit) counter crosses its target in this tick,
-        // latching the HP SOC_WAKEUP raw bit the PMU sleep FSM wakes on (sleep.rs).
+        // latching both raw bits (MAIN_TIMER_LP_INT_RAW bit 31 / SOC_WAKEUP bit 31):
+        // the HP one the PMU sleep FSM wakes on (sleep.rs), the LP one the LP core's
+        // timer interrupt presents from (bus.rs `pump_lp`).
         let delta = ticks & MASK48;
         for i in 0..2 {
             if self.tar_en[i] {
                 let ahead = (self.tar[i] & MASK48).wrapping_sub(prev & MASK48) & MASK48;
-                if ahead != 0 && ahead <= delta { self.lp_timer_hp_raw |= 1 << 31; }
+                if ahead != 0 && ahead <= delta { self.lp_timer_hp_raw |= 1 << 31; self.lp_timer_lp_raw |= 1 << 31; }
             }
         }
-        if self.slow_ticks >> 48 != prev >> 48 { self.lp_timer_hp_raw |= 1 << 30; }
+        if self.slow_ticks >> 48 != prev >> 48 { self.lp_timer_hp_raw |= 1 << 30; self.lp_timer_lp_raw |= 1 << 30; }
     }
     fn has_deadline(&self) -> bool { true }
     fn next_deadline(&self) -> Option<u64> {
@@ -367,15 +387,58 @@ impl Device for LpAon {
 /// pmu_reg.h:2372) are register RAM; the bus's sleep-entry hook reads the SLEEP_REQ write
 /// (sleep.rs). The HP_SLEEP power/clock/analog tables the firmware programmed beforehand
 /// (PMU+0x00.., pmu_struct.h hp_sys[3]) are register RAM and their analog sequencing is not
-/// simulated, as on the H2.
-pub struct Pmu { ram: RegRam, pub hp_int_raw: u32, hp_int_ena: u32 }
+/// simulated, as on the H2. The LP-core side of the same block (LP_INT_RAW/ST/ENA/CLR
+/// at +0x174..0x180, LP_CPU_PWR0/1/2 at +0x184..0x18c and HP_LP_CPU_COMM at +0x19c;
+/// register/hw_ver1/soc/pmu_reg.h:3125,3401,3539,3677-3805) drives the bus LP pump
+/// (`bus.rs`): SOC_LP_CORE_SUPPORTED 1 (soc/esp32p4/include/soc/soc_caps.h:50).
+pub struct Pmu {
+    ram: RegRam,
+    pub hp_int_raw: u32,
+    hp_int_ena: u32,
+    /// LP-side raw latch: HP_SW_TRIGGER bit 31 (the comm pulse below), LP_CPU_WAKEUP
+    /// bit 26 (latched by the pump on an LP wake), the rest hardware-set analog bits.
+    pub lp_int_raw: u32,
+    lp_int_ena: u32,
+    /// LP_CPU_PWR0 written bits (SLP_STALL_EN bit 29, SLP_RESET_EN bit 30); the RO
+    /// WAITI_RDY/STALL_RDY bits 0/1 are composed on read from `lp_waiti`/`lp_stall`.
+    lp_pwr0: u32,
+    /// LP_CPU_PWR2.wakeup_en bits 30:0 (HP_CPU bit 22, LP_TIMER_1 bit 18, ...;
+    /// hal/esp32p4/include/hal/lp_core_ll.h:24-33).
+    pub lp_wakeup_en: u32,
+    /// LP_CPU_PWR3.WAKEUP_CAUSE (RO, pmu_reg.h:3769): the wakeup sources that last
+    /// woke the LP core, latched by the bus pump.
+    pub lp_wakeup_cause: u32,
+    /// PWR1.SLEEP_REQ (bit 31, WT) written: the pump sleeps the LP core if stalled-enabled.
+    pub sleep_req: bool,
+    /// HP_LP_CPU_COMM pulses written, consumed by the bus (`periph_write`).
+    pub hp_trigger: bool,
+    pub lp_trigger: bool,
+    /// LP core RO status for PWR0, maintained by the bus pump.
+    pub lp_waiti: bool,
+    pub lp_stall: bool,
+}
 impl Default for Pmu { fn default() -> Self { Self::new() } }
 impl Pmu {
-    pub fn new() -> Self { Pmu { ram: RegRam::new(), hp_int_raw: 0, hp_int_ena: 0 } }
+    pub fn new() -> Self {
+        // PWR0 reset defaults: SLP_STALL_FLAG_EN bit 20 = 1, SLP_STALL_WAIT bits 28:21 = 255
+        // (pmu_reg.h:3708-3731), which firmware read-modify-writes.
+        Pmu { ram: RegRam::new(), hp_int_raw: 0, hp_int_ena: 0, lp_int_raw: 0, lp_int_ena: 0, lp_pwr0: (0xff << 21) | (1 << 20), lp_wakeup_en: 0, lp_wakeup_cause: 0, sleep_req: false, hp_trigger: false, lp_trigger: false, lp_waiti: false, lp_stall: false }
+    }
+    /// PMU_LP_INT_ST (+0x178): LP-side raw bits enabled in LP_INT_ENA (+0x17c).
+    pub fn lp_st(&self) -> u32 { self.lp_int_raw & self.lp_int_ena }
+    pub fn slp_stall_en(&self) -> bool { self.lp_pwr0 & (1 << 29) != 0 }
+    pub fn slp_reset_en(&self) -> bool { self.lp_pwr0 & (1 << 30) != 0 }
     pub fn read(&self, off: u32) -> u32 {
         match off {
             0x164 => self.hp_int_raw, 0x168 => self.hp_int_raw & self.hp_int_ena, 0x16c => self.hp_int_ena,
-            0x170 => 0,                                       // INT_CLR is write-only
+            0x170 => 0,                                       // HP INT_CLR is write-only
+            0x174 => self.lp_int_raw, 0x178 => self.lp_st(), 0x17c => self.lp_int_ena,
+            0x180 => 0,                                       // LP INT_CLR is write-only
+            0x184 => (self.lp_pwr0 & !3) | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1,  // PWR0: RO status in 0/1
+            0x188 => 0,                                       // PWR1.SLEEP_REQ is write-only
+            0x18c => self.lp_wakeup_en,                       // PWR2.WAKEUP_EN
+            0x190 => self.lp_wakeup_cause,                    // PWR3.WAKEUP_CAUSE (RO)
+            0x19c => 0,                                       // HP_LP_CPU_COMM is write-only
             _ => self.ram.read(off),
         }
     }
@@ -384,6 +447,17 @@ impl Pmu {
             0x16c => self.hp_int_ena = v,
             0x170 => self.hp_int_raw &= !v,
             0x164 => {}                                       // INT_RAW latches are hardware-set
+            0x17c => self.lp_int_ena = v,
+            0x180 => self.lp_int_raw &= !v,
+            0x174 => {}                                       // LP INT_RAW latches are hardware-set
+            0x184 => self.lp_pwr0 = v,
+            0x188 => { if v & (1 << 31) != 0 { self.sleep_req = true; } }
+            0x18c => self.lp_wakeup_en = v & 0x7fff_ffff,
+            0x190 => {}                                       // PWR3.WAKEUP_CAUSE is read-only
+            0x19c => {                                        // HP_TRIGGER_LP bit 31, LP_TRIGGER_HP bit 30
+                if v & (1 << 31) != 0 { self.hp_trigger = true; }
+                if v & (1 << 30) != 0 { self.lp_trigger = true; }
+            }
             _ => self.ram.write(off, v),
         }
     }
@@ -426,8 +500,12 @@ impl Device for AnaMst {
 /// `AnalogInputs` feeds both, as on silicon. Model choices (documented, following the S31
 /// local model): a START rising edge runs one pattern pass synchronously, TIMER_EN paces
 /// further steps from `tick`, LP DONE drops when START falls; thresholds, the arbiter and
-/// the IIR filter are storage only, and the DMA FIFO (type2 packing, as the shared SarAdc)
-/// is not drained by a GDMA trigger yet. ADC2's channel field carries +2 in both programming
+/// the IIR filter are storage only. The DMA FIFO (type2 packing, as the shared SarAdc: raw
+/// [11:0], reserved bit12, 4-bit channel [16:13], unit bit17; the P4 shares the S3/P4 branch of IDF v5.5.4
+/// hal adc_types.h:208-226, not the C6 no-unit branch at :228) is drained by the bus into the
+/// AHB-GDMA IN channel bound to trigger 8 (SOC_GDMA_TRIG_PERIPH_ADC0_BUS = AHB,
+/// components/soc/esp32p4/include/soc/gdma_channel.h:16,36) at each DMA_CONF EOF_NUM frame
+/// (adc_reg.h:693-717), as the C6 bus's `adc_dma_step` does. ADC2's channel field carries +2 in both programming
 /// paths (IDF v5.5.3 hal/esp32p4 adc_ll.h adc_ll_digi_set_pattern_table,
 /// adc_oneshot_ll_set_channel) and is decoded back here. No P4 calibration curves are wired:
 /// volts convert with the S31 model's linear 0..3.3 V transfer, attenuation is ignored, and
@@ -487,15 +565,23 @@ impl SarAdcP4 {
         self.ram.write(if unit == 0 { 0x40 } else { 0x64 }, raw);
         self.raw_int |= 1 << (31 - unit);
         if self.fifo_len < 16 {
-            // IDF adc_types.h S3/P4 type2: 4-bit channel at [15:12], unit bit16.
-            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = raw | (ch << 12) | (unit << 16);
+            // IDF v5.5.4 adc_types.h:208-226 S3/P4 type2: data[11:0], reserved12, channel [16:13], unit bit17.
+            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = raw | (ch << 13) | (unit << 17);
             self.fifo_len += 1;
         } else { self.digi_overflow = true; }
         self.meas = self.meas.wrapping_add(1);
         self.eof_count = self.eof_count.wrapping_add(1);
         let eof_num = self.ram.read(0x60) & 0xffff;
         if eof_num != 0 && self.eof_count >= eof_num { self.eof_count = 0; self.digi_done = true; }
-        if self.ram.read(0x04) & 1 != 0 { let max = (self.ram.read(0x04) >> 1) & 0xff; if max != 0 && self.meas >= max { self.digi_done = true; } }
+        // MEAS_NUM_LIMIT (adc_reg.h:129-135) at MAX_MEAS_NUM [8:1] (:136-142): conversions
+        // stop (TIMER_EN self-clears) and done raises, as the shared SarAdc does
+        // (esp-periph sar_adc.rs digi_emit). EOF alone does not stop conversions: the
+        // EOF counter resets at each frame (adc_ll.h:437) and the continuous driver
+        // disables the meas limit (adc_continuous.c adc_continuous_start).
+        let ctrl2 = self.ram.read(0x04);
+        if ctrl2 & 1 != 0 { let max = (ctrl2 >> 1) & 0xff; if max != 0 && self.meas >= max {
+            self.ram.write(0x04, ctrl2 & !(1 << 24)); self.digi_on_cached = self.digi_on(); self.digi_done = true; self.acc = 0;
+        } }
     }
     fn pass(&mut self, unit: u32) { let len = self.patt_len(unit); for _ in 0..len { self.step(unit); } }
     fn convert_step(&mut self) {
@@ -513,6 +599,11 @@ impl SarAdcP4 {
         Some(v)
     }
     pub fn digi_fifo_len(&self) -> u32 { u32::from(self.fifo_len) }
+    /// DMA_CONF.EOF_NUM [15:0] at +0x60 (adc_reg.h:697-703): conversions per DMA frame.
+    /// The guest driver builds descriptors with suc_eof=0 and keys frame completion on
+    /// this count (hal/esp32p4 adc_ll.h:441-443; hal adc_hal.c adc_hal_digi_dma_link), so
+    /// the bus frames the FIFO stream by it, as the shared SarAdc exposes it.
+    pub fn digi_eof_num(&self) -> u32 { self.ram.read(0x60) & 0xffff }
     pub fn digi_conv_done(&self) -> bool { self.digi_done }
     pub fn digi_overflow(&self) -> bool { self.digi_overflow }
     fn lp_read(&mut self, off: u32) -> u32 {
@@ -546,7 +637,10 @@ impl Device for SarAdcP4 {
         self.acc = self.acc.saturating_add(ticks);
         let interval = (((self.ram.read(0x04) >> 12) & 0xfff).max(1)) as u64;
         let mut n = 0u32;
-        while self.acc >= interval && n < 64 && self.digi_on() && !self.digi_done {
+        // No halt at digi_done: EOF_NUM frames repeat in continuous mode (the EOF counter
+        // resets per frame, adc_ll.h:437); only the meas limit stops conversions, by
+        // clearing TIMER_EN in step(). Mirrors the shared SarAdc tick.
+        while self.acc >= interval && n < 64 && self.digi_on() {
             self.acc -= interval;
             self.convert_step();
             n += 1;
@@ -578,7 +672,7 @@ impl Device for SarAdcP4 {
             0x04 => { self.ram.write(off, v); self.digi_on_cached = self.digi_on(); }
             0x40 | 0x64 => {} // DATA_STATUS is hardware-written
             0x50 => { self.ram.write(off, v); self.int_ena = v; }
-            0x5c => { self.raw_int &= !v; }
+            0x5c => { self.raw_int &= !v; if v & 0xc000_0000 != 0 { self.digi_done = false; } } // INT_CLR DONE bits31/30 (adc_reg.h SAR1/SAR2_DONE_INT_RAW)
             0x60 => {
                 self.ram.write(off, v);
                 if v & (1 << 30) != 0 { self.fifo_head = 0; self.fifo_len = 0; self.patt_idx = [0; 2]; self.meas = 0; self.eof_count = 0; self.digi_done = false; self.digi_overflow = false; }
@@ -1281,12 +1375,16 @@ pub struct Peripherals {
     /// AXI-GDMA: GPSPI2's DMA (trigger 1) and the AES accelerator's (trigger 4,
     /// SOC_GDMA_TRIG_PERIPH_AES0, include/soc/gdma_channel.h:23)
     pub axi_dma: AxiDma,
-    /// AHB-GDMA: the I2S controllers' DMA
+    /// AHB-GDMA: the I2S controllers' DMA (triggers 3-5) and the ADC DIGI
+    /// controller's (trigger 8, SOC_GDMA_TRIG_PERIPH_ADC0, gdma_channel.h:16,36)
     pub ahb_dma: AhbDma,
-    /// I2S1 (0x500C7000), the BSP's codec port (CONFIG_BSP_I2S_NUM 1): the shared model in the
-    /// P4/S31 field layout (IDF v5.5.4 register/hw_ver3/soc/i2s_reg.h: TX_CONF1 BITS_MOD 18:14,
-    /// TX_CONF MONO bit 6), its TX clock from HP_SYS_CLKRST (`i2s1_clock`). RX's clock is not read.
+    /// I2S0-2 (0x500C6000/7000/8000, register/hw_ver3/soc/reg_base.h:87-89; I2S1 is the BSP's
+    /// codec port, CONFIG_BSP_I2S_NUM 1): the shared model in the P4/S31 field layout (IDF v5.5.4
+    /// register/hw_ver3/soc/i2s_reg.h: TX_CONF1 BITS_MOD 18:14, TX_CONF MONO bit 6), their TX and
+    /// RX clocks from HP_SYS_CLKRST PERI_CLK_CTRL11-19 (`i2s_clocks`).
+    pub i2s0: esp_periph::I2s,
     pub i2s1: esp_periph::I2s,
+    pub i2s2: esp_periph::I2s,
     /// LEDC (0x500D3000); its clock is HP_SYS_CLKRST PERI_CLK_CTRL22's (`ledc_clock`)
     pub ledc: Ledc,
     /// PCNT at 0x500C_9000 (IDF v5.5.4 soc/esp32p4/register/hw_ver3/soc/reg_base.h DR_REG_PCNT_BASE;
@@ -1369,7 +1467,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x500de "ADC" (adc) => [src::ADC];
     0x50127 "LP_ADC" alias (adc) delta 0x10000 => [];
     0x5012f "LP_TSENSOR" (tsens) => [];
+    0x500c6 "I2S0" (i2s0) => [src::I2S0];
     0x500c7 "I2S1" (i2s1) => [src::I2S1];
+    0x500c8 "I2S2" (i2s2) => [src::I2S2];
     0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1, src::TG1_WDT];
     0x500ca "UART0" (uart[0]) => [src::UART0];
     0x500cb "UART1" (uart[1]) => [src::UART1];
@@ -1463,7 +1563,7 @@ impl Peripherals {
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM), psram1: psram_controller(),
             sha: Sha::new(), aes: Aes::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), pmu: Pmu::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), tsens: TsensP4::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], rmt: RmtP4::new(), etm: Etm::new(EtmLayout::P4), emac: crate::eth::P4Emac::new(),
+            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), tsens: TsensP4::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s2: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], rmt: RmtP4::new(), etm: Etm::new(EtmLayout::P4), emac: crate::eth::P4Emac::new(),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
         }
     }
@@ -1580,7 +1680,7 @@ impl Peripherals {
         if addr == 0x5011_104c && v & (1 << 30) != 0 { self.emac.reset(); }
         if addr == 0x500e_609c { self.ledc_clock(v); }
         if addr == 0x500e_6094 { self.mcpwm_clock(v); }
-        if (0x500e_6054..=0x500e_605c).contains(&addr) { self.i2s1_clock(); }
+        if (0x500e_6044..=0x500e_6064).contains(&addr) { self.i2s_clocks(); }
         if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::PERIPH_RESET) {
             if fx.contains(WriteEffect::PERIPH_RESET) {
                 match addr {
@@ -1593,15 +1693,30 @@ impl Peripherals {
         }
     }
 
-    /// HP_SYS_CLKRST PERI_CLK_CTRL15-17, I2S1's TX clock (register/hw_ver3/soc/hp_sys_clkrst_reg.h:
-    /// CTRL15 I2S1_TX_CLK_EN bit 28, I2S1_TX_CLK_SRC_SEL 30:29; CTRL16 I2S1_TX_DIV_N 7:0, DIV_X
-    /// 16:8, DIV_Y 25:17; CTRL17 DIV_Z 8:0, DIV_YN1 bit 9; hal/i2s_ll.h `i2s_ll_tx_set_raw_clk_div`),
-    /// handed to the I2S model in the S31's word layout (`I2s::set_v2_clock`).
-    fn i2s1_clock(&mut self) {
-        let [c15, c16, c17] = [0x54, 0x58, 0x5c].map(|off| Device::read(&mut self.hp_clkrst, off));
-        let ctrl0 = (c15 >> 28 & 1) | (c15 >> 29 & 3) << 1 | (c16 & 0xff) << 3;
-        let div = (c16 >> 8 & 0x1ff) | (c16 >> 17 & 0x1ff) << 9 | (c17 & 0x1ff) << 18 | (c17 >> 9 & 1) << 27;
-        self.i2s1.set_v2_clock(ctrl0, div);
+    /// HP_SYS_CLKRST PERI_CLK_CTRL11-19, I2S0-2's TX and RX clocks (register/hw_ver3/soc/
+    /// hp_sys_clkrst_reg.h: CTRL11 I2S0_RX_CLK_EN bit 24, SRC_SEL 26:25 at :1477-1490; CTRL12
+    /// I2S0_RX_DIV_N/X/Y at :1496-1516; CTRL13 I2S0_RX_DIV_Z/YN1, I2S0_TX_CLK_EN bit 10,
+    /// SRC_SEL 12:11, DIV_N 20:13, DIV_X 29:21 at :1522-1563; CTRL14 I2S0_TX_DIV_Y/Z/YN1,
+    /// I2S1_RX_CLK_EN bit 20, SRC_SEL 22:21, DIV_N 30:23 at :1569-1617; CTRL15 I2S1_RX_DIV_X/Y/Z/
+    /// YN1, I2S1_TX_CLK_EN bit 28, SRC_SEL 30:29 at :1623-1664; CTRL16 I2S1_TX_DIV_N/X/Y at
+    /// :1670-1690; CTRL17 I2S1_TX_DIV_Z/YN1, I2S2_RX_CLK_EN bit 11, SRC_SEL 13:12, DIV_N 21:14,
+    /// DIV_X 30:22 at :1696-1744; CTRL18 I2S2_RX_DIV_Y/Z/YN1, I2S2_TX_CLK_EN bit 19, SRC_SEL
+    /// 21:20, DIV_N 29:22 at :1750-1791; CTRL19 I2S2_TX_DIV_X/Y/Z/YN1 at :1797-1824), each
+    /// (enable, source, integer and fractional divider) handed to the I2S model in the S31's
+    /// word layout (`I2s::set_v2_clock`, `set_v2_rx_clock`; hal/i2s_ll.h
+    /// `i2s_ll_tx_set_raw_clk_div`).
+    fn i2s_clocks(&mut self) {
+        let c: [u32; 9] = [0x44, 0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64].map(|off| Device::read(&mut self.hp_clkrst, off));
+        let pack = |e: u32, s: u32, n: u32, x: u32, y: u32, z: u32, yn: u32| (e | s << 1 | n << 3, x | y << 9 | z << 18 | yn << 27);
+        let (tx0, rx0) = (pack(c[2] >> 10 & 1, c[2] >> 11 & 3, c[2] >> 13 & 0xff, c[2] >> 21 & 0x1ff, c[3] & 0x1ff, c[3] >> 9 & 0x1ff, c[3] >> 18 & 1),
+                           pack(c[0] >> 24 & 1, c[0] >> 25 & 3, c[1] & 0xff, c[1] >> 8 & 0x1ff, c[1] >> 17 & 0x1ff, c[2] & 0x1ff, c[2] >> 9 & 1));
+        let (tx1, rx1) = (pack(c[4] >> 28 & 1, c[4] >> 29 & 3, c[5] & 0xff, c[5] >> 8 & 0x1ff, c[5] >> 17 & 0x1ff, c[6] & 0x1ff, c[6] >> 9 & 1),
+                           pack(c[3] >> 20 & 1, c[3] >> 21 & 3, c[3] >> 23 & 0xff, c[4] & 0x1ff, c[4] >> 9 & 0x1ff, c[4] >> 18 & 0x1ff, c[4] >> 27 & 1));
+        let (tx2, rx2) = (pack(c[7] >> 19 & 1, c[7] >> 20 & 3, c[7] >> 22 & 0xff, c[8] & 0x1ff, c[8] >> 9 & 0x1ff, c[8] >> 18 & 0x1ff, c[8] >> 27 & 1),
+                           pack(c[6] >> 11 & 1, c[6] >> 12 & 3, c[6] >> 14 & 0xff, c[6] >> 22 & 0x1ff, c[7] & 0x1ff, c[7] >> 9 & 0x1ff, c[7] >> 18 & 1));
+        self.i2s0.set_v2_clock(tx0.0, tx0.1); self.i2s0.set_v2_rx_clock(rx0.0, rx0.1);
+        self.i2s1.set_v2_clock(tx1.0, tx1.1); self.i2s1.set_v2_rx_clock(rx1.0, rx1.1);
+        self.i2s2.set_v2_clock(tx2.0, tx2.1); self.i2s2.set_v2_rx_clock(rx2.0, rx2.1);
     }
     /// HP_SYS_CLKRST PERI_CLK_CTRL22: LEDC_CLK_SRC_SEL 1:0 (0 XTAL, 1 RC_FAST, 2 PLL_F80M),
     /// LEDC_CLK_EN bit 2 (register/hw_ver3/soc/hp_sys_clkrst_reg.h:2510-2524, hal/ledc_ll.h:98-115;

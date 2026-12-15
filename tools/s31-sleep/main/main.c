@@ -52,8 +52,10 @@ void app_main(void)
     s_stage = SLEEP_MAGIC;
     printf("SLEEP_DEEP_ENTER\n");
     fflush(stdout);
-    err = esp_deep_sleep_start();
-    printf("SLEEP_DEEP_RETURNED rc=0x%" PRIx32 " (unexpected)\n", (uint32_t)err);
+    /* Verify-first: esp_deep_sleep_start() is void __noreturn__ in v6.1
+     * (esp_sleep.h:692) — no return value to print. */
+    esp_deep_sleep_start();
+    printf("SLEEP_DEEP_RETURNED (unexpected)\n");
     fflush(stdout);
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
 }

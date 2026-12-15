@@ -8,8 +8,8 @@ use crate::regram::RegRam;
 pub const GPIO_MAX_PINS: usize = 57;
 
 /// Which register map this GPIO sits at: the low word-0 offsets of the ENABLE / IN /
-/// STATUS / PROCPU_INT / PINn blocks, plus (for `C5`) the matrix-table placement below.
-/// `C6` is the canonical map every other current adapter shares (S3/C3/C6/P4: ENABLE
+/// STATUS / PROCPU_INT / PINn blocks, plus (for `C5`/`H21`) the matrix-table placement
+/// below. `C6` is the canonical map every other current adapter shares (S3/C3/C6/P4: ENABLE
 /// +0x20, IN +0x3c, STATUS +0x44, PROCPU_INT +0x5c, PIN0 +0x74 — e.g. IDF v5.5.4
 /// soc/esp32c6/register/soc/gpio_reg.h:113,197,221,293,365; FUNC0_IN_SEL_CFG +0x154,
 /// FUNC0_OUT_SEL_CFG +0x554). `C5` is the ESP32-C5 map (ENABLE +0x34, IN +0x64, STATUS
@@ -17,7 +17,7 @@ pub const GPIO_MAX_PINS: usize = 57;
 /// 380,496; FUNC0_IN_SEL_CFG +0x2d4 :2787 through FUNC116 +0x4a4 :6102, FUNC0_OUT_SEL_CFG
 /// +0xad4 :6141 through FUNC28 +0xb44 :7569): `translate` folds those offsets onto the
 /// canonical ranges so the rest of the model is layout-free. OUT/OUT1 keep the canonical
-/// offsets on both maps (+0x4..+0x18). Named residuals on the C5 map: STRAP (+0x0,
+/// offsets on both maps (+0x4..+0x18). Named residuals on the C5/H21 map: STRAP (+0x0,
 /// gpio_reg.h:17 — the canonical +0x38 is ENABLE_W1TS there) and DATE (+0xdfc :7634,
 /// default 37815040) stay on the canonical words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,14 +32,29 @@ pub struct GpioLayout {
     pub procpu_int: u32,
     /// PIN0_CFG word (PINn at +4n).
     pub pin0: u32,
+    /// `GPIO_SIGn_IN_SEL` bit: 7 on the canonical map and on H21, 8 on the C5.
+    pub input_select: u32,
 }
 impl GpioLayout {
-    pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74 };
-    pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4 };
+    pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74, input_select: 0x80 };
+    pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
     /// ESP32-C61 (IDF v5.5.4): the same numeric map as the C5, independently sourced —
     /// ENABLE +0x34 (gpio_reg.h:101), IN +0x64 (:173), STATUS +0x74 (:197), PROCPU_INT
     /// +0xa4 (:269), PIN0 +0xd4 (:341). SIGn_IN_SEL is bit 8 (gpio_reg.h:2094), as on C5.
-    pub const C61: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4 };
+    pub const C61: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
+    /// ESP32-H21 (IDF v5.5.4): the C5 register offsets (ENABLE +0x34, IN +0x64, STATUS
+    /// +0x74, PROCPU_INT +0xa4, PIN0 +0xd4, FUNC0_IN_SEL_CFG +0x2d4, FUNC0_OUT_SEL_CFG
+    /// +0xad4 — soc/esp32h21/register/soc/gpio_reg.h:65,101,113,149,185,1715,4172) but
+    /// `GPIO_SIGn_IN_SEL` is bit 7 (:1734), not the C5's bit 8, so `translate` (which keys
+    /// on the fields, not on identity with `C5`) folds H21 exactly like C5.
+    pub const H21: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x80 };
+    /// ESP32-H4 (IDF v5.5.4 soc/esp32h4/register/soc/gpio_reg.h): the C5 map verbatim —
+    /// ENABLE +0x34 (:137), IN +0x64 (:235), STATUS +0x74 (:266), PROCPU_INT +0xa4 (:380),
+    /// PIN0 +0xd4 (:496), FUNC0_IN_SEL_CFG +0x2d4 (:3656) through FUNC116 +0x4a4 (:6971),
+    /// STRAP +0x0 (:17) — with the OUT table extended by the pin count: FUNC0_OUT_SEL_CFG
+    /// +0xad4 through FUNC39 +0xb70 (:10013) for its 40 pins (`translate` derives the OUT
+    /// range end from `pins`, identical for the C5's 29).
+    pub const H4: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
 }
 
 pub struct Gpio {
@@ -77,34 +92,34 @@ impl Gpio {
         assert!(pins as usize <= GPIO_MAX_PINS, "{pins} GPIO pins, at most {GPIO_MAX_PINS}");
         Gpio { out: 0, enable: 0, input: (1u64 << pins) - 1, status: 0, pin: [0; GPIO_MAX_PINS], func_in_sel: [0x3c; 256], func_out_sel: [0x100; GPIO_MAX_PINS], ram: RegRam::new(), pins, changes: Vec::new(), strap: 0x0f, input_changes: Vec::new(), pull_up: 0, pull_down: 0, external_mask: 0, external_levels: 0, int_ena_pins: 0, matrix_input_pins: 0, input_select: 0x80, layout: GpioLayout::C6, etm: false, etm_event_cfg: [0; 8], etm_task_cfg: [0; 14] } }
     /// A GPIO on another chip's matrix map (see `GpioLayout`): `with_pins` plus the layout's
-    /// matrix input-select bit (C5 `GPIO_SIGn_IN_SEL` is bit 8, gpio_reg.h:2818, not the
-    /// canonical map's bit 7). The `func_out_sel` reset fill stays `with_pins`' 0x100 here:
-    /// that is the C5 header default 256 (gpio_reg.h:6142) and the S3/P4 one; the C3/C6
+    /// matrix input-select bit (C5 `GPIO_SIGn_IN_SEL` is bit 8, gpio_reg.h:2818; H21's is
+    /// bit 7, esp32h21 gpio_reg.h:1734 — carried on the layout). The `func_out_sel` reset
+    /// fill stays `with_pins`' 0x100 here: that is the C5/H21 header default 256
+    /// (esp32c5 gpio_reg.h:6142; esp32h21 gpio_reg.h:4173) and the S3/P4 one; the C3/C6
     /// adapters keep overriding it with their own 128 fill as before.
     pub fn with_layout(pins: u8, layout: GpioLayout) -> Self {
         let mut g = Self::with_pins(pins);
         g.layout = layout;
-        if layout == GpioLayout::C5 || layout == GpioLayout::C61 { g.input_select = 0x100; }
+        g.input_select = layout.input_select;
         g
     }
     /// Fold this layout's offsets onto the canonical ranges the matches below use (C6
-    /// layout: identity). C5 matrix tables: FUNCn_IN_SEL_CFG +0x2d4..=0x4a4 (signals
+    /// layout: identity). C5/H21 matrix tables: FUNCn_IN_SEL_CFG +0x2d4..=0x4a4 (signals
     /// 0..=116) and FUNCn_OUT_SEL_CFG +0xad4..=0xb44 (pins 0..=28) — gpio_reg.h:2787,6102,
-    /// 6141,7569 (IDF v5.5.4 soc/esp32c5/register/soc/). C5 low blocks fold by their
+    /// 6141,7569 (IDF v5.5.4 soc/esp32c5/register/soc/; esp32h21 gpio_reg.h:1715,3929,4172,5144
+    /// — the same offsets, pins only to 25). C5/H21 low blocks fold by their
     /// `GpioLayout` fields: ENABLE +0x34..+0x48 (six words incl. ENABLE1 at +0x40,
     /// :137-218), IN +0x64/+0x68 (:235), STATUS +0x74..+0x88 (six words incl. STATUS1 at
     /// +0x80, :266-362), PROCPU_INT +0xa4 and PROCPU_INT1 +0xac (:380,420), PINn
-    /// +0xd4..+4*pins (:496,2708). Real C5 registers win overlaps with canonical offsets
-    /// (e.g. +0x34 is canonical ENABLE1_W1TC but C5 ENABLE). Canonical-only offsets that
-    /// are reserved gaps on the C5 map (no registers there in gpio_reg.h) park in register
+    /// +0xd4..+4*pins (:496,2708). Real C5/H21 registers win overlaps with canonical offsets
+    /// (e.g. +0x34 is canonical ENABLE1_W1TC but C5/H21 ENABLE). Canonical-only offsets that
+    /// are reserved gaps on the C5/H21 map (no registers there in gpio_reg.h) park in register
     /// RAM (+0xe00+off low words, +0x800/+0xc00 matrix words) instead of driving the model.
     fn translate(&self, off: u32) -> u32 {
-        if self.layout != GpioLayout::C5 && self.layout != GpioLayout::C61 { return off; }
+        if self.layout != GpioLayout::C5 && self.layout != GpioLayout::C61 && self.layout != GpioLayout::H21 && self.layout != GpioLayout::H4 { return off; }
         let l = self.layout;
         match off {
             0x2d4..=0x4a4 => off - 0x180,
-            // OUT_SEL table: pins words from +0xad4 (29 words on C5, 30 on C61 — the C61's
-            // FUNC29_OUT_SEL_CFG at +0xb48 folds too).
             x if (0xad4..0xad4 + 4 * self.pins as u32).contains(&x) => x - 0x580,
             x if (l.enable..l.enable + 0x18).contains(&x) => x - l.enable + 0x20,
             x if (l.input..l.input + 8).contains(&x) => x - l.input + 0x3c,

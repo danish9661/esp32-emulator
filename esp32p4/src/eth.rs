@@ -87,7 +87,8 @@
 //! (HP_SYS_CLKRST SOC_CLK_CTRL1 bit13 vs EMAC_CTRL0 bit0), reset word
 //! (LP_CLKRST rst_en_emac bit30 + DMABUSMODE SW_RST vs SW_RST only) and interrupt
 //! source (92 vs SBD 98). Classic differs more (swapped MAC/DMA placement, EXT
-//! block, DPORT clock/reset, miiwrite polarity read-as-write in its model).
+//! block, DPORT clock/reset; its miiwrite polarity was corrected to
+//! set=write in the eth-native-proofs lane, matching this model).
 //!
 //! Everything below the sourcing block is the S31 model's logic carried over
 //! with those deltas; its named gaps (PTP cadence, LPI storage-only, VLAN/L3-L4
@@ -393,10 +394,18 @@ impl P4Emac {
         }
     }
 
-    /// One MDIO transfer through GMIIADDR, completing synchronously (busy reads 0).
-    /// miireg is at [10:6] (emac_mac_struct.h:89); the single PHY answers at any
-    /// Clause-22 address (phy-addr field ignored).
+    /// One MDIO transfer through GMIIADDR, launched only by a write with the
+    /// busy bit0 set (the IDF's final emac_ll_set_busy RMW step, emac_hal.c
+    /// emac_hal_set_phy_cmd) and completing synchronously (busy reads 0).
+    /// Field-only writes (busy 0: csr-clock division, phy-addr/reg/write-mode
+    /// setup) are storage only, as on hardware. miireg is at [10:6]
+    /// (emac_mac_struct.h:89); the single PHY answers at any Clause-22 address
+    /// (phy-addr field ignored).
     fn mdio_gmii_addr(&mut self, v: u32) {
+        if v & 1 == 0 {
+            self.mac.write(MAC_GMIIADDR, v);
+            return;
+        }
         let reg = ((v >> 6) & 0x1f) as usize;
         // miiwrite bit1 set = write (emac_mac_struct.h:87); clear = read.
         if v & GMII_WRITE != 0 {
@@ -491,8 +500,10 @@ impl P4Emac {
     /// emac_mac_struct.h:217-223); addr1-7 live at +0x48+8*(i-1)
     /// (gmac_reg.h:1385,1442,1493,1543,1593,1644,1695) and need address_enable
     /// bit31 (AE_n, e.g. :1419); source_address bit30 (SA_n :1412) selects the
-    /// SA role; mask_byte_control bits29:24 (MBC_n :1403) mask byte j at
-    /// bit29-j (bit29 = addr[47:40] ... bit24 = addr[7:0], :1398-1399).
+    /// SA role; mask_byte_control bits29:24 (MBC_n :1403) mask wire byte j
+    /// at bit24+j (bit29 = HIGH[15:8] = byte5 ... bit24 = LOW[7:0] = byte0,
+    /// gmac_reg.h:1395-1402 MBC_1 text, under the emac_ll_set_addr encoding
+    /// of the reconstruction below).
     fn addr_entry(&self, i: usize) -> Option<([u8; 6], u32, bool)> {
         let (hi, lo, mask, sa) = if i == 0 {
             (self.mac.read(MAC_ADDR0HI) & 0xffff, self.mac.read(MAC_ADDR0LO), 0, false)
@@ -502,11 +513,16 @@ impl P4Emac {
             if hi & (1 << 31) == 0 { return None; }
             (hi & 0xffff, self.mac.read(off + 4), (hi >> 24) & 0x3f, hi & (1 << 30) != 0)
         };
-        let addr = [(hi >> 8) as u8, hi as u8, (lo >> 24) as u8, (lo >> 16) as u8, (lo >> 8) as u8, lo as u8];
+        // IDF emac_ll_set_addr encoding (esp32 emac_ll.h:395-398, esp32p4
+        // emac_ll.h:376-379): hi=(a5<<8)|a4, lo=(a3<<24)|(a2<<16)|(a1<<8)|a0,
+        // so wire byte j is lo byte j (j<4) / hi byte j-4 (j>=4).
+        let addr = [lo as u8, (lo >> 8) as u8, (lo >> 16) as u8, (lo >> 24) as u8, hi as u8, (hi >> 8) as u8];
         Some((addr, mask, sa))
     }
     fn entry_matches(entry: &([u8; 6], u32, bool), addr: &[u8]) -> bool {
-        addr.len() >= 6 && (0..6).all(|j| entry.1 & (1 << (5 - j)) != 0 || entry.0[j] == addr[j])
+        // entry.1 is the MBC field bits29:24 already shifted down, so wire
+        // byte j is masked by field bit j (raw bit24+j, MBC_1 text).
+        addr.len() >= 6 && (0..6).all(|j| entry.1 & (1 << j) != 0 || entry.0[j] == addr[j])
     }
     /// Perfect DA match against programmed entry `i`: SA-role entries
     /// (source_address bit30, gmac_reg.h:1412) compare SA, not DA, and are skipped.
@@ -1494,8 +1510,8 @@ mod tests {
     fn pause_rx_ignored_when_rfce_clear_and_upfd_unicast() {
         let mut b = p4_bus();
         eth_setup(&mut b);
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap();
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap();
         b.write32(MAC + MAC_FLOW, FC_TFCE).unwrap(); // RFE=0: decode disabled (gmac_reg.h:660)
         assert!(b.periph.emac.push_rx(&pause_frame(PAUSE_DST, 37)));
         assert_eq!(b.periph.emac.pause_frames, 0, "RFE=0: PAUSE ignored (no count)");
@@ -1521,8 +1537,8 @@ mod tests {
         let mut b = p4_bus();
         eth_setup(&mut b);
         b.periph.emac.relay = true;
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap(); // addr0 02:00:00:00:00:01 (PAUSE SA)
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap(); // addr0 02:00:00:00:00:01 (PAUSE SA)
         // TFE set, pause_time quanta sourced from PT[31:16] (gmac_reg.h:714).
         b.write32(MAC + MAC_FLOW, (0x1234 << 16) | FC_TFCE).unwrap();
         let mut dummy = vec![0xabu8; 60];
@@ -1835,8 +1851,8 @@ mod tests {
     fn pmt_setup(enable: bool) -> SocBus {
         let mut b = p4_bus();
         eth_setup(&mut b);
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap(); // addr0 = 02:00:00:00:00:01
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap(); // addr0 = 02:00:00:00:00:01
         if enable { b.write32(MAC + MAC_PMT_CSR, PMT_PWRDN | PMT_MGKPKTEN).unwrap(); }
         b
     }
@@ -1892,8 +1908,8 @@ mod tests {
     fn wakeup_setup() -> SocBus {
         let mut b = p4_bus();
         eth_setup(&mut b);
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap(); // addr0 = 02:00:00:00:00:01
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap(); // addr0 = 02:00:00:00:00:01
         b.write32(MAC + MAC_PMT_CSR, PMT_PWRDN | PMT_RWKPKTEN | PMT_RWKFILTRST).unwrap(); // RWKPTR:=0
         b
     }
@@ -2006,8 +2022,8 @@ mod tests {
         assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & MAC_IRQ_MASK, 0, "RO: write ignored");
         // INTMASK.PMTIM (gmac_reg.h:1320) gates the PMT mirror/IRQ the same way.
         let own = [2, 0, 0, 0, 0, 1];
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap();
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap();
         b.write32(MAC + MAC_INTMASK, INTS_PMTIS).unwrap();
         b.write32(MAC + MAC_PMT_CSR, PMT_PWRDN | PMT_MGKPKTEN).unwrap();
         assert!(b.periph.emac.push_rx(&magic_frame(own, 16)));
@@ -2021,8 +2037,8 @@ mod tests {
     fn da_setup() -> SocBus {
         let mut b = p4_bus();
         eth_setup(&mut b);
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 1).unwrap(); // addr0 = 02:00:00:00:00:01, gmacff=0
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 2).unwrap(); // addr0 = 02:00:00:00:00:01, gmacff=0
         b
     }
     fn da_frame(dst: [u8; 6]) -> Vec<u8> {
@@ -2042,21 +2058,21 @@ mod tests {
         assert!(b.periph.emac.push_rx(&da_frame(own)), "addr0 unicast accepted");
         assert!(!b.periph.emac.push_rx(&da_frame(a3)), "addr3 not yet programmed: dropped");
         // Program addr3 (hi 0x58, lo 0x5c; gmac_reg.h:1493,1530) with AE bit31 (:1518).
-        b.write32(MAC + 0x58, (1 << 31) | 0x0200).unwrap();
-        b.write32(MAC + 0x5c, 3).unwrap();
+        b.write32(MAC + 0x58, (1 << 31) | 0x0300).unwrap();
+        b.write32(MAC + 0x5c, 2).unwrap();
         assert!(b.periph.emac.push_rx(&da_frame(a3)), "addr3 unicast accepted");
         let queued = b.periph.emac.rx_in.len();
         assert!(!b.periph.emac.push_rx(&da_frame(foreign)), "foreign unicast dropped");
         assert_eq!(b.periph.emac.rx_in.len(), queued);
         assert!(b.periph.emac.push_rx(&da_frame([0xff; 6])), "broadcast passes (DBF clear, gmac_reg.h:393)");
-        // Mask byte control (MBC_3 bit24, gmac_reg.h:1506): masks the last byte.
-        b.write32(MAC + 0x58, (1 << 31) | (1 << 24) | 0x0200).unwrap();
+        // Mask byte control (MBC_3 bit29, gmac_reg.h:1506): masks the last byte.
+        b.write32(MAC + 0x58, (1 << 31) | (1 << 29) | 0x0300).unwrap();
         assert!(b.periph.emac.push_rx(&da_frame([2, 0, 0, 0, 0, 0x77])), "masked last byte still matches addr3");
         // Clearing AE removes the entry (gmac_reg.h:1518).
-        b.write32(MAC + 0x58, 0x0200).unwrap();
+        b.write32(MAC + 0x58, 0x0300).unwrap();
         assert!(!b.periph.emac.push_rx(&da_frame(a3)), "disabled addr3 no longer matches");
         // SA-role entry (bit30, gmac_reg.h:1514) is not a DA entry.
-        b.write32(MAC + 0x58, (1 << 31) | (1 << 30) | 0x0200).unwrap();
+        b.write32(MAC + 0x58, (1 << 31) | (1 << 30) | 0x0300).unwrap();
         assert!(!b.periph.emac.push_rx(&da_frame(a3)), "SA-role addr3 does not match DA");
         // Promiscuous pmode (gmac_reg.h:344) passes foreign unicast again.
         b.write32(MAC + MAC_FF, FF_PMODE).unwrap();
@@ -2082,8 +2098,8 @@ mod tests {
         assert!(b.periph.emac.push_rx(&frame(sa_foreign)), "SAF=0 forwards foreign SA (:442)");
         // Program SA-role addr1 (hi 0x48, lo 0x4c; gmac_reg.h:1385,1428):
         // AE bit31 (:1419) + SA bit30 (:1412), SA = 02:00:00:00:00:07.
-        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | 0x0200).unwrap();
-        b.write32(MAC + 0x4c, 7).unwrap();
+        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | 0x0700).unwrap();
+        b.write32(MAC + 0x4c, 2).unwrap();
         assert!(b.periph.emac.push_rx(&frame(sa_foreign)), "SAF still 0: programmed SA not yet enforced");
         // SAF=1 (:442): match passes, foreign drops.
         b.write32(MAC + MAC_FF, FF_SAFE).unwrap();
@@ -2091,12 +2107,12 @@ mod tests {
         let queued = b.periph.emac.rx_in.len();
         assert!(!b.periph.emac.push_rx(&frame(sa_foreign)), "foreign SA dropped with SAF=1 (:442)");
         assert_eq!(b.periph.emac.rx_in.len(), queued);
-        // Mask byte control (MBC_1 bit24, gmac_reg.h:1403): masks the last SA byte.
-        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | (1 << 24) | 0x0200).unwrap();
+        // Mask byte control (MBC_1 bit29, gmac_reg.h:1403): masks the last SA byte.
+        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | (1 << 29) | 0x0700).unwrap();
         assert!(b.periph.emac.push_rx(&frame([2, 0, 0, 0, 0, 0x77])), "masked last SA byte still matches (:1403)");
         assert!(!b.periph.emac.push_rx(&frame([3, 0, 0, 0, 0, 7])), "unmasked SA byte mismatch drops");
         // SAIF=1 (gmac_reg.h:428): inverse — matches marked failing, foreign passes.
-        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | 0x0200).unwrap();
+        b.write32(MAC + 0x48, (1 << 31) | (1 << 30) | 0x0700).unwrap();
         b.write32(MAC + MAC_FF, FF_SAFE | FF_SAIF).unwrap();
         assert!(!b.periph.emac.push_rx(&frame(sa_ok)), "SAIF=1: SA match marked failing (:428)");
         assert!(b.periph.emac.push_rx(&frame(sa_foreign)), "SAIF=1: foreign SA passes (:428)");
@@ -2105,7 +2121,7 @@ mod tests {
         assert!(b.periph.emac.push_rx(&frame(sa_ok)), "SAF=0 forwards even SA matches (:442)");
         // Clearing SA bit makes addr1 a DA entry: no longer an SA register,
         // so with SAF=1 nothing matches SA and frames drop.
-        b.write32(MAC + 0x48, (1 << 31) | (1 << 24) | 0x0200).unwrap();
+        b.write32(MAC + 0x48, (1 << 31) | (1 << 24) | 0x0700).unwrap();
         b.write32(MAC + MAC_FF, FF_SAFE).unwrap();
         assert!(!b.periph.emac.push_rx(&frame(sa_ok)), "DA-role entry is not an SA register (:1412)");
         // pmode passes irrespective of SA (gmac_reg.h:344) even with SAF=1.
@@ -2152,8 +2168,8 @@ mod tests {
         assert!(!b.periph.emac.push_rx(&data(mdns)), "LOW bit does not accept HIGH-bit address");
         // HPF clear with HMC set = hash only (gmac_reg.h:447-451): a perfect
         // entry alone does not accept while its hash bit is clear.
-        b.write32(MAC + 0x50, (1 << 31) | 0x0100).unwrap(); // addr2 hi (gmac_reg.h:1442)
-        b.write32(MAC + 0x54, 0x5e00_00fb).unwrap(); // addr2 lo (:1479)
+        b.write32(MAC + 0x50, (1 << 31) | 0xfb00).unwrap(); // addr2 hi (gmac_reg.h:1442)
+        b.write32(MAC + 0x54, 0x005e_0001).unwrap(); // addr2 lo (:1479)
         assert!(!b.periph.emac.push_rx(&data(mdns)), "HPF=0,HMC=1: perfect alone does not pass (:453)");
         // HPF set = perfect OR hash (gmac_reg.h:447): perfect now accepts.
         b.write32(MAC + MAC_FF, FF_HMC | FF_HPF).unwrap();
@@ -2165,11 +2181,11 @@ mod tests {
         // Perfect match with pam/HMC clear (addr2 already programmed above).
         b.write32(MAC + MAC_FF, 0).unwrap();
         assert!(b.periph.emac.push_rx(&data(mdns)), "perfect multicast match accepted");
-        // Masking byte0 (MBC_2 bit29, gmac_reg.h:1451) accepts any odd first byte.
-        b.write32(MAC + 0x50, (1 << 31) | (1 << 29) | 0x0100).unwrap();
+        // Masking byte0 (MBC_2 bit24, gmac_reg.h:1451) accepts any odd first byte.
+        b.write32(MAC + 0x50, (1 << 31) | (1 << 24) | 0xfb00).unwrap();
         assert!(b.periph.emac.push_rx(&data([0x03, 0x00, 0x5e, 0x00, 0x00, 0xfb])), "masked group multicast accepted (:1451)");
         // Disabling addr2 removes the perfect match again.
-        b.write32(MAC + 0x50, 0x0100).unwrap();
+        b.write32(MAC + 0x50, 0xfb00).unwrap();
         assert!(!b.periph.emac.push_rx(&data(mdns)), "disabled entry: multicast dropped again");
         // DAIF (gmac_reg.h:375) covers multicast: inverse of the hash result.
         b.write32(MAC + MAC_FF, FF_HMC | FF_DAIF).unwrap();
@@ -2201,14 +2217,46 @@ mod tests {
     }
 
     fn mdio_write(b: &mut SocBus, reg: u32, data: u16) {
+        // IDF emac_esp32_write_phy_reg: data first, then the busy-launched cmd.
         b.write32(MAC + MAC_GMIIDATA, data as u32).unwrap();
-        b.write32(MAC + MAC_GMIIADDR, (reg << 6) | GMII_WRITE).unwrap(); // miiwrite=1: write
+        b.write32(MAC + MAC_GMIIADDR, (reg << 6) | GMII_WRITE | 1).unwrap(); // miiwrite=1 + busy
     }
 
     fn mdio_read(b: &mut SocBus, reg: u32) -> u32 {
-        b.write32(MAC + MAC_GMIIADDR, reg << 6).unwrap(); // miiwrite=0: read
+        // emac_esp32_read_phy_reg: miiwrite=0 (read) + busy=1 launch, poll busy.
+        b.write32(MAC + MAC_GMIIADDR, (reg << 6) | 1).unwrap();
         assert_eq!(b.read32(MAC + MAC_GMIIADDR).unwrap() & 1, 0, "busy completes synchronously");
         b.read32(MAC + MAC_GMIIDATA).unwrap() & 0xffff
+    }
+
+    /// One GMIIADDR bitfield RMW step, exactly as the IDF emac_ll setters
+    /// (esp32p4 emac_ll.h:160-183) update the register field by field.
+    fn gmii_rmw(b: &mut SocBus, mask: u32, val: u32) {
+        let v = b.read32(MAC + MAC_GMIIADDR).unwrap();
+        b.write32(MAC + MAC_GMIIADDR, (v & !mask) | val).unwrap();
+    }
+
+    /// IDF emac_hal_set_phy_cmd field RMWs in driver order (phy addr, reg,
+    /// write-mode), then the busy=1 launch store; poll busy clear.
+    fn idf_phy_read(b: &mut SocBus, phy: u32, reg: u32) -> u32 {
+        assert_eq!(b.read32(MAC + MAC_GMIIADDR).unwrap() & 1, 0, "MII not busy before cmd");
+        gmii_rmw(b, 0x1f << 11, phy << 11);
+        gmii_rmw(b, 0x1f << 6, reg << 6);
+        gmii_rmw(b, GMII_WRITE, 0);
+        gmii_rmw(b, 1, 1);
+        assert_eq!(b.read32(MAC + MAC_GMIIADDR).unwrap() & 1, 0, "busy completes synchronously");
+        b.read32(MAC + MAC_GMIIDATA).unwrap() & 0xffff
+    }
+
+    /// IDF emac_esp32_write_phy_reg: set PHY data first, then the
+    /// busy-launched write-mode cmd (esp_eth_mac_esp.c:117-132).
+    fn idf_phy_write(b: &mut SocBus, phy: u32, reg: u32, data: u16) {
+        b.write32(MAC + MAC_GMIIDATA, data as u32).unwrap();
+        gmii_rmw(b, 0x1f << 11, phy << 11);
+        gmii_rmw(b, 0x1f << 6, reg << 6);
+        gmii_rmw(b, GMII_WRITE, GMII_WRITE);
+        gmii_rmw(b, 1, 1);
+        assert_eq!(b.read32(MAC + MAC_GMIIADDR).unwrap() & 1, 0, "busy completes synchronously");
     }
 
     #[test]
@@ -2302,9 +2350,9 @@ mod tests {
         b.write32(MAC + MAC_CONFIG, MAC_RX | MAC_TX).unwrap();
         assert_eq!(b.read32(MAC).unwrap(), MAC_DUPLEX | MAC_RX | MAC_TX);
         // emac_hal_set_address: addr0 hi (enable bit31 forced) + lo.
-        b.write32(MAC + MAC_ADDR0HI, 0x0200).unwrap();
-        b.write32(MAC + MAC_ADDR0LO, 0x0000_0001).unwrap();
-        assert_eq!(b.read32(MAC + MAC_ADDR0HI).unwrap(), (1 << 31) | 0x0200);
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 0x0000_0002).unwrap();
+        assert_eq!(b.read32(MAC + MAC_ADDR0HI).unwrap(), (1 << 31) | 0x0100);
         // emac_hal_init_dma_default: busmode burst bits are storage; poll done above.
         b.write32(DMA + DMA_BUSMODE, (1 << 16) | (2 << 8)).unwrap();
         assert_ne!(b.read32(DMA).unwrap() & ((1 << 16) | (2 << 8)), 0);
@@ -2381,5 +2429,131 @@ mod tests {
         assert_eq!(b.periph.emac.take_tx(), vec![frame]);
         // Current-descriptor pointer advanced by the 64-byte P4 stride.
         assert_eq!(b.read32(DMA + DMA_TXCUR).unwrap(), desc + 64);
+    }
+
+    /// RMW-faithful complement to driver_init_sequence_mdio_link_tx_and_rx:
+    /// the IDF PHY/MAC init done the way the driver actually issues it —
+    /// field-by-field GMIIADDR RMWs (emac_hal_set_phy_cmd) with data-first
+    /// PHY writes (emac_esp32_write_phy_reg), LP_AON + SW_RST reset polls,
+    /// lan87xx detect/pwrctl/BMCR-reset/OUI/ANAR/autoneg-restart over MDIO,
+    /// RGSMIIIS link-up event on source 92, then emac_hal_start-order TX/RX.
+    /// Regression: under the old strobe-on-any-GMIIADDR-write model the
+    /// intermediate RMW stores overwrote GMIIDATA, so PHY writes after
+    /// reads landed corrupted values.
+    #[test]
+    fn driver_sequence_idf_rmw_phy_writes_and_link_tx_rx() {
+        let mut b = p4_bus();
+        // esp_eth_mac_new_esp32: bus clock RMW (bit13) + LP_AON reset pulse.
+        let cc = b.read32(EMAC_CLOCK).unwrap();
+        b.write32(EMAC_CLOCK, cc | (1 << 13)).unwrap();
+        b.write32(0x5011_104c, 1 << 30).unwrap();
+        b.write32(0x5011_104c, 0).unwrap();
+        // emac_esp32_init: SW_RST poll clear on first read.
+        b.write32(DMA + DMA_BUSMODE, BUS_SW_RST).unwrap();
+        assert_eq!(b.read32(DMA + DMA_BUSMODE).unwrap() & BUS_SW_RST, 0, "sw_rst poll done");
+        assert_eq!(b.read32(MAC).unwrap(), MAC_DUPLEX, "MAC reset default");
+        // CSR clock division field RMW [5:2]=1: storage only, no launch.
+        gmii_rmw(&mut b, 0xf << 2, 1 << 2);
+        assert_eq!((b.read32(MAC + MAC_GMIIADDR).unwrap() >> 2) & 0xf, 1, "csrclk div stored");
+        assert_eq!(b.read32(MAC + MAC_GMIIADDR).unwrap() & 1, 0);
+        // init_mac_default fields + FRAMEFILTER=0, set_address 02:..:01.
+        let mac_cfg = (1 << 15) | (1 << 14) | (1 << 13) | (1 << 10) | (1 << 9);
+        b.write32(MAC + MAC_CONFIG, mac_cfg).unwrap();
+        assert_eq!(b.read32(MAC).unwrap(), mac_cfg | MAC_DUPLEX);
+        b.write32(MAC + MAC_FF, 0).unwrap();
+        b.write32(MAC + MAC_ADDR0HI, 0x0100).unwrap();
+        b.write32(MAC + MAC_ADDR0LO, 0x0000_0002).unwrap();
+        assert_eq!(b.read32(MAC + MAC_ADDR0HI).unwrap(), (1 << 31) | 0x0100);
+        // init_dma_default storage (OPMODE flush20 self-clears; BUSMODE PBL).
+        b.write32(DMA + DMA_OPMODE, (1 << 26) | (1 << 25) | (1 << 2) | OP_FLUSH_TX).unwrap();
+        assert_eq!(b.read32(DMA + DMA_OPMODE).unwrap(), (1 << 26) | (1 << 25) | (1 << 2));
+        b.write32(DMA + DMA_BUSMODE, (1 << 26) | (1 << 25) | (2 << 8)).unwrap();
+        assert_eq!(b.read32(DMA + DMA_BUSMODE).unwrap(), (1 << 26) | (1 << 25) | (2 << 8));
+        // Descriptor rings at the P4 64-byte stride, 2-entry chained circular.
+        let (tdesc, tbuf) = (L2MEM_LOW + 0x1_0000, L2MEM_LOW + 0x1_1000);
+        let (rdesc, rbuf) = (L2MEM_LOW + 0x1_2000, L2MEM_LOW + 0x1_3000);
+        let frame: Vec<u8> = (0..60u32).map(|i| (i * 5 + 3) as u8).collect();
+        put_bytes(&mut b, tbuf, &frame);
+        b.write32(tdesc, TDES_CHAINED | TDES_FIRST | TDES_LAST | TDES_IOC).unwrap();
+        b.write32(tdesc + 4, frame.len() as u32).unwrap();
+        b.write32(tdesc + 8, tbuf).unwrap();
+        b.write32(tdesc + 12, tdesc + DESC_SIZE).unwrap();
+        b.write32(tdesc + DESC_SIZE, TDES_CHAINED).unwrap();
+        b.write32(tdesc + DESC_SIZE + 12, tdesc).unwrap();
+        b.write32(rdesc, TDES_OWN).unwrap();
+        b.write32(rdesc + 4, 2048 | TDES_CHAINED).unwrap();
+        b.write32(rdesc + 8, rbuf).unwrap();
+        b.write32(rdesc + 12, rdesc + DESC_SIZE).unwrap();
+        b.write32(rdesc + DESC_SIZE, TDES_OWN).unwrap();
+        b.write32(rdesc + DESC_SIZE + 4, 2048 | TDES_CHAINED).unwrap();
+        b.write32(rdesc + DESC_SIZE + 8, rbuf + 0x1000).unwrap();
+        b.write32(rdesc + DESC_SIZE + 12, rdesc).unwrap();
+        b.write32(DMA + DMA_TXBASE, tdesc).unwrap();
+        b.write32(DMA + DMA_RXBASE, rdesc).unwrap();
+        // PHY init, link seam down; drain the down-transition RGSMIIIS.
+        esp_soc::SocBus::set_phy_link(&mut b, false).unwrap();
+        let _ = b.read32(MAC + MAC_RGMII_STS).unwrap();
+        assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_RGSMIIIS, 0, "link-event drained");
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_ID1 as u32), 0x0007, "IDR1 detect");
+        let bmcr = idf_phy_read(&mut b, 0, PHY_BMCR as u32);
+        idf_phy_write(&mut b, 0, PHY_BMCR as u32, (bmcr as u16) & !(1 << 11));
+        idf_phy_write(&mut b, 0, PHY_BMCR as u32, BMCR_RESET);
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_BMCR as u32) & BMCR_RESET as u32, 0, "BMCR reset done");
+        let id1 = idf_phy_read(&mut b, 0, PHY_ID1 as u32);
+        let id2 = idf_phy_read(&mut b, 0, PHY_ID2 as u32);
+        assert_eq!((id1 << 6) | ((id2 >> 10) & 0x3f), 0x1f0, "LAN87xx OUI check");
+        assert_eq!((id2 >> 4) & 0x3f, 0x0f, "LAN8720A model number");
+        idf_phy_write(&mut b, 0, PHY_ANAR as u32, 0x0fe1);
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_ANAR as u32), 0x0fe1, "ANAR write landed");
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_ID1 as u32), 0x0007, "read after write intact");
+        let bmcr = idf_phy_read(&mut b, 0, PHY_BMCR as u32);
+        idf_phy_write(&mut b, 0, PHY_BMCR as u32, (bmcr as u16) | BMCR_RESTART);
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_BMCR as u32), BMCR_AUTONEG as u32);
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_ANLPAR as u32), PHY_ANLPAR_SEED as u32);
+        assert_eq!(idf_phy_read(&mut b, 0, PHY_BMSR as u32) & BMSR_LINK as u32, 0, "link down poll");
+        // Link-up event: seam up latches RGSMIIIS on source 92 + BMSR link.
+        esp_soc::SocBus::set_phy_link(&mut b, true).unwrap();
+        assert_ne!(b.read32(MAC + MAC_INTS).unwrap() & INTS_RGSMIIIS, 0, "RGSMIIIS on link up");
+        assert!(eth_irq(&b), "link event on source 92");
+        let bmsr = idf_phy_read(&mut b, 0, PHY_BMSR as u32);
+        assert_ne!(bmsr & BMSR_LINK as u32, 0, "link up poll");
+        assert_ne!(bmsr & BMSR_AN_COMPLETE as u32, 0, "autoneg complete poll");
+        let _ = b.read32(MAC + MAC_RGMII_STS).unwrap();
+        assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_RGSMIIIS, 0, "Reg54 read clears RGSMIIIS");
+        // emac_hal_start in HAL order.
+        b.write32(DMA + DMA_INTEN, 0x1_0041).unwrap();
+        b.write32(DMA + DMA_STATUS, 0x7fff).unwrap();
+        let mc = b.read32(MAC).unwrap();
+        b.write32(MAC, mc | MAC_TX).unwrap();
+        let om = b.read32(DMA + DMA_OPMODE).unwrap();
+        b.write32(DMA + DMA_OPMODE, om | OP_TX_START).unwrap();
+        let om = b.read32(DMA + DMA_OPMODE).unwrap();
+        b.write32(DMA + DMA_OPMODE, om | OP_RX_START).unwrap();
+        let mc = b.read32(MAC).unwrap();
+        b.write32(MAC, mc | MAC_RX).unwrap();
+        assert_ne!(b.read32(MAC + MAC_CONFIG).unwrap() & (MAC_RX | MAC_TX), 0);
+        assert_ne!(b.read32(DMA + DMA_OPMODE).unwrap() & (OP_RX_START | OP_TX_START), 0);
+        // TX exact frame through the relay seam + TI on source 92.
+        esp_soc::SocBus::set_ethernet_relay(&mut b, true).unwrap();
+        b.write32(tdesc, TDES_OWN | TDES_CHAINED | TDES_FIRST | TDES_LAST | TDES_IOC).unwrap();
+        b.write32(DMA + DMA_TXPOLL, 1).unwrap();
+        emu_core::Bus::tick(&mut b, 64);
+        assert_eq!(b.read32(tdesc).unwrap() & TDES_OWN, 0, "TX descriptor returned to CPU");
+        assert!(eth_irq(&b), "TI on source 92 after TX");
+        assert_eq!(esp_soc::SocBus::take_ethernet_frames(&mut b), vec![frame], "exact TX frame to relay seam");
+        b.write32(DMA + DMA_STATUS, ST_TI).unwrap();
+        // RX unicast to addr0, exact bytes + RI on source 92.
+        let mut rframe = vec![0x5au8; 42];
+        rframe[..6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+        rframe[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 9]);
+        rframe[12] = 0x08;
+        rframe[13] = 0x00;
+        esp_soc::SocBus::receive_ethernet_frame(&mut b, &rframe).unwrap();
+        emu_core::Bus::tick(&mut b, 64);
+        assert_eq!(get_bytes(&mut b, rbuf, rframe.len()), rframe, "exact RX payload in guest buffer");
+        let rdes0 = b.read32(rdesc).unwrap();
+        assert_eq!(rdes0 & TDES_OWN, 0, "RX descriptor back to CPU");
+        assert_eq!((rdes0 >> 16) & 0x3fff, (rframe.len() + 4) as u32, "FrameLength incl FCS");
+        assert!(eth_irq(&b), "RI on source 92 after RX");
     }
 }

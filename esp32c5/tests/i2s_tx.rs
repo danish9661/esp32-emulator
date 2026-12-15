@@ -32,7 +32,7 @@ fn c5_i2s_tx_gdma_out_captures_left_channel_to_audio() {
     // GDMA OUT channel 0 bound to I2S0 (trigger 3), AUTO_WRBACK on.
     { let c = &mut b.periph.gdma.gdma.out[0]; c.peri_sel = 3; c.running = true; c.desc = d0; c.conf0 = 1 << 2; }
     // I2S: 16-bit samples, two TDM slots, then TX_START.
-    b.write32(0x6000_c02c, 15 << 13).unwrap(); // TX_CONF1
+    b.write32(0x6000_c02c, 15 << 14).unwrap(); // TX_CONF1: BITS_MOD [18:14] (i2s_reg.h:523-532)
     b.write32(0x6000_c054, (1 << 16) | 3).unwrap(); // TX_TDM_CTRL: 2 slots
     b.write32(0x6000_c024, 1 << 2).unwrap(); // TX_CONF TX_START
     assert!(b.periph.optional.i2s0.tx_running());

@@ -1520,14 +1520,14 @@ impl Peripherals {
         // extended address from it; identical streams made every mote a duplicate of itself and
         // MLE never attached). The same MAC after a reboot reproduces the same stream.
         Peripherals {
-            adc: esp_periph::sar_adc::SarAdc::new(true, CPU_HZ),
+            adc: esp_periph::sar_adc::SarAdc::new_c5(CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
             // The C5 GPIO matrix at its own offsets (FUNCn_IN_SEL_CFG +0x2d4, FUNCn_OUT_SEL_CFG
             // +0xad4; gpio_reg.h:2787,6141) with the silicon reset fill 256 (software signal,
             // :6142) — `LedcLayout::C5` decodes OUT_SEL at the C5's 9 bits so 256 is not
             // LEDC channel 0. 29 pins (soc_caps.h:209,228). See C5-DELTA.md.
             // One timer per group, WDT on INT bit 2 (soc_caps.h:509; timer_group_reg.h:483-489).
-            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
+            timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C5), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
             efuse: efuse_c5(mac, 1, 0, 1, 0, 3),
             // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
             // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
@@ -1539,7 +1539,10 @@ impl Peripherals {
             intmtx: IntMatrix::new(), intpri: IntPri::new(), clic: Default::default(), cache: Cache::new(), bitscrambler: Bitscrambler::new(), keymgr: KeyManager::new(), ecdsa: Ecdsa::new(), huk: Huk::new(), ana_cmpr: AnaCmpr::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lp_uart: LpUart::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::with_seed(mac_rng_seed(mac)), clint: ClintM::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
-            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
+            // C5 I2S0 is the v2 field layout (MONO bit 6, BITS_MOD [18:14], HALF_SAMPLE_BITS
+            // [26:19], BCK_DIV_NUM in CONF [26:21]; i2s_reg.h:186,290,486,496) with its RX
+            // clock in PCR (sources by SEL: XTAL 48M, PLL_F240M, PLL_F160M, external).
+            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new_v2_pcr(CPU_HZ, [48_000_000, 240_000_000, 160_000_000, 0]), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
             flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM),
         }
     }

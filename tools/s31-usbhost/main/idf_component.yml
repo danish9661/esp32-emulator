@@ -1,0 +1,7 @@
+## IDF Component Manager Manifest File
+# Verify-first (resume lane): in IDF v6.1 the USB host library is the
+# registry component espressif/usb (no in-tree components/usb), exactly as
+# examples/peripherals/usb/host/usb_host_lib/main/idf_component.yml declares.
+dependencies:
+  espressif/usb:
+    version: "^1.0.0"

@@ -11,7 +11,9 @@
 //! cores run decoded blocks and their JIT (EX265, EX269).
 
 use crate::periph::Peripherals;
+use emu_core::Core as _;
 use riscv_rv32::bus::{Bus, Fault};
+use riscv_rv32::Cpu;
 
 pub const ROM_LOW: u32 = 0x4FC0_0000;
 pub const ROM_HIGH: u32 = 0x4FC2_0000;
@@ -23,6 +25,20 @@ pub const LP_ROM_LOW: u32 = 0x5010_0000;
 pub const LP_ROM_HIGH: u32 = 0x5010_4000;
 pub const LP_RAM_LOW: u32 = 0x5010_8000;
 pub const LP_RAM_HIGH: u32 = 0x5011_0000;
+/// The LP core's reset PC when no boot address is programmed: the 128-byte vector
+/// table sits at the LP RAM base (`SOC_RTC_DRAM_LOW` 0x50108000, soc/esp32p4/include/soc/soc.h:173)
+/// and `.text.vectors` (the reset vector) links at +0x80 (IDF v5.5.4
+/// components/ulp/ld/lp_core_riscv.ld; `RESET_HANDLER_ADDR` = LP RAM base + 0x80 in
+/// components/ulp/lp_core/lp_core.c). With the LP ROM in the boot path firmware
+/// instead programs LP_SYSTEM_LP_CORE_BOOT_ADDR (+0x18, `lp_core_ll_set_boot_address`)
+/// and this pump starts there; `ulp_lp_core_run` with `skip_lp_rom_boot` programs
+/// exactly this address.
+pub const LP_RESET_VECTOR: u32 = LP_RAM_LOW + 0x80;
+/// The LP core clock: LP_FAST from the RC oscillator, budgeted at 16 MHz (IDF v5.5.4
+/// components/ulp/lp_core/lp_core/lp_core_utils.c: LP_CORE_CPU_FREQUENCY_HZ 16000000 for
+/// CONFIG_RTC_FAST_CLK_SRC_RC_FAST, the default). The pump runs one LP instruction per
+/// CPU_HZ / LP_HZ HP cycles.
+pub const LP_HZ: u64 = 16_000_000;
 pub const FLASH_LOW: u32 = 0x4000_0000;
 pub const FLASH_HIGH: u32 = 0x4400_0000;
 pub const PSRAM_LOW: u32 = 0x4800_0000;
@@ -208,6 +224,23 @@ pub struct SocBus {
     /// HP sleep state (sleep.rs): 0 awake, SLEEP_LIGHT/SLEEP_DEEP while the PMU
     /// SLP_WAKEUP_CNTL0.SLEEP_REQ sequence is parked, cleared by the wake that ends it.
     pub(crate) sleep_mode: u8,
+    /// The LP core hart, pumped from `tick` at LP_HZ (see `pump_lp`), on the P4's
+    /// RV32IMAC LP core (SOC_LP_CORE_SUPPORTED, soc_caps.h:50). `None` until the first
+    /// PMU wake (HP comm trigger or LP-timer alarm with the source enabled in
+    /// PWR2.wakeup_en); held in reset again by a chip reboot, where HP firmware
+    /// reloads and re-runs it (`ulp_lp_core_load_binary` + `ulp_lp_core_run`).
+    pub lp_cpu: Option<Cpu>,
+    /// HP cycles accumulated toward LP instructions
+    pub(crate) lp_acc: u64,
+    /// The LP core asked PMU to sleep it (PWR1.sleep_req with slp_stall_en): not pumped
+    /// until a wakeup source enabled in PWR2.wakeup_en fires.
+    pub(crate) lp_asleep: bool,
+    /// slp_reset_en sampled when the sleep was taken: wake restarts at the boot
+    /// address instead of resuming after the sleep request.
+    pub(crate) lp_sleep_reset: bool,
+    /// LP instructions the pump has retired (the end-of-run report's LP figure;
+    /// `Machine` counts only the HP cores).
+    pub lp_steps: u64,
 }
 
 impl SocBus {
@@ -220,7 +253,115 @@ impl SocBus {
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], sleep_mode: 0,
+            lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0,
         }
+    }
+
+    /// Where the LP core starts: LP_SYSTEM_LP_CORE_BOOT_ADDR (+0x18) when firmware
+    /// programmed it (the LP-ROM path programs LP ROM base, the
+    /// `skip_lp_rom_boot` path `LP_RESET_VECTOR`), else the reset vector.
+    fn lp_boot_addr(&self) -> u32 {
+        let boot = self.periph.lp.lp_boot_addr();
+        if boot != 0 { boot } else { LP_RESET_VECTOR }
+    }
+
+    /// A fresh LP hart at its boot address: RV32IMAC (the LP toolchain is
+    /// `-march=rv32imac_zicsr_zifencei`, IDF v5.5.4
+    /// components/ulp/cmake/toolchain-lp-core-riscv.cmake), hartid 1 (the HP
+    /// cores are 0 and 1 on this chip; no P4 header names a different LP hart id,
+    /// mirroring the C5/S31 LP harts).
+    fn new_lp_cpu(boot: u32) -> Cpu {
+        let mut c = Cpu::new_rv32imac();
+        c.hartid = 1;
+        c.vec_always = true;   // start.S writes mtvec mode 0; the P4 vector table is per-cause jumps anyway
+        c.pc = boot;
+        c
+    }
+
+    /// LP start/wake transitions, evaluated at pump boundaries: a PMU comm HP
+    /// trigger (LP_INT_RAW bit 31, wakeup_en LP_CORE_LL_WAKEUP_SOURCE_HP_CPU bit 22,
+    /// hal/esp32p4/include/hal/lp_core_ll.h) or an LP-timer-1 alarm (LP_TIMER LP raw
+    /// bit 31, wakeup_en bit 18, the `LP_CORE_LL_WAKEUP_SOURCE_LP_TIMER` normal
+    /// wakeup timer) powers the core up from held, or wakes it from sleep —
+    /// restarting at the boot address when slp_reset_en was set at sleep entry,
+    /// resuming in place otherwise. LP UART/IO/ETM/VAD wakeups have no modelled
+    /// source yet (named seams, as on the C5).
+    fn lp_wake_check(&mut self) {
+        let en = self.periph.pmu.lp_wakeup_en;
+        let hp_wake = en & (1 << 22) != 0 && self.periph.pmu.lp_int_raw & (1 << 31) != 0;
+        let tim_wake = en & (1 << 18) != 0 && self.periph.lp.lp_timer_lp_raw & (1 << 31) != 0;
+        let boot = self.lp_boot_addr();
+        if let Some(cpu) = &mut self.lp_cpu {
+            if self.lp_asleep && (hp_wake || tim_wake) {
+                self.lp_asleep = false;
+                self.periph.pmu.lp_int_raw |= 1 << 26;   // LP_CPU_WAKEUP_INT_RAW (pmu_reg.h:3250)
+                self.periph.pmu.lp_wakeup_cause = (hp_wake as u32) << 22 | (tim_wake as u32) << 18; // PWR3
+                if self.lp_sleep_reset {
+                    Cpu::reset(cpu);
+                    cpu.pc = boot;
+                }
+            }
+        } else if hp_wake || tim_wake {
+            self.lp_cpu = Some(Self::new_lp_cpu(boot));
+            self.lp_asleep = false;
+            self.periph.pmu.lp_int_raw |= 1 << 26;
+            self.periph.pmu.lp_wakeup_cause = (hp_wake as u32) << 22 | (tim_wake as u32) << 18;
+        }
+        self.periph.pmu.lp_stall = self.lp_asleep;
+        self.periph.pmu.lp_waiti = self.lp_cpu.as_ref().is_some_and(|c| c.waiting);
+    }
+
+    /// Run the LP core for this tick's share of its 16 MHz clock: one LP instruction per
+    /// CPU_HZ / LP_HZ HP cycles, with the fractional remainder carried across ticks. The
+    /// hart is taken out of the bus for the pump (its own accesses re-enter through `Bus`)
+    /// and put back before returning; a `sleep_req` the LP core writes mid-pump stops the
+    /// pump at the next instruction boundary. Nothing here runs while the LP core is held
+    /// or asleep, so an unused LP core costs one `Option` test per tick.
+    fn pump_lp(&mut self, hp_cycles: u64) {
+        self.lp_wake_check();
+        if self.lp_cpu.is_none() || self.lp_asleep { return; }
+        self.lp_acc += hp_cycles;
+        let div = (crate::periph::CPU_HZ / LP_HZ).max(1);
+        let steps = self.lp_acc / div;
+        self.lp_acc %= div;
+        let mut left = steps.min(u32::MAX as u64) as u32;
+        let mut cpu = self.lp_cpu.take().unwrap();
+        while left > 0 {
+            // The P4 LP core is not single-vector (no SOC_LP_CORE_SINGLE_INTERRUPT_VECTOR
+            // in soc/esp32p4/include/soc/soc_caps.h): each source presents its own cause,
+            // the index of its jump in IDF's esp32p4 vector table
+            // (components/ulp/lp_core/lp_core/port/esp32p4/vector_table.S) — PMU SW
+            // trigger cause 3 (`ulp_lp_lp_core_sw_intr_handler`), PMU generic cause 25,
+            // LP_TIMER cause 27 — gated by the matching mie bit, which is also what lets
+            // WFI wake on a pending source. Sources with no model here (LP UART, SPI,
+            // I2C, IO, ADC, ...) never present.
+            let pmu_st = self.periph.pmu.lp_st();
+            let src = if pmu_st & (1 << 31) != 0 && cpu.mie & (1 << 3) != 0 { Some(3) }
+                else if pmu_st & !(1 << 31) != 0 && cpu.mie & (1 << 25) != 0 { Some(25) }
+                else if self.periph.lp.lp_timer_st() != 0 && cpu.mie & (1 << 27) != 0 { Some(27) }
+                else { None };
+            cpu.set_irq(src);
+            if cpu.waiting && cpu.irq.is_none() {
+                cpu.advance_cycles(left);
+                break;
+            }
+            let before = cpu.insn_count;
+            let (used, _trap) = cpu.run(self, left);
+            self.lp_steps += cpu.insn_count - before;
+            left -= used.min(left);
+            if used == 0 { break; }
+            if self.periph.pmu.sleep_req {
+                self.periph.pmu.sleep_req = false;
+                if self.periph.pmu.slp_stall_en() {
+                    self.lp_asleep = true;
+                    self.lp_sleep_reset = self.periph.pmu.slp_reset_en();
+                    break;
+                }
+            }
+        }
+        self.periph.pmu.lp_waiti = cpu.waiting;
+        self.periph.pmu.lp_stall = self.lp_asleep;
+        self.lp_cpu = Some(cpu);
     }
 
     /// Resolve to (buffer, offset, where the code versions of a writable buffer start). The flash
@@ -392,6 +533,14 @@ impl SocBus {
         self.periph.write32(a, v);
         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
         if !resetting && self.periph.lp.sw_reset { self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc)); }
+        // PMU HP_LP_CPU_COMM pulses (PMU+0x19c; IDF v5.5.4 hal/esp32p4/include/hal/lp_core_ll.h
+        // `lp_core_ll_hp_wake_lp`): an HP trigger latches the LP-side SW raw
+        // (HP_SW_TRIGGER_INT_RAW bit 31, the same bit that wakes a sleeping LP core
+        // from the pump's wake check), an LP trigger latches the HP-side SW raw
+        // (PMU_SW_INT_RAW bit 29) behind the PMU0 interrupt source. Both cores share
+        // the raw latches; each side clears only its own through INT_CLR.
+        if self.periph.pmu.hp_trigger { self.periph.pmu.hp_trigger = false; self.periph.pmu.lp_int_raw |= 1 << 31; }
+        if self.periph.pmu.lp_trigger { self.periph.pmu.lp_trigger = false; self.periph.pmu.hp_int_raw |= 1 << 29; }
         // HP sleep-entry hook (sleep.rs): PMU SLP_WAKEUP_CNTL0.SLEEP_REQ write
         // (0x50115000 + 0x120 bit 31, pmu_reg.h:2341-2348), decode on write only
         if a == 0x5011_5120 && v & (1 << 31) != 0 { self.enter_sleep(); }
@@ -402,6 +551,9 @@ impl SocBus {
         // line is a GPIO the driver sets right before each transaction).
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
+        // An AHB-GDMA write (block 0x50085, 0x50085000) can be the last step before queued DIGI
+        // words can move: drain into the trigger-8 channel in the same write, as on the C6.
+        if a >> 12 == 0x50085 && self.periph.adc.digi_fifo_len() != 0 && self.periph.ahb_dma.gdma.adc_in_armed() { self.adc_dma_step(); }
         // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch enables a UART's interrupt just before
         // it stores which UART its handler serves; an immediate interrupt runs the handler for the previous one.
         // Only newly enabled sources wait (`EnaLatency::on_write`); a mask takes effect at once.
@@ -428,17 +580,32 @@ impl SocBus {
         for pin in self.board.released_inputs() { esp_soc::SocBus::gpio_release_input(self, pin); }
     }
 
-    /// I2S1's transmit DMA through the AHB-GDMA (trigger 4), paced by the frame rate: the frames
-    /// due since the last call are taken from the OUT chain, a descriptor at a time, each one
-    /// written back to the CPU when AUTO_WRBACK is set, with OUT_DONE, OUT_EOF on a SUC_EOF one and
-    /// OUT_TOTAL_EOF when that one ends the chain, as the S3's pump does (esp32s3/src/bus/dma.rs).
-    /// Descriptors are read through the shared `DescriptorWalk`, with its step budget. The
-    /// first slot of each frame goes to the audio sink. IDF's I2S driver keeps a ring of
-    /// descriptors, so the stream runs as long as it refills them.
-    fn i2s1_tx(&mut self, cycles: u64) {
-        let (frames, bpf, sample_bytes) = { let i = &mut self.periph.i2s1; (i.frames_due(cycles), i.bytes_per_frame as usize, i.sample_bytes()) };
+    /// The TX port with the most frames captured (the S3's choice between its two ports):
+    /// the bridge's audio sink follows whichever controller the guest transmits on.
+    pub(crate) fn audio_i2s(&self) -> &esp_periph::I2s {
+        let p = &self.periph;
+        if p.i2s2.frames_out > p.i2s0.frames_out && p.i2s2.frames_out > p.i2s1.frames_out { &p.i2s2 }
+        else if p.i2s0.frames_out > p.i2s1.frames_out { &p.i2s0 }
+        else { &p.i2s1 }
+    }
+
+    /// One I2S controller by port (0, 1, 2 = I2S0, I2S1, I2S2).
+    fn i2s_port(&mut self, port: usize) -> &mut esp_periph::I2s {
+        match port { 0 => &mut self.periph.i2s0, 2 => &mut self.periph.i2s2, _ => &mut self.periph.i2s1 }
+    }
+
+    /// I2Sn's transmit DMA through the AHB-GDMA (triggers 3-5, SOC_GDMA_TRIG_PERIPH_I2S0-2,
+    /// gdma_channel.h:13-15), paced by the frame rate: the frames due since the last call are
+    /// taken from the OUT chain, a descriptor at a time, each one written back to the CPU when
+    /// AUTO_WRBACK is set, with OUT_DONE, OUT_EOF on a SUC_EOF one and OUT_TOTAL_EOF when that
+    /// one ends the chain, as the S3's pump does (esp32s3/src/bus/dma.rs). Descriptors are read
+    /// through the shared `DescriptorWalk`, with its step budget. The first slot of each frame
+    /// goes to the audio sink. IDF's I2S driver keeps a ring of descriptors, so the stream
+    /// runs as long as it refills them.
+    fn i2s_tx(&mut self, port: usize, cycles: u64) {
+        let (frames, bpf, sample_bytes) = { let i = self.i2s_port(port); (i.frames_due(cycles), i.bytes_per_frame as usize, i.sample_bytes()) };
         if frames == 0 || bpf == 0 { return; }
-        let Some(ch) = self.periph.ahb_dma.gdma.out_channel_for(4) else { return };
+        let Some(ch) = self.periph.ahb_dma.gdma.out_channel_for(3 + port as u32) else { return };
         let mut need = frames as usize * bpf;
         // the bytes of every descriptor taken, so a frame split between two stays whole
         let mut stream: Vec<u8> = Vec::with_capacity(need);
@@ -480,7 +647,64 @@ impl SocBus {
         let samples: Vec<i16> = stream.chunks_exact(bpf)
             .map(|f| if sample_bytes == 1 { (f[0] as i8 as i16) << 8 } else { i16::from_le_bytes([f[sample_bytes - 2], f[sample_bytes - 1]]) })
             .collect();
-        if !samples.is_empty() { self.periph.i2s1.capture(&samples); }
+        if !samples.is_empty() { self.i2s_port(port).capture(&samples); }
+    }
+    /// I2S1's transmit step (the tests' entry; `i2s_tx` above is the general form).
+    #[cfg(test)]
+    fn i2s1_tx(&mut self, cycles: u64) { self.i2s_tx(1, cycles); }
+
+    /// I2Sn's receive DMA through the AHB-GDMA (triggers 3-5): the frames due since the last
+    /// call (the RX clock, or the TX clock for a full-duplex slave) from the controller's
+    /// `rx_input` (the bridge feed, `--i2s-tone`, `--mic-wav`; silence beyond it) into the IN
+    /// channel bound to the trigger, through the shared scatter: IN_DONE per filled
+    /// descriptor, IN_SUC_EOF every RX_EOF_NUM bytes. Input pauses while no IN channel runs,
+    /// so an unarmed guest loses no fed frames. As the S31's pump (esp32s31/src/bus.rs).
+    fn i2s_rx(&mut self, port: usize, cycles: u64) {
+        let Some(ch) = self.periph.ahb_dma.gdma.in_channel_for(3 + port as u32) else { return };
+        let bytes = self.i2s_port(port).receive_input(cycles, false);
+        if bytes.is_empty() { self.i2s_port(port).recycle_rx_buffer(bytes); return; }
+        let eof = self.i2s_port(port).read(0x64) & 0xfff;
+        let mut channel = self.periph.ahb_dma.gdma.inp[ch];
+        let mut changed = false;
+        let _ = channel.receive(self, &bytes, Some(eof), false, Self::is_periph, &mut changed);
+        self.periph.ahb_dma.gdma.inp[ch] = channel;
+        if changed { self.irq_dirty = true; }
+        let i = self.i2s_port(port);
+        i.bytes_in += bytes.len() as u64;
+        i.recycle_rx_buffer(bytes);
+    }
+
+    /// DIGI continuous words into the AHB-GDMA IN channel of trigger 8
+    /// (SOC_GDMA_TRIG_PERIPH_ADC0 = 8 on the AHB bus, IDF v5.5.4
+    /// components/soc/esp32p4/include/soc/gdma_channel.h:16,36; the esp_adc GDMA
+    /// shim allocates an AHB channel for it, components/esp_adc/gdma/adc_dma.c:
+    /// 37-47, GDMA_TRIG_PERIPH_ADC0 = the shared model's 8), mirroring the C6
+    /// bus hook: one service opportunity drains the ADC's fixed 16-word FIFO
+    /// into a stack buffer (no allocation, no work when it is empty) and
+    /// scatters it framed by DMA_CONF.EOF_NUM (`receive_adc_frame`): a
+    /// descriptor closes when full (IN_DONE), IN_SUC_EOF follows at each
+    /// EOF_NUM frame boundary (the guest builds descriptors with suc_eof=0,
+    /// hal adc_hal.c adc_hal_digi_dma_link:215-222, so the streaming
+    /// suc_eof-bit rule alone never EOFs a real guest). Without a running
+    /// trigger-8 channel the words stay queued for a later arm.
+    #[cold]
+    #[inline(never)]
+    fn adc_dma_step(&mut self) {
+        let Some(ch) = self.periph.ahb_dma.gdma.in_channel_for(esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0) else { self.periph.ahb_dma.gdma.refresh_adc_in_armed(); return };
+        let mut bytes = [0u8; 64];
+        let mut n = 0usize;
+        while n < 16 {
+            let Some(word) = self.periph.adc.digi_next() else { break };
+            bytes[n * 4..n * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            n += 1;
+        }
+        if n == 0 { return; }
+        let mut channel = self.periph.ahb_dma.gdma.inp[ch];
+        let mut irq_changed = false;
+        let _ = channel.receive_adc_frame(self, &bytes[..n * 4], self.periph.adc.digi_eof_num() * 4, Self::is_periph, &mut irq_changed);
+        self.irq_dirty |= irq_changed;
+        self.periph.ahb_dma.gdma.inp[ch] = channel;
+        self.periph.ahb_dma.gdma.refresh_adc_in_armed();
     }
 
     /// GPSPI2's transmit DMA through the AXI-GDMA (trigger 1): one finite gather per transaction,
@@ -769,6 +993,9 @@ impl SocBus {
         if self.periph.rmt.rmt.rx_active() { let levels = self.periph.rmt_rx_levels(); self.periph.rmt.set_rx_levels(levels); }
         self.periph.tick(cycles as u64);
         if !self.periph.rmt.rmt.done.is_empty() { self.deliver_rmt_frames(); }
+        // DIGI conversions queued by this tick move into L2MEM in the same round (empty FIFO:
+        // one length test), as on the C6 bus.
+        if self.periph.adc.digi_fifo_len() != 0 && self.periph.ahb_dma.gdma.adc_in_armed() { self.adc_dma_step(); }
         if self.uart_busy { self.pace_uart_input(cycles); }
         if self.periph.etm.any_enabled() { self.irq_dirty |= self.periph.etm_dispatch(); }
         if !self.periph.gpio.g.input_changes.is_empty() { self.pcnt_edges(); }
@@ -779,7 +1006,9 @@ impl SocBus {
         // opmode word), the walk itself gated on the EMAC clock inside.
         if self.periph.emac.active() { self.eth_step(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
-        if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }
+        if self.periph.i2s0.poll_active() { self.i2s_tx(0, cycles as u64); self.i2s_rx(0, cycles as u64); }
+        if self.periph.i2s1.poll_active() { self.i2s_tx(1, cycles as u64); self.i2s_rx(1, cycles as u64); }
+        if self.periph.i2s2.poll_active() { self.i2s_tx(2, cycles as u64); self.i2s_rx(2, cycles as u64); }
         if self.periph.usb_otg.pending() { self.run_usb(); }
         if self.periph.sdmmc.timed { self.sd_time(); }
     }
@@ -876,6 +1105,10 @@ impl Bus for SocBus {
         self.devices(cycles);
         if self.sleep_mode == 0 { for g in &mut self.periph.timg { g.frozen = false; } }
         if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
+        // The LP core runs on the device time this tick just delivered (alarms latched
+        // in `devices` are visible to it, and anything it raises reaches the HP cores
+        // through the irq_dirty return below).
+        self.pump_lp(cycles as u64);
         1
     }
     #[inline(always)]
@@ -1324,6 +1557,146 @@ mod tests {
         b.periph.spi2.dma_tx_pending = Some(32);
         assert!(moves(&mut b, d, |b| b.spi2_dma_tx()), "AXI-GDMA write-back");
         assert_eq!(b.read32(d).unwrap() >> 31, 0, "owner: CPU");
+    }
+
+    /// ADC DIGI continuous (DMA-pattern) mode into the AHB-GDMA, guest-shaped
+    /// (IDF v5.5.4 adc_hal.c `adc_hal_digi_dma_link`:213-222): every descriptor
+    /// suc_eof=0, owner=1, in a circle; frame completion comes from the ADC's
+    /// DMA_CONF.EOF_NUM (components/soc/esp32p4/register/hw_ver1/soc/adc_reg.h:
+    /// 693-703, EOF_NUM [15:0] at +0x60; hal/esp32p4 adc_ll.h:437-443), not a
+    /// descriptor SUC_EOF bit. The ADC0 trigger is 8 on the AHB bus
+    /// (components/soc/esp32p4/include/soc/gdma_channel.h:16,36;
+    /// components/esp_adc/gdma/adc_dma.c:37-47 allocates an AHB channel,
+    /// owner_check on). Timer-paced conversions (CTRL2 TIMER_EN/TIMER_TARGET,
+    /// adc_reg.h:164-177) fed through the bridge raw seam (ADC1 ch0 = GPIO16,
+    /// ch1 = GPIO17, soc/esp32p4 adc_channel.h) must land in the ring in
+    /// conversion order and raise IN_DONE|IN_SUC_EOF at each EOF_NUM frame,
+    /// frame after frame (the FE guest timed out with AC_READ_ERR:263 on
+    /// every read while the FIFO was never drained).
+    #[test]
+    fn adc_continuous_guest_ring_eofs_each_frame_on_eof_num() {
+        const ADC: u32 = 0x500d_e000;
+        let (desc, buf) = (0x4ff4_0000, 0x4ff4_1000);
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 16, 0x800), "ADC1 ch0 = GPIO16");
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 17, 0x400), "ADC1 ch1 = GPIO17");
+        b.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap(); // SAR1 items: atten3 ch0, atten2 ch1
+        b.write32(ADC, 1 << 14).unwrap(); // SAR1_PATT_LEN=1 -> 2 items (adc_reg.h CTRL [17:14])
+        b.write32(ADC + 0x60, (1 << 31) | 4).unwrap(); // DMA_CONF: TRANS | EOF_NUM=4 words/frame
+        b.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // CTRL2: TIMER_EN | TIMER_TARGET=2
+        // Three 16-byte descriptors in a circle, suc_eof=0 on all (guest shape).
+        for i in 0..3u32 {
+            b.write32(desc + 12 * i, (1 << 31) | 16).unwrap();
+            b.write32(desc + 12 * i + 4, buf + 16 * i).unwrap();
+            b.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % 3)).unwrap();
+        }
+        { let c = &mut b.periph.ahb_dma.gdma.inp[0];
+          c.peri_sel = esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0; // trigger 8, AHB bus
+          c.conf1 = 1 << 12; // CHECK_OWNER (adc_dma.c owner_check)
+          c.desc = desc; c.running = true; }
+        b.periph.ahb_dma.gdma.refresh_adc_in_armed();
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // P4 type2 FIFO words (ch<<13, unit<<17=0; adc_types.h:208-226)
+        let run_frame = |b: &mut SocBus| {
+            for _ in 0..1000 {
+                if b.periph.ahb_dma.gdma.inp[0].int_raw & 0b10 != 0 { return true; }
+                b.tick(16);
+            }
+            b.periph.ahb_dma.gdma.inp[0].int_raw & 0b10 != 0
+        };
+        assert!(run_frame(&mut b), "first EOF_NUM frame EOFs (IN_SUC_EOF), guest read would not time out");
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(b.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i} in conversion order");
+        }
+        let c = &b.periph.ahb_dma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words, no suc_eof bit needed");
+        assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
+        assert!(c.running, "circular ring keeps running");
+        assert_eq!(b.periph.adc.digi_fifo_len(), 0, "the FIFO drained");
+        assert_eq!(b.read32(desc).unwrap() >> 31, 0, "completed descriptor handed back to the CPU");
+        // ISR: copy out (modelled) and re-own the completed descriptor, clear the EOF ints.
+        let dw0 = b.read32(desc).unwrap();
+        b.write32(desc, dw0 | (1 << 31)).unwrap();
+        b.periph.ahb_dma.gdma.inp[0].int_raw &= !0b11;
+        assert!(run_frame(&mut b), "second frame EOFs: conversions continue past the first EOF");
+        let c = &b.periph.ahb_dma.gdma.inp[0];
+        assert_eq!(c.eof_desc, desc + 12, "second frame EOFs on the second descriptor");
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(b.read32(buf + 16 + 4 * i as u32).unwrap(), *w, "second frame word {i}");
+        }
+    }
+
+    /// Words converted before any trigger-8 AHB channel runs stay queued in
+    /// the FIFO (zero-cost-when-inactive: nothing drains, nothing is stored),
+    /// and the AHB-GDMA register writes that arm the IN link (peri sel, link
+    /// address, LINK START in the P4 AHB layout) drain them in that write,
+    /// as on the C6 bus's GDMA-write hook.
+    #[test]
+    fn adc_words_queued_before_arm_drain_on_ahb_link_start() {
+        const ADC: u32 = 0x500d_e000;
+        const AHB: u32 = 0x5008_5000;
+        let (desc, buf) = (0x4ff4_0000, 0x4ff4_1000);
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 16, 0x800));
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 17, 0x400));
+        b.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap();
+        b.write32(ADC + 0x60, (1 << 31) | 4).unwrap(); // TRANS | EOF_NUM=4
+        // Two START passes (2 pattern items each) queue exactly one frame.
+        for _ in 0..2 {
+            b.write32(ADC, (1 << 14) | (1 << 1)).unwrap(); // SAR1_PATT_LEN=1, START rises
+            b.write32(ADC, 1 << 14).unwrap(); // START falls
+        }
+        assert_eq!(b.periph.adc.digi_fifo_len(), 4, "queued: no trigger-8 channel ran");
+        assert_eq!(b.read32(buf).unwrap(), 0, "nothing stored yet");
+        // Guest ring: three 16-byte descriptors in a circle, suc_eof=0.
+        for i in 0..3u32 {
+            b.write32(desc + 12 * i, (1 << 31) | 16).unwrap();
+            b.write32(desc + 12 * i + 4, buf + 16 * i).unwrap();
+            b.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % 3)).unwrap();
+        }
+        // Arm AHB-GDMA IN ch0 through its registers: CONF1 CHECK_OWNER,
+        // PERI_SEL 8, IN_LINK_ADDR, then IN_LINK START (bit 2).
+        b.write32(AHB + 0x74, 1 << 12).unwrap();
+        b.write32(AHB + 0xa0, esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0).unwrap();
+        b.write32(AHB + 0x3ac, desc).unwrap();
+        b.write32(AHB + 0x80, 1 << 2).unwrap();
+        assert_eq!(b.periph.adc.digi_fifo_len(), 0, "drained by the AHB-GDMA write");
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // P4 type2: 4-bit channel [16:13] (adc_types.h:208-226)
+        for (i, w) in want.iter().enumerate() {
+            assert_eq!(b.read32(buf + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
+        }
+        let c = &b.periph.ahb_dma.gdma.inp[0];
+        assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words");
+        assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
+        assert!(c.running, "circular ring keeps running");
+    }
+
+    /// Guest-parse view of a P4 type2 FIFO word (IDF v5.5.4 hal adc_types.h:208-226,
+    /// S3||P4 branch): data [11:0], reserved bit12, channel [16:13], unit bit17.
+    /// Packing ch<<12|unit<<16 parses ADC1 ch1 as channel 0 and ADC2's unit bit
+    /// inside the channel field, so guest loops filtering on their configured
+    /// channel/unit silence-drop every sample (mirrors esp32s3/tests/adc_gdma.rs).
+    #[test]
+    fn adc_digi_type2_words_parse_channel_and_unit_at_16_13_bit17() {
+        const ADC: u32 = 0x500d_e000;
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 16, 0x800), "ADC1 ch0 = GPIO16");
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 17, 0x400), "ADC1 ch1 = GPIO17");
+        assert!(esp_soc::SocBus::adc_set_raw(&mut b, 50, 0x600), "ADC2 ch1 = GPIO50");
+        b.write32(ADC + 0x18, (3 << 18) | (6 << 12)).unwrap(); // SAR1 items: atten3 ch0, atten2 ch1
+        // SAR2 item0: atten3 | ((ch1 + 2) << 2) = 0xf at [23:18]; the +2 pattern
+        // channel field for ADC2 is adc_ll.h:371 (adc_ll_digi_set_pattern_table).
+        b.write32(ADC + 0x28, 0xf << 18).unwrap();
+        // CTRL: SAR1_PATT_LEN=1 [17:14], SAR2_PATT_LEN=0 [21:18], WORK_MODE=1
+        // (both units, pass SAR1 then SAR2) [3:2], START bit1 rising edge.
+        b.write32(ADC, (1 << 14) | (1 << 2) | (1 << 1)).unwrap();
+        let guest_parse = |w: u32| (w & 0xfff, (w >> 13) & 0xf, (w >> 17) & 1);
+        let w0 = b.periph.adc.digi_next().expect("ADC1 ch0 conversion queued");
+        let w1 = b.periph.adc.digi_next().expect("ADC1 ch1 conversion queued");
+        let w2 = b.periph.adc.digi_next().expect("ADC2 ch1 conversion queued");
+        assert_eq!(guest_parse(w0), (0x800, 0, 0), "ADC1 ch0 word {w0:#x} parses ch0/unit0");
+        assert_eq!(guest_parse(w1), (0x400, 1, 0), "ADC1 ch1 word {w1:#x} parses ch1/unit0 (adc_types.h:218,221)");
+        assert_eq!(guest_parse(w2), (0x600, 1, 1), "ADC2 ch1 word {w2:#x} parses ch1/unit1 at bit17");
+        assert_eq!(b.periph.adc.digi_next(), None, "exactly the three programmed conversions");
     }
 
     /// Self-modifying code on the decoded blocks and their JIT (EX265, EX269): a block core 0

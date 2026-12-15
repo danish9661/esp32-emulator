@@ -3,8 +3,8 @@
 //! gdma_channel.h:13): the bus TX step walks the OUT descriptor chain at
 //! the sample rate, captures the left channel into the I2s pcm sink, and
 //! `SocBus::audio`/`audio_frames` hand it to the host (mirroring esp32c5).
-//! 16-bit stereo (TX_CONF1 BITS_MOD at i2s_reg.h:506, TX_TDM_CTRL two slots
-//! at :950, TX_START in TX_CONF at :297; I2S base 0x6000C000, reg_base.h:25),
+//! 16-bit stereo (TX_CONF1 BITS_MOD [18:14] at i2s_reg.h:515-524, TX_TDM_CTRL
+//! two slots, TX_START in TX_CONF; I2S base 0x6000C000, reg_base.h),
 //! default 44.1 kHz frame rate (no TX clock programmed).
 use emu_core::Bus as _;
 use esp32c61::bus::{SocBus, SRAM_LOW};
@@ -32,7 +32,7 @@ fn c6_i2s_tx_gdma_out_captures_left_channel_to_audio() {
     // GDMA OUT channel 0 bound to I2S0 (trigger 3), AUTO_WRBACK on.
     { let c = &mut b.periph.gdma.gdma.out[0]; c.peri_sel = 3; c.running = true; c.desc = d0; c.conf0 = 1 << 2; }
     // I2S: 16-bit samples, two TDM slots, then TX_START.
-    b.write32(0x6000_c02c, 15 << 13).unwrap(); // TX_CONF1
+    b.write32(0x6000_c02c, 15 << 14).unwrap(); // TX_CONF1: BITS_MOD [18:14] (i2s_reg.h:515-524)
     b.write32(0x6000_c054, (1 << 16) | 3).unwrap(); // TX_TDM_CTRL: 2 slots
     b.write32(0x6000_c024, 1 << 2).unwrap(); // TX_CONF TX_START
     assert!(b.periph.optional.i2s0.tx_running());
@@ -66,7 +66,7 @@ fn c6_i2s_tx_capture_survives_reboot() {
     desc(&mut b, d0, buf0, 0, true);
     frames(&mut b, buf0, [1000, 2000, 3000, 4000]);
     { let c = &mut b.periph.gdma.gdma.out[0]; c.peri_sel = 3; c.running = true; c.desc = d0; }
-    b.write32(0x6000_c02c, 15 << 13).unwrap();
+    b.write32(0x6000_c02c, 15 << 14).unwrap();
     b.write32(0x6000_c054, (1 << 16) | 3).unwrap();
     b.write32(0x6000_c024, 1 << 2).unwrap();
     b.tick(8_000); // 2 frames at 44.1 kHz / 160 MHz

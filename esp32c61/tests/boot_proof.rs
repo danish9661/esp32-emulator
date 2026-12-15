@@ -6,11 +6,11 @@
 //! synthetic-program pattern as `esp32h2/tests/boot_proof.rs`.
 //!
 //! The ROM-ELF test below is the real mask-ROM stage: it looks up
-//! `esp32c61_rev0_rom.elf` (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/)
-//! and is named `external_*` and ignored per AGENTS.md. No C61 ROM ELF exists
-//! locally yet (checked 2026-12-15), so the exact banner line is deliberately
-//! not asserted — fill it from a real run when a rev0 ELF is sourced. See
-//! C61-DELTA.md ("Boot proof").
+//! `esp32c61_rev100_rom.elf` (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/)
+//! and is named `external_*` and ignored per AGENTS.md. The rev100 ELF was
+//! fetched from esp-rom-elfs 20260528 on 2026-12-15 (see C61-DELTA.md "Boot
+//! proof" for provenance); after the CLIC front-end port it reaches the banner
+//! (asserted verbatim there — USB_BOOT path, strap word reading 0).
 
 use emu_core::Bus as _;
 use esp32c61::bus::{FLASH_LOW, SRAM_LOW};
@@ -98,26 +98,37 @@ fn boot_sequence_registers_and_uart0_output() {
 }
 
 #[test]
-#[ignore = "needs esp32c61_rev0_rom.elf (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/ round 20241011+); none exists locally yet — see C61-DELTA.md"]
+#[ignore = "needs esp32c61_rev100_rom.elf (ESP32SIM_ROM_DIR or ~/.espressif/tools/esp-rom-elfs/*/ round 20260313+) — see C61-DELTA.md Boot proof"]
 fn external_c61_mask_rom_boots_to_serial() {
-    let rom_path = esp_soc::rom::require("esp32c61_rev0_rom.elf");
+    let rom_path = esp_soc::rom::require("esp32c61_rev100_rom.elf");
     let rom = std::fs::read(&rom_path)
-        .unwrap_or_else(|e| panic!("readable esp32c61_rev0_rom.elf at {rom_path:?}: {e}"));
+        .unwrap_or_else(|e| panic!("readable esp32c61_rev100_rom.elf at {rom_path:?}: {e}"));
     let mut m = esp32c61::machine([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], 4 << 20);
     m.console.capture = true;
     m.console.mask = 2; // UART0
-    m.load_rom(&rom).expect("shared loader accepts esp32c61_rev0_rom.elf");
+    m.load_rom(&rom).expect("shared loader accepts esp32c61_rev100_rom.elf");
     m.add_symbols(&rom).expect("rom symbols");
     m.boot_rom();
     m.max_cycles = 160_000_000; // 1 emulated second at 160 MHz
     let stop = m.run(u64::MAX);
     let console = String::from_utf8_lossy(&m.console.all).into_owned();
-    // The exact rev0 banner line is unverified (no local ELF to run): assert only the
-    // ROM-originated prefix every Espressif mask ROM prints, and fill in the verbatim
-    // banner from the first real run (see C61-DELTA.md).
+    // Verbatim rev100 UART0 output (2026-12-15, after the CLIC front-end landed):
+    //   ESP-ROM:esp32c61-eco3-20250228
+    //   Build:Feb 28 2025
+    //   rst:0x1 (POWERON),boot:0x0 (USB_BOOT)
+    //   wait usb download
+    // (printed twice within the emulated second: the ROM re-enters after its
+    // download wait). boot:0x0 is the strap word reading 0 through the shared GPIO
+    // model (the C61 GPIO_STRAP residual in C61-DELTA.md), so the ROM takes the USB
+    // download path here; SPI_FAST_FLASH_BOOT is not claimed.
     assert!(
-        console.contains("ESP-ROM:"),
+        console.contains("ESP-ROM:esp32c61-eco3-20250228"),
         "mask ROM banner never reached UART0 (stop={stop:?} pc={:#x}):\n{console}",
+        m.cores[0].pc
+    );
+    assert!(
+        console.contains("boot:0x0 (USB_BOOT)"),
+        "mask ROM boot-mode line differs from the verified run (stop={stop:?} pc={:#x}):\n{console}",
         m.cores[0].pc
     );
 }

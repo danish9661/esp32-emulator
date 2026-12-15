@@ -4,14 +4,18 @@
 //! ignore, 1 increment, 2 decrement) and a control input modifies that (HCTRL/LCTRL_MODE 0 keep,
 //! 1 invert, 2 disable). Inputs arrive through the GPIO matrix. Counters are 16-bit signed; high/low
 //! limits, thresholds and zero crossings raise the unit's interrupt. The fields are the same on
-//! all four chips; the classic ESP32 has eight units, so its CNT, INT, STATUS and CTRL registers sit
+//! all chips; the classic ESP32 has eight units, so its CNT, INT, STATUS and CTRL registers sit
 //! further up (IDF v5.5.4 soc/esp32/register/soc/pcnt_reg.h; esp32s3 and esp32c6
-//! register/soc/pcnt_reg.h; esp32p4 register/hw_ver3/soc/pcnt_reg.h). Not modelled: the glitch
-//! filter, the P4's step (CHANGE_CONF) and reset-pad inputs.
+//! register/soc/pcnt_reg.h; esp32p4 register/hw_ver3/soc/pcnt_reg.h). The C5 inserts a CONF3
+//! (step) register per unit (soc/esp32c5/register/soc/pcnt_reg.h:199), so its units stride 16
+//! bytes and CNT/INT/STATUS/CTRL sit one more word per unit up than the C6 map (U1_CONF0 +0x10
+//! :218 vs C6 +0xc register/soc/pcnt_reg.h:195; CNT_U0 +0x40 :821 vs +0x30 :729; INT_ENA +0x58
+//! :935 vs +0x48 :843; CTRL +0x70 :1337 vs +0x60 :1145). Not modelled: the glitch filter, the
+//! step registers and reset-pad inputs.
 use crate::RegRam;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PcntLayout { Classic, S3, C6, P4 }
+pub enum PcntLayout { Classic, S3, C6, P4, C5 }
 
 pub struct Pcnt { layout: PcntLayout, pub conf: [[u32; 3]; 8], pub cnt: [i16; 8], pub status: [u32; 8], pub int_raw: u32, pub int_ena: u32, pub ctrl: u32, ram: RegRam, pub events: u64 }
 
@@ -19,38 +23,42 @@ impl Pcnt {
     pub fn new(layout: PcntLayout) -> Self { Pcnt { layout, conf: [[0; 3]; 8], cnt: [0; 8], status: [0; 8], int_raw: 0, int_ena: 0, ctrl: 0, ram: RegRam::new(), events: 0 } }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     fn units(&self) -> u32 { if self.layout == PcntLayout::Classic { 8 } else { 4 } }
+    /// Bytes per unit in the CONF register block: three registers on every layout but the C5,
+    /// whose CONF3 step register (pcnt_reg.h:199) makes it four.
+    fn stride(&self) -> u32 { if self.layout == PcntLayout::C5 { 16 } else { 12 } }
     /// The matrix input signals (pulse, control) of channel `ch` of unit `u`, from each chip's
     /// soc/gpio_sig_map.h (IDF v5.5.4): classic PCNT_SIG_CH0_IN0_IDX 39 (units 5-7 from 71), S3 33,
-    /// C6 101, P4 PCNT_SIG_CH0_PAD_IN0_IDX 141 (grouped by channel, then unit).
+    /// C6 and C5 101 (esp32c5 gpio_sig_map.h:178, same numbering), P4 PCNT_SIG_CH0_PAD_IN0_IDX 141
+    /// (grouped by channel, then unit).
     pub fn signals(&self, u: u32, ch: u32) -> (u32, u32) {
         match self.layout {
             PcntLayout::Classic => { let base = if u < 5 { 39 + 4 * u } else { 71 + 4 * (u - 5) }; (base + ch, base + 2 + ch) }
             PcntLayout::S3 => (33 + 4 * u + ch, 35 + 4 * u + ch),
-            PcntLayout::C6 => (101 + 4 * u + ch, 103 + 4 * u + ch),
+            PcntLayout::C6 | PcntLayout::C5 => (101 + 4 * u + ch, 103 + 4 * u + ch),
             PcntLayout::P4 => (141 + 4 * ch + u, 149 + 4 * ch + u),
         }
     }
     pub fn read(&self, off: u32) -> u32 {
-        let n = self.units();
+        let n = self.units(); let s = self.stride(); let conf_end = s * n; let int_base = conf_end + 4 * n;
         match off {
-            _ if off < 12 * n => { let u = (off / 12) as usize; self.conf[u][((off % 12) / 4) as usize] }
-            _ if off < 16 * n => self.cnt[((off - 12 * n) / 4) as usize] as u16 as u32,
-            _ if off == 16 * n => self.int_raw,
-            _ if off == 16 * n + 4 => self.int_raw & self.int_ena,
-            _ if off == 16 * n + 8 => self.int_ena,
-            _ if (16 * n + 0x10..20 * n + 0x10).contains(&off) => self.status[((off - 16 * n - 0x10) / 4) as usize],
-            _ if off == 20 * n + 0x10 => self.ctrl,
+            _ if off < conf_end => { let reg = ((off % s) / 4) as usize; if reg < 3 { self.conf[(off / s) as usize][reg] } else { self.ram.read(off) } }
+            _ if off < int_base => self.cnt[((off - conf_end) / 4) as usize] as u16 as u32,
+            _ if off == int_base => self.int_raw,
+            _ if off == int_base + 4 => self.int_raw & self.int_ena,
+            _ if off == int_base + 8 => self.int_ena,
+            _ if (int_base + 0x10..int_base + 0x10 + 4 * n).contains(&off) => self.status[((off - int_base - 0x10) / 4) as usize],
+            _ if off == int_base + 0x10 + 4 * n => self.ctrl,
             0xfc if self.layout == PcntLayout::S3 => 0x1912_0400,
             _ => self.ram.read(off),
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
-        let n = self.units();
+        let n = self.units(); let s = self.stride(); let conf_end = s * n; let int_base = conf_end + 4 * n;
         match off {
-            _ if off < 12 * n => { let u = (off / 12) as usize; self.conf[u][((off % 12) / 4) as usize] = v; }
-            _ if off == 16 * n + 8 => self.int_ena = v,
-            _ if off == 16 * n + 0xc => self.int_raw &= !v,
-            _ if off == 20 * n + 0x10 => { self.ctrl = v; for (u, cnt) in self.cnt.iter_mut().enumerate().take(n as usize) { if v & (1 << (2 * u)) != 0 { *cnt = 0; } } }
+            _ if off < conf_end => { let reg = ((off % s) / 4) as usize; if reg < 3 { self.conf[(off / s) as usize][reg] = v; } else { self.ram.write(off, v); } }
+            _ if off == int_base + 8 => self.int_ena = v,
+            _ if off == int_base + 0xc => self.int_raw &= !v,
+            _ if off == int_base + 0x10 + 4 * n => { self.ctrl = v; for (u, cnt) in self.cnt.iter_mut().enumerate().take(n as usize) { if v & (1 << (2 * u)) != 0 { *cnt = 0; } } }
             _ => self.ram.write(off, v),
         }
     }
@@ -131,13 +139,15 @@ mod tests {
     /// signals and register offsets.
     #[test]
     fn each_layout_counts_on_its_signals_and_registers() {
-        // (layout, CNT of unit 1, INT_RAW, STATUS of unit 1, CTRL)
-        for (layout, cnt, raw, status, ctrl) in [(PcntLayout::S3, 0x34, 0x40, 0x54, 0x60), (PcntLayout::C6, 0x34, 0x40, 0x54, 0x60),
-                                                 (PcntLayout::P4, 0x34, 0x40, 0x54, 0x60), (PcntLayout::Classic, 0x64, 0x80, 0x94, 0xb0)] {
+        // (layout, U1_CONF0, U1_CONF2, CNT of unit 1, INT_RAW, STATUS of unit 1, CTRL); the C5
+        // strides 16 bytes/unit (CONF3), shifting every block past CONF0 up by 0x10 vs the C6 map.
+        for (layout, conf0, conf2, cnt, raw, status, ctrl) in [(PcntLayout::S3, 12, 20, 0x34, 0x40, 0x54, 0x60), (PcntLayout::C6, 12, 20, 0x34, 0x40, 0x54, 0x60),
+                                                 (PcntLayout::P4, 12, 20, 0x34, 0x40, 0x54, 0x60), (PcntLayout::C5, 16, 24, 0x44, 0x50, 0x64, 0x70),
+                                                 (PcntLayout::Classic, 12, 20, 0x64, 0x80, 0x94, 0xb0)] {
             let mut p = Pcnt::new(layout);
             let (pulse, control) = p.signals(1, 0);
-            p.write(12, (1 << 16) | (1 << 12));                  // U1_CONF0: NEG_MODE increment, H_LIM enabled
-            p.write(20, 3);                                      // U1_CONF2: H_LIM 3
+            p.write(conf0, (1 << 16) | (1 << 12));               // U1_CONF0: NEG_MODE increment, H_LIM enabled
+            p.write(conf2, 3);                                   // U1_CONF2: H_LIM 3
             p.write(raw + 8, 2);
             let sig = |idx: u32| if idx == pulse { Some((7, false)) } else if idx == control { Some((8, true)) } else { None };
             p.gpio_edge(7, true, &sig);
@@ -153,12 +163,12 @@ mod tests {
             p.write(raw + 12, 2);
             assert!(!p.irq());
             // Counting down through zero with THR_ZERO_EN: ZERO_LAT and the mode "from positive".
-            p.write(12, (2 << 16) | (1 << 11));
+            p.write(conf0, (2 << 16) | (1 << 11));
             p.cnt[1] = 1;
             p.gpio_edge(7, false, &sig);
             assert_eq!((p.read(cnt), p.read(status)), (0, 1 << 6), "{layout:?}");
             p.write(raw + 12, 2);
-            p.write(12, (1 << 16) | (1 << 12));
+            p.write(conf0, (1 << 16) | (1 << 12));
             p.gpio_edge(7, false, &sig);
             p.write(ctrl, 1 << 2);                               // PULSE_CNT_RST_U1 held
             p.gpio_edge(7, false, &sig);
@@ -168,6 +178,7 @@ mod tests {
         assert_eq!(p.signals(4, 1), (56, 58));
         assert_eq!(p.signals(7, 0), (79, 81));
         assert_eq!(Pcnt::new(PcntLayout::P4).signals(3, 1), (148, 156));
+        assert_eq!(Pcnt::new(PcntLayout::C5).signals(3, 1), (114, 116));
     }
 
     /// A quadrature encoder through the matrix, as IDF's rotary_encoder example wires it: channel 0

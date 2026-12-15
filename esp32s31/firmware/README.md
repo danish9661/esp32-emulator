@@ -21,3 +21,10 @@ build them; the script verifies them, and rebuilds them when a hash does not mat
   FIXEDBIN stimulus apps from `tools/s31-{sdmmc,sdspi,lcd}`, built by
   `tools/build-s31-fixtures.sh`; bootloader/partition table are the `s31-hello-*` set.
   See `docs/evidence/s31-fixtures/README.md` for native boot proof and FE-cell recipes.
+- `s31-secread.bin`, `s31-espnow.bin`, `s31-usbhost.bin`, `s31-camcap.bin`,
+  `s31-sleep.bin` (and their `s31-<fix>-merged.bin`): FIXEDBIN stimulus apps
+  #3 from `tools/s31-{secread,espnow,usbhost,camcap,sleep}`, built by
+  `tools/build-s31-fixtures3.sh` (merged images carry each build's own
+  bootloader; partition table is the `s31-hello` pin). See
+  `docs/evidence/s31-fixtures3/README.md` for native boot proof (sleep
+  BLOCKED-engine on light-wake), ceilings, and FE-cell recipes.

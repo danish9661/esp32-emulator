@@ -59,7 +59,7 @@ impl Curve {
     /// ECC_MULT_KEY_LENGTH (conf bit 2, ecc_mult_reg.h: KEY_LENGTH): 0 = P-192, 1 = P-256.
     /// The C61 ROM's ets_ecdsa_verify selects between the two by writing conf
     /// 96 (mode 3, key_length 0) or 100 (mode 3, key_length 1) before START
-    /// (esp32c61_rev0_rom.elf uECC_point_mult_hardware).
+    /// (esp32c61_rev100_rom.elf uECC_point_mult_hardware).
     fn new(key_length_256: bool) -> Self {
         if key_length_256 {
             Self {

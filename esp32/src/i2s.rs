@@ -345,19 +345,37 @@ impl SocBus {
         }
     }
 
+    /// DIGI trigger level: I2S0 RX_START (CONF bit 5, i2s_reg.h:93-99 in
+    /// IDF v5.5.4) or SYSCON START (bit 1, syscon_reg.h:136-141). The IDF
+    /// driver triggers DIGI with `i2s_ll_rx_start` alone
+    /// (hal/adc_hal.c:34,274-281 `adc_hal_digi_enable`, i2s_ll.h:540-543)
+    /// and never writes SYSCON START -- gating on that bit alone left
+    /// every guest `adc_continuous_start` silent.
+    fn adc_digi_trig(&self) -> bool {
+        self.periph.syscon.read(0x10) & 2 != 0 || self.periph.i2s[0].ram.read(8) & (1 << 5) != 0
+    }
+
     /// Classic DIGI continuous is feeding I2S0 RX: SYSCON SARADC_CTRL
-    /// DATA_TO_I2S (bit 26) and START (bit 1) set (syscon_reg.h:66-142).
+    /// DATA_TO_I2S (bit 26, syscon_reg.h:67-73; `adc_ll_digi_set_data_source`,
+    /// hal/esp32 adc_ll.h:214-217) and the DIGI trigger set.
     fn adc_digi_active(&self) -> bool {
-        let ctrl = self.periph.syscon.read(0x10);
-        ctrl & (1 << 26) != 0 && ctrl & 2 != 0
+        self.periph.syscon.read(0x10) & (1 << 26) != 0 && self.adc_digi_trig()
     }
 
     /// DIGI type1 words at the I2S RX frame pace: the shared receiver packs
     /// one frame per slot pair from the closure, which walks the SYSCON
     /// pattern tables (SAR1_TAB 0x1c.., SAR2_TAB 0x2c..) through ClassicAdc.
+    /// The DIGI word is not an audio slot: the driver programs mono/LEFT
+    /// (hal/adc_hal.c:62-69, rx_fifo_mod=1 via `i2s_ll_rx_enable_mono_mode`,
+    /// rx_chan_mod=1 via `i2s_ll_rx_select_std_slot(LEFT, false)`), and
+    /// sync()'s CONF_CHAN/MSB_RIGHT lane mask would emit only lane 1 --
+    /// the zero ADC2 word in single-unit mode -- dropping the ADC1 word
+    /// in lane 0. Present both lanes for this source and restore the
+    /// audio mask after the call.
     fn adc_digi_rx_data(&mut self, cycles: u64) -> Vec<u8> {
         let ctrl = self.periph.syscon.read(0x10);
         let ctrl2 = self.periph.syscon.read(0x14);
+        let trig = self.adc_digi_trig();
         let tabs: [[u32; 4]; 2] = [
             [0x1c, 0x20, 0x24, 0x28].map(|o| self.periph.syscon.read(o)),
             [0x2c, 0x30, 0x34, 0x38].map(|o| self.periph.syscon.read(o)),
@@ -365,10 +383,14 @@ impl SocBus {
         self.periph.adc.now_cycles = self.cycles;
         let adc = &mut self.periph.adc;
         let inner = &mut self.periph.i2s[0].inner;
-        inner.rx_data(cycles, false, |_| {
-            let w = adc.digi_frame(ctrl, ctrl2, &tabs);
+        let saved_tdm = inner.read(0x50);
+        Device::write(inner, 0x50, (1 << 16) | 3);
+        let data = inner.rx_data(cycles, false, |_| {
+            let w = adc.digi_frame(ctrl, ctrl2, &tabs, trig);
             [w[0] as i16, w[1] as i16]
-        })
+        });
+        Device::write(inner, 0x50, saved_tdm);
+        data
     }
 
     #[inline]
@@ -718,6 +740,95 @@ mod tests {
         let w0 = b.read32(buf).unwrap() & 0xffff;
         assert_eq!((w0 >> 12) & 0xf, 2, "type1 channel parses as 2");
         assert_eq!(w0 & 0xfff, 1872, "type1 data for 1.65V at attenuation 3");
+    }
+
+    /// Guest-sequence repro for IDF `adc_continuous` on classic ESP32
+    /// (Arduino-ESP32 3.x / IDF v5.5.4 `esp_adc/adc_continuous.c` +
+    /// `hal/adc_hal.c` + `esp_adc/esp32/adc_dma.c`), shape: conv_frame_size
+    /// 256, sample_freq_hz 20000, one ADC1 pattern ch6/atten3/width12
+    /// (the FE-proofed applet). Register writes replay the driver:
+    /// `adc_hal_digi_init` (adc_hal.c:49-73: EOF num, 16-bit mono RX,
+    /// LEFT slot, builtin-ADC enable) and `adc_hal_digi_sample_freq_config`
+    /// (:128-137: PLL160M, MCLK 640 kHz = div 250 + 0/2, BCK div 16),
+    /// `adc_hal_digi_controller_config` (:184-186: meas limit 255, then
+    /// SINGLE_UNIT_1 -> ONLY_ADC1 via get_convert_mode :94-95),
+    /// `adc_hal_digi_dma_link` (:193-229: five 256-byte descriptors,
+    /// suc_eof=0/owner=1, circular; EOF from RXEOF_NUM), and
+    /// `adc_continuous_start` (adc_continuous.c:329-346: DMA start,
+    /// connect, enable, then clear the meas limit). The DIGI trigger
+    /// enable is `i2s_ll_rx_start` (adc_hal.c:34,274-281;
+    /// i2s_ll.h:540-543) -- the driver never writes SYSCON START bit1
+    /// (syscon_reg.h:136-141), and its CONF_CHAN write is the LEFT/mono
+    /// encoding rx_chan_mod=1, not stereo:
+    /// `rx_select_std_slot(LEFT, false)` encoding is rx_chan_mod=1
+    /// (i2s_ll.h:859-875). sar1_inv=1 (adc_hal.c:56,
+    /// ADC_LL_DIGI_DATA_INVERT_DEFAULT=1) inverts the 1872-count
+    /// 1.65 V conversion to 4095-1872=2223.
+    #[test]
+    fn classic_adc_digi_idf_driver_sequence_reaches_rx_dma_buffer_and_eofs() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        let sys = 0x3ff6_6000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap(); // DPORT I2S0 clock gate
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        b.periph.adc.analog.set(34, esp_periph::AnalogSource::Const(1.65)); // ADC1 ch6
+        // adc_hal_digi_init: RXEOF_NUM=64 words (64 conversions * 4 B/conv
+        // in the driver's accounting, register holds words: i2s_ll.h:639-643
+        // called with num*4), sample bit 16, mono fifo_mod=1 + force,
+        // right_first/msb_shift off, ws width long, LEFT slot, LCD_EN on.
+        b.write32(base + 0x24, 64).unwrap();
+        b.write32(base + 0xb0, (16 << 18) | (6 << 6)).unwrap(); // rx_bits_mod=16 (rx_bck reset placeholder, set below)
+        b.write32(base + 0x20, (1 << 20) | (1 << 16)).unwrap(); // fifo_mod_force | rx_fifo_mod=1 (mono)
+        rmw(&mut b, base, 8, 1 << 9, 0); // rx_enable_right_first(false)
+        rmw(&mut b, base, 8, 1 << 11, 0); // rx_enable_msb_shift(false)
+        b.write32(base + 0x2c, 1 << 3).unwrap(); // rx_chan_mod=1 (LEFT, is_msb_right=false)
+        b.write32(base + 0xa8, 1 << 5).unwrap(); // conf2: lcd_en=1, camera_en=0 (builtin ADC/DAC)
+        // SYSCON saradc: fsm/clk_div/invert, pattern clear pulses, table, lens.
+        b.write32(sys + 0x18, 8 | (100 << 8) | (16 << 16) | (2 << 24)).unwrap(); // saradc_fsm
+        b.write32(sys + 0x14, (1 << 9) | (1 << 10) | (255 << 1) | 1).unwrap(); // inv1|inv2|max255|limit
+        let ctrl = (16 << 7) | (15 << 19); // sar_clk_div=16, sar2_patt_len=15 (len 0 truncated)
+        b.write32(sys + 0x10, ctrl | (1 << 23) | (1 << 24)).unwrap(); // patt_p_clear pulses
+        b.write32(sys + 0x10, ctrl).unwrap();
+        b.write32(sys + 0x1c, 0x6f << 24).unwrap(); // atten3|width3<<2|ch6<<4
+        // adc_hal_digi_sample_freq_config at 20000 Hz: div_num=250, a=2, b=0, rx_bck_div_num=16.
+        b.write32(base + 0xac, 250 | (2 << 14)).unwrap();
+        b.write32(base + 0xb0, (16 << 18) | (16 << 6)).unwrap();
+        // Five-descriptor circular ring, suc_eof=0, owner=1 (adc_hal_digi_dma_link).
+        let (desc, buf) = (0x3ffb_0000u32, 0x3ffb_1000u32);
+        for i in 0..5u32 {
+            // dw0: size=256, length=0, suc_eof=0, owner=1 (adc_hal_digi_dma_link).
+            b.write32(desc + 12 * i, (1 << 31) | 256).unwrap();
+            b.write32(desc + 12 * i + 4, buf + 256 * i).unwrap();
+            b.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % 5)).unwrap();
+        }
+        // adc_dma_start: intr on bit9, DMA enable, INLINK start; then connect+enable.
+        b.write32(base + 0x18, 1 << 9).unwrap(); // int_clr in_suc_eof
+        b.write32(base + 0x14, 1 << 9).unwrap(); // int_ena in_suc_eof (ADC_DMA_INTR_MASK)
+        rmw(&mut b, base, 0x20, 0, 1 << 12); // fifo_conf dscr_en
+        rmw(&mut b, base, 0x60, 0, 1 << 0); // lc_conf in_rst pulse...
+        rmw(&mut b, base, 0x60, 1 << 0, 0); // ...and clear (rx_reset_dma)
+        b.write32(base + 0x34, (desc & 0xfffff) | (1 << 29)).unwrap(); // INLINK addr+start
+        assert!(b.periph.i2s[0].dma.running);
+        rmw(&mut b, sys, 0x10, 0, 1 << 26); // digi_connect(true): DATA_TO_I2S, no SYSCON START
+        rmw(&mut b, base, 8, 0, 1 << 5); // digi_enable(true): I2S RX_START
+        b.i2s_step(192_000); // the driver's 60 us delay window, approx. 2 frames
+        rmw(&mut b, sys, 0x14, 1, 0); // convert_limit_enable(false)
+        // First 256-byte frame: 64 stereo pairs at the shared RX pace
+        // (160M / (250 div * 16 BCK * 32 frame bits) = 1250 Hz in the
+        // shared model, so 13M cycles is just past the frame boundary).
+        b.i2s_step(13_000_000);
+        let w0 = b.read32(buf).unwrap() & 0xffff;
+        assert_eq!((w0 >> 12) & 0xf, 6, "type1 channel parses as 6");
+        assert_eq!(w0 & 0xfff, 2223, "inverted 1.65V/atten3 conversion");
+        assert_ne!(b.read32(base + 0xc).unwrap() & (1 << 9), 0, "IN_SUC_EOF raised");
+        assert_eq!(b.read32(base + 0x3c).unwrap(), desc, "IN_EOF_DES_ADDR names frame descriptor");
+        assert_eq!((b.read32(desc).unwrap() >> 12) & 0xfff, 256, "descriptor length written back");
+        // Ring continues into the next descriptor (guest ISR re-owns in
+        // silicon; CHECK_OWNER=0 here so the walk proceeds regardless).
+        b.i2s_step(13_000_000);
+        let w1 = b.read32(buf + 256).unwrap() & 0xffff;
+        assert_eq!(((w1 >> 12) & 0xf, w1 & 0xfff), (6, 2223), "second frame word");
+        assert_eq!(b.read32(base + 0x3c).unwrap(), desc + 12, "second EOF descriptor");
     }
 
     #[test]

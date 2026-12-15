@@ -146,7 +146,10 @@ impl esp_periph::gdma::OutMemory for AxiOut<'_> {
 }
 
 pub struct S31Bus {
-    sram: Vec<u8>, lp: Vec<u8>, rom: Vec<u8>, pub(crate) lp_store: [u32; 16],
+    sram: Vec<u8>, rom: Vec<u8>, pub(crate) lp_store: [u32; 16],
+    /// LP (RTC) RAM at LP_BASE: survives a chip reboot with the LP domain
+    /// (`soc.rs` reboot), so RTC_NOINIT_ATTR words persist across deep wake.
+    pub(crate) lp: Vec<u8>,
     /// HP sleep state (`sleep.rs`): 0 awake, 1 light, 2 deep; set at PMU
     /// SLP_WAKEUP_CNTL0.SLEEP_REQ (+0x150), cleared by the wake that ends it.
     pub(crate) sleep_mode: u8,

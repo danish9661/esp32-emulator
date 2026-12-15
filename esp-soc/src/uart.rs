@@ -63,6 +63,15 @@ impl UartPins {
     // gpio_sig_map.h:16-17,22-23,112-113); native UART0 pins TX=GPIO11 / RX=GPIO10 at IO_MUX
     // function 0 (soc/esp32c61/include/soc/uart_pins.h:15-16). UART1/UART2 have no native pins.
     pub const C61: Self = Self { chip: ChipPins::C61, signals: &[6, 9, 72], native: &[(11, 10, 0)] };
+    // ESP32-H21 (IDF v5.5.4): matrix signals U0RXD/U0TXD 6, U1 9 (soc/esp32h21/include/soc/
+    // gpio_sig_map.h); native UART0 pins TX=GPIO16 / RX=GPIO15 at IO_MUX function 0
+    // (soc/esp32h21/include/soc/uart_pins.h:15-16; FUNC_U0TXD_U0TXD/FUNC_U0RXD_U0RXD = 0,
+    // register/soc/io_mux_reg.h:225,229). UART1 has no native pins (uart_pins.h:20-21, both -1).
+    pub const H21: Self = Self { chip: ChipPins::H21, signals: &[6, 9], native: &[(16, 15, 0)] };
+    // ESP32-H4 (IDF v5.5.4): native UART0 pins TX=GPIO24 / RX=GPIO23 at IO_MUX function 0
+    // (soc/esp32h4/include/soc/uart_pins.h:15-16); UART1 has no native pins (:20-21, both -1).
+    // Matrix signals are the H2/C5-class U0TXD/U0RXD pair (see H4-DELTA.md signal audit).
+    pub const H4: Self = Self { chip: ChipPins::H4, signals: &[6, 9], native: &[(24, 23, 0)] };
 
     pub fn route(&self, port: usize, gpio: &Gpio, mux: &RegRam, baud: Option<u32>) -> UartRoute {
         let mut route = UartRoute { port, tx_pins: 0, rx_pin: None, baud };

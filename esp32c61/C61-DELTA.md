@@ -56,9 +56,12 @@ agree on each removal: no `soc_caps.h` define, no `reg_base.h` base macro, no
 | SDIO slave kept | SDIO slave device (HINF/SLC/SLCHOST blocks, source SLC0) | **Kept, sourced for C61**: `SOC_SDIO_SLAVE_SUPPORTED`, HINF/SLC/HOST bases at the same addresses (HOST is the SLCHOST rename), sources SLC0=56/SLC1=57. The cloned model's CIS_CONF word-to-address mapping follows the workspace's existing C61 TRM citation (ESP32-C61 TRM v1.0, Register 31.4) | `soc_caps.h:62`; `reg_base.h:25-27` (HINF 0x60016000, SLC 0x60017000, HOST 0x60018000); `interrupts.h` SLC0/SLC1; `esp32/src/periph.rs:1658-1659` (TRM Reg 31.4 citation style reused in `sdio.rs`) |
 | Wi-Fi / BLE / 802.15.4 kept | Wi-Fi MAC device + full virtual station/AP link; BLE virtual controller; 802.15.4 radio (ZB_MAC) | **Kept**: Wi-Fi 6 (`SOC_WIFI_SUPPORTED`, `SOC_WIFI_HE_SUPPORT`) with MAC version 3 (model detail deferred), BLE 5.0, and the 802.15.4 radio model (ZB_MAC source exists). The `SOC_IEEE802154_SUPPORTED` caps define is commented out in IDF 5.5.4 — noted, not acted on (see Deferred) | `soc_caps.h:33` (WIFI), `:522` (HE), `:523` (MAC v3), `:527,530` (BLE 5.0); `soc_caps.h:28` (IEEE802154 commented), `:541` (`SOC_PHY_COMBO_MODULE` Wi-Fi/BLE/15.4); `interrupts.h` ZB_MAC=12 |
 | Pin routing (`ChipPins::C61` / `UartPins::C61`) | `ChipPins::C6` (31 pins) and C6 native UART0 tuple (TX16/RX17) at route sites | Additive `esp_soc` entries: `ChipPins::C61` (30 pins, mux_base 0 — see GPIO row) used at this crate's route sites. `UartPins::C61` native (TX GPIO11, RX GPIO10); SPI2 native tuple (func 2, CLK GPIO6, MOSI GPIO7, MISO GPIO2, CS GPIO8 — note CS moved from the C6's GPIO16) | `soc/esp32c61/include/soc/uart_pins.h:15-16` (`U0RXD_GPIO_NUM 10`, `U0TXD_GPIO_NUM 11`); `soc/esp32c61/include/soc/spi_pins.h:22-26` (SPI2 MISO2/HD3/WP4/CLK6/MOSI7/CS8 at :26) |
-| Crate identity | `esp32c6`, `C6`, ROM `esp32c6_rev0_rom.elf` | `esp32c61`, `C61`, ROM `esp32c61_rev0_rom.elf` (`Soc::NAME`/`ROM_ELF`) | ROM ELF name as shipped in IDF esp-rom-elfs releases (no local copy — see Boot proof) |
+| Crate identity | `esp32c6`, `C6`, ROM `esp32c6_rev0_rom.elf` | `esp32c61`, `C61`, ROM `esp32c61_rev100_rom.elf` (`Soc::NAME`/`ROM_ELF`, corrected 2026-12-15 from the clone's stale `rev0` name — no `esp32c61_rev0_rom.elf` exists upstream) | Published ELF name in esp-rom-elfs releases 20260313/20260528; fetched from 20260528 on 2026-12-15 (see Boot proof) |
 | Board names (strings only) | `waveshare-c6-lcd147`, `xiao-esp32c6` | `waveshare-c61-lcd147`, `xiao-esp32c61` (pinouts cloned, see deferred) | renaming per task; no C61 board pinout sourced — see deferred |
 | Wasm / CLI routing | C6 factory arms | `MachineKind::C61` variant + `new_impl` arm (bare `esp32c61`/`c61` and the board names, board wrapped + attached exactly like the C6 arm) + `attach_devices` arm + bridge allowlist; CLI `--chip esp32c61|c61` with a cloned `setup_c61` | mechanical mirror of the C6/C5/H2 arms in `wasm/src/lib.rs`/`machine.rs` and `cli/src/lib.rs` |
+| CPU interrupt controller: CLIC | PLIC at `0x2000_1000` (`Intc::plic_*`, `Soc::irqs` = arbitrated line, INTPRI PLIC-mirror regs) | Standard CLIC at `0x2080_0000` (ctrl `0x2080_1000`, 48 IDs): shared `esp_periph::clic::ClicCore` byte-lane control words (IP/IE/ATTR/CTL, priority CTL[7:5] with NLBITS 3), level follows input, edge latches until taken/IP-ack; INTMTX map value **is** the CLIC ID (masked 6 bits; IDF `intr_matrix_route` stores line + 16, `components/riscv/interrupt_clic.c:17`, so external lines route as IDs 16..47 and 0 = `ETS_INVALID_INUM` is unrouted); core runs `clic`+`clic_std` (mtvec mode 3 + mtvt, `mintthresh` CSR 0x347 / `mintstatus` 0xFB1 gate delivery); INTPRI keeps only the `FROM_CPU` latches. The memory-mapped threshold mirror storage stays 0 — firmware drives the CSR on this standard-CLIC chip. `Soc::irqs` presents the candidate (ID ≥ 16) as `line \| level<<8 \| SHV<<16` (`interrupt_taken` completes edge IDs); core-local IDs 3/7 are presented flagged-literal, see the CLINT_M row below. The C61 `clic_reg.h` is identical to the C5's (diff-verified except copyright/`#include`), and IDF names the C61 alongside the C5 as a standard-CLIC target — the C5 pattern applies without field changes | `soc/esp32c61/register/soc/clic_reg.h:13-19,45,66,74` (`NLBITS` 3, `CLIC_EXT_INTR_NUM_OFFSET` 16, bases, config/info/thresh, `CLIC_INT_CTRL_REG`); `soc_caps.h:132-133` (`SOC_INT_PLIC_SUPPORTED` 0, `SOC_INT_CLIC_SUPPORTED` 1); `components/hal/include/hal/interrupt_clic_ll.h:22,25,46` (`RV_TOTAL_INT_COUNT` 48, `RV_INT_MASK` 63); `components/riscv/include/esp_private/interrupt_clic.h:60-66` (C61 standard CLIC); `soc.h:211,224` (`ETS_MAX_INUM` 31, `ETS_INVALID_INUM` 0); `soc/esp32c61/register/soc/interrupt_matrix_reg.h:1252-1258` (map field `[5:0]`) |
+| CLINT_M internal interrupts (CLIC IDs 3/7) | `cpu_sub` RegRam storage in the first 4 KB at `0x2000_0000` only: no msip/mtimecmp model, no MTIP/MSIP delivery, `Soc::irqs` filtered IDs < 16 out | `ClintM` (`periph.rs`) over the full 64 KB window, `CLINT_END 0x2001_0000`: msip (+0x0) level bit feeds CLIC ID 3 input, and the 64-bit mtime/mtimecmp pair feeds ID 7 (`mtip = mtime >= mtimecmp`) — pending folds into the `ClicCore` input in `refresh_lines`, so CLIC IE/level/SHV and the `mintthresh` CSR arbitrate IDs 3/7 like any external ID (de-assert by clearing MSIP, or IE[7], or writing mtimecmp ahead). mtimectl EN resets set, OVF sets at counter MAX and clears on a write of 0, SAM half-latches reads; mtimeload pair writes load the full counter — those four details are carried from the esp32c5 `ClintM` pattern (its TRM §2.8.3) and are **not** re-sourced from a C61 TRM (see Deferred). `mtime` advances in the bus device tick at modelled `MTIME_HZ = CPU_HZ` (160 MHz, 1:1 with bus cycles — no separate timer-counter rate is published in the C61 `clint_reg.h`, so the absolute rate is unverified; expiry/deadline honoured in CPU cycles). `Soc::irqs` presents IDs 3/7 with the `CLIC_IRQ_INTERNAL` flag (literal ID in bits 4:0) and `interrupt_taken` recovers the ID. The C61 `clint_reg.h` is identical to the C5's (diff-verified) | `soc/esp32c61/register/soc/clint_reg.h:14,22,30,38,58,66`; `soc/esp32c61/register/soc/reg_base.h:63` (`DR_REG_CLINT_M_BASE` 0x20000000) |
+| PCR READY readbacks | No READY-bit model: every `*_CONF` word read back its stored value (READY bits 0) | RO `*_READY` bits ORed at readback on all 22 CONF blocks that define them (UART0/1/2, MSPI bit 3, LEDC, TG0/TG1, SYSTIMER, I2S, USB_DEVICE, INTMTX, SPI2, AES, SHA, RSA, ECC, DS, HMAC, ECDSA, TCM/PSRAM_MEM_MONITOR, ETM), audited from the C61 header (offsets differ from the C5's — e.g. MSPI_CONF is +0x24 here, +0x18 on the C5). Without this the mask ROM's `uart_hal_init_reset` polls `PCR_UART0_READY` forever after its reset pulse (the first stall after the CLIC window, 2026-12-15) | `soc/esp32c61/register/soc/pcr_reg.h` READY fields: UART0:32, UART1:120, UART2:208, MSPI:303, LEDC:428, TG0:495-512, TG1:579-596, SYSTIMER:663, I2S:710,717, USB_DEVICE:993, INTMTX:1019, SPI2:1132, AES:1187, SHA:1213, RSA:1239, ECC:1291, DS:1343, HMAC:1369, ECDSA:1395, TCM_MEM_MONITOR:1462, PSRAM_MEM_MONITOR:1488, ETM:2137 (all RO, default 1) |
 
 Register bases verified unchanged (kept cloned, cited): UART0/1
 `0x6000_0000/0x6000_1000`, MSPI0/1 (SPI0/1 rename) `0x6000_2000/0x6000_3000`,
@@ -74,8 +77,8 @@ LP_WDT `0x600B_1C00`, LPPERI `0x600B_2800`, LP_TEE `0x600B_3400`, LP_APM
 `0x600B_3800`, TRACE `0x600C_0000`, INTPRI `0x600C_5000`, CACHE (EXTMEM rename)
 `0x600C_8000` — all in `soc/esp32c61/register/soc/reg_base.h:9-65`. The CPU
 interrupt controller is a **CLIC** on the C61 (`soc_caps.h:132-133`), not the
-C6's PLIC — the cloned PLIC/INTPRI front-end is kept and the CLIC model is
-deferred (below); the C6 `cpu_sub` window at 0x20001000 is kept cloned.
+C6's PLIC — the CLIC/CLINT front-end is ported from `esp32c5` (Applied table
+below); the C6 `cpu_sub` window at 0x20001000 is gone (no PLIC window exists).
 There is no USB-OTG on either chip (no `SOC_USB_OTG` in either caps file;
 only USB-Serial/JTAG, `soc_caps.h:29`).
 
@@ -83,11 +86,10 @@ only USB-Serial/JTAG, `soc_caps.h:29`).
 
 | Area | Status / why deferred | Source for the real C61 value |
 |---|---|---|
-| CLIC interrupt front-end | **Biggest known divergence.** C61 is a CLIC chip; the clone keeps the C6 PLIC (0x20001000) + INTPRI model with renumbered sources. IDF's CLIC driver (`intr_matrix_route` programming CLIC IDs at `DR_REG_CLINT_M_BASE 0x20000000`) will not drive this model correctly. Port the `esp32c5` CLIC/ClintM pattern (`esp32c5/src/periph.rs`) to the C61 map as follow-up | `soc_caps.h:132-133`; `reg_base.h:63` (CLINT_M 0x20000000); `soc/esp32c61/include/soc/clic_reg.h` / `clint_reg.h` |
 | GDMA version 2, 2 pairs | Model cloned (AHB v1, 3 pairs). C61 has GDMA v2 with 2 pairs/group and PSRAM support — channel count, register detail and ETM wiring are not re-audited; routes beyond 2 pairs keep cloned behaviour | `soc_caps.h:151` (`SOC_AHB_GDMA_VERSION 2U`), `:153` (`SOC_GDMA_PAIRS_PER_GROUP_MAX 2`), `:156` (PSRAM support); `reg_base.h:29` (base unchanged) |
 | PSRAM backing | `SOC_SPIRAM_SUPPORTED`/`SOC_SPIRAM_XIP_SUPPORTED` are set and MMU bit 9 marks SPIRAM pages, but no PSRAM backing store is modelled: SPIRAM MMU entries resolve through the cloned flash path and `SpiMem::has_psram` stays false, as on C6 | `soc_caps.h:68,339-340`; `ext_mem_defs.h:49` |
 | ETM event/task numbering | `soc_etm_source.h` is **not** identical to the C6 file (237 vs 337 lines; MCPWM/RMT/PCNT events gone, others renumbered), so `EtmLayout::C6` numbering is kept cloned unverified. ETM group/channel counts match (`SOC_ETM_GROUPS 1U`, 50 channels) | `soc_caps.h:61,160-162`; `soc/esp32c61/include/soc/soc_etm_source.h` |
-| PCR remaining gaps | Offsets for SYSCLK/FREQ_QUERY/PLL_DIV/BUS_CLK_UPDATE/ETM are applied (above), with C6 seed values kept. Still open: (1) no READY-bit model (the H2 clone ORs sourced READY masks per block — needs a per-offset audit of C61 `pcr_reg.h`); (2) PCR readback field defaults (XTAL_FREQ_VAL etc.) not re-derived for C61; (3) GPTimer/UART/SPI clock-source selection (PLL_F80M defaults) not modelled, as on C6 | `pcr_reg.h` (whole file) |
+| PCR remaining gaps | Offsets for SYSCLK/FREQ_QUERY/PLL_DIV/BUS_CLK_UPDATE/ETM and the READY readbacks are applied (above), with C6 seed values kept. Still open: (1) PCR readback field defaults (XTAL_FREQ_VAL etc.) not re-derived for C61; (2) GPTimer/UART/SPI clock-source selection (PLL_F80M defaults) not modelled, as on C6. Also: four `ClintM` details (mtimeload pair, SAM latching, OVF clear-on-0, MTIME_EN reset) are carried from the esp32c5 pattern/TRM, not re-sourced from a C61 TRM — the C61 `clint_reg.h` offsets they hang on are identical to the C5's, but the bit semantics are unverified for C61 silicon | `pcr_reg.h` (whole file); `clint_reg.h` (mtimeload pair absent) |
 | EFUSE field layout | Only the block base is verified (moved). The word/bit seeding in `efuse_c61` (wafer/pkg/block-version/flash-cap, MAC words) is the C6 clone's, flagged in-code as unverified for the C61 | `reg_base.h:55` (base, verified moved); remaining C61 efuse field definitions not cross-checked |
 | GPIO signal routing remaining | `ChipPins::C61`, the 30-pin count, `GpioLayout::C61` offsets, IO_MUX +0x0 pads, the native UART0/SPI2 tuples are applied. Still cloned: (1) individual peripheral signal numbers at route sites beyond those verified (I2CEXT0, RMT-absent sites, I2S, LEDC pins); (2) GPIO_STRAP sits at +0x0 on the C61 map (`gpio_reg.h:17`) — the shared model's canonical strap word (+0x38) is ENABLE_W1TS there, so the strap readback follows the C5 residual (parked, see `esp-periph` gpio.rs layout note); (3) FUNC_OUT_SEL reset fill 128 kept (C61 header default not verified) | `gpio_reg.h:17,2091-2094` (STRAP +0x0, SIG0_IN_SEL bit 8); `gpio_sig_map.h` |
 | Wi-Fi MAC v3 / MODEM_BB detail | Wi-Fi MAC model + `ModemBb` kept from the clone; C61's MAC is version 3 (`soc_caps.h:523`) and MODEM_SYSCON moved (`reg_base.h` modem :8 `0x600A9C00`), PWDET_CONF is at `0x600A0808` (`reg_base.h:64`, C6: 0x600A0810). Register-level detail not re-audited. 802.15.4 caps define is commented out in IDF 5.5.4 (`soc_caps.h:28`) while ZB_MAC=12 and `SOC_PHY_COMBO_MODULE` (Wi-Fi/BLE/15.4, :541) exist — radio model kept cloned | `soc_caps.h:28,523,541`; `reg_base.h:64`; modem `reg_base.h:8` |
@@ -101,26 +103,18 @@ only USB-Serial/JTAG, `soc_caps.h:29`).
 | Boards | `waveshare-c61-lcd147` / `xiao-esp32c61` are the C6 boards renamed; their pin wiring (BOOT/LED/RF-switch/LCD pins) is **not** sourced for any real C61 board. Treat as bare-module stand-ins until a C61 board is defined | — (no source; rename only) |
 | Comment citations | Most in-code `soc/esp32c6/…:NNN` citations were renamed to `soc/esp32c61/…` with the C6 line numbers. Only citations added/edited for the Applied rows above were re-verified against the C61 headers; the rest are pointers to the corresponding C61 file, not verified line numbers | — |
 
-## Verification (2026-12-15, this worktree)
+## Verification (2026-12-15, CLIC worktree `wt-esp32-c61clic`)
 
-- `cargo test -p esp32c61` (debug, JOBS=2): **178 passed, 0 failed, 3 ignored**
-  (lib 95 + integration suites incl. the hermetic boot proof). Lib delta vs
-  the C6 clone's 106: −11 removed-device tests (10 PARLIO/AES-gather + 1 PCNT
-  in `bus.rs`, plus integration-file drops: `rmt`, `rmt_rx`, `twai`,
-  `aes_dma`, `pwm`, `lp_core`, `lp_peri` and the GDMA-AES test in `wifi.rs`;
-  2 SPI2-DMA tests were restored from the PARLIO module into
-  `gdma_spi2_dma_tests`).
-- `cargo test -p esp32sim-wasm --lib`: **65 passed** (incl. the new
-  `c61_kind_attaches_and_round_trips_gpio` route test).
-- `cargo clippy -p esp32c61 -p esp32sim-wasm --all-targets -- -D warnings`:
-  clean (one pre-existing manifest warning for the unused
-  `esp32sim-wasm-jit` dependency, untouched by this lane).
-- Regression spots: `esp32c6 --lib` **106 passed** (unchanged),
-  `esp32c5 --lib` **120 passed**, shared `gpio_feedback` suites on C6/C5
-  **8 passed** each (the shared-test edit only adds the C61 layout to the
-  C5-map conditions).
-- CLI: `cargo check -p esp32sim` clean; `--chip esp32c61` routes to
-  `setup_c61` (no wasm binary rebuilt in this lane, per task).
+- `cargo test --release -p esp32c61 --lib --tests` (JOBS=2, shared target):
+  **190 passed, 0 failed, 3 ignored** (lib 99 + integration suites incl. the
+  hermetic boot proof, the new `clic` (2) and `clint` (5) suites, and the
+  CLIC-adapted `irq_read`/`irq_tick`/`pin_transport`). Lib delta vs the
+  pre-CLIC 95: +4 `clic_tests` (claim/threshold/edge/config-info).
+- `cargo clippy --release -p esp32c61 --all-targets -- -D warnings`: clean.
+- Mask ROM: `external_c61_mask_rom_boots_to_serial` **passes** (see Boot
+  proof) and CLI `--chip c61 --boot rom --max-seconds 1` prints the same
+  banner with `0 exceptions, 0 interrupts` (pre-CLIC: `159999983
+  exceptions`, fetch loop at pc=0). No wasm/FE/FEATURES changes in this lane.
 
 ## Boot proof
 
@@ -132,14 +126,67 @@ only USB-Serial/JTAG, `soc_caps.h:29`).
   (BUS_CLK_UPDATE self-clear at +0x120), ROM-stack boot entry, synthetic SRAM
   program printing `C61\n` on UART0.
 - Mask ROM: `external_c61_mask_rom_boots_to_serial` (ignored, `external_*`)
-  needs `esp32c61_rev0_rom.elf`. **No local copy exists** (checked
-  2026-12-15: `~/.espressif/tools/esp-rom-elfs/20241011/` contains only
-  `esp32c6_rev0_rom.elf` for this family) and no C61 ROM ELF was fetched for
-  this lane (disk-bounded). Sourcing step when a rev appears: download the
-  `esp32c61_rev0_rom.elf` from the esp-rom-elfs release matching the IDF
-  version (≤2 MB) into `~/.espressif/tools/esp-rom-elfs/<rev>/` or stage it
-  under `ESP32SIM_ROM_DIR`, then run the ignored test. Until then the ROM
-  banner is **unproven** for C61 — no banner text is claimed here.
+  needs `esp32c61_rev100_rom.elf`. **Fetched and wired 2026-12-15; banner
+  reached and asserted verbatim after the CLIC front-end port (below).**
+  - Provenance: `esp-rom-elfs-20260528.tar.gz` from
+    `https://github.com/espressif/esp-rom-elfs/releases/download/20260528/esp-rom-elfs-20260528.tar.gz`
+    (4,902,355 bytes, sha256
+    `caa463d3cbef2430a5a35847c1d9f2f152403b17a802050927ff60c8da54fe46` —
+    matches both the release checksum asset
+    `esp-rom-elfs-20260528-checksum.sha256` and the `TARBALL_SHA` pin in
+    `tools/fetch-rom-elfs.sh`). Only `esp32c61_rev100_rom.elf` was extracted
+    (452,980 bytes, sha256
+    `c4ee94d3a8e335da4ef5f30a8a1ebb9691e639f1c773f484e9ba721aa1557c2e`;
+    entry `0x40000000`; highest ROM data LOAD ends at `0x4003fd18`, inside
+    the already-applied 256 KB window); tarball and checksum were deleted after
+    extraction. Staged for the test via
+    `ESP32SIM_ROM_DIR=<worktree>/.tmp-vitest/c61rom/roms`; an identical copy
+    was also placed in the frontend checkout at
+    `public/firmware/esp32c61_rev100_rom.elf` (left **uncommitted** there for
+    the main lane to commit, same sha256), and the ELF is now pinned in
+    `tools/fetch-rom-elfs.sh`'s `ROMS` list.
+  - Pre-CLIC run (2026-12-15, release, `CARGO_BUILD_JOBS=2`, shared target,
+    `ESP32SIM_ROM_DIR` as above,
+    `cargo test --release -p esp32c61 --test boot_proof external_c61_mask_rom_boots_to_serial -- --ignored --exact --nocapture`):
+    **FAILED** — loader accepts the ELF (only noise is the benign
+    `[emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped`
+    section-loop log; its vaddr-0 PT_LOAD is already skipped like the
+    C5/S31 ROMs), then:
+    `mask ROM banner never reached UART0 (stop=Halted pc=0x0):` with an
+    empty console. CLI corroboration (`--chip c61 --boot rom --rom <elf>`,
+    1 emulated second): `160000000 insns`, `159999983 exceptions`,
+    `last bus fault: read 0x00000000`. A 40-insn `--trace` run pinpoints
+    it: insn 17 is `lw t1,0(t0)` at `0x400016ba` in `_init`'s
+    `normal_boot`, with `t0 = 0x20800000` — `DR_REG_CLIC_BASE`
+    (`soc/esp32c61/register/soc/clic_reg.h:16`; `CLIC_INT_CONFIG_REG` at
+    +0x0, `:19`), which the ROM read-modify-writes *before* `csrw mtvec`
+    at `0x400016da`. The cloned PLIC front-end has no CLIC window, so the
+    fault vectors to `mtvec = 0` and fetch-faults there forever. Not a rev
+    mismatch (entry, `_init` prologue and the preceding LP_WDT/PCR reads
+    all execute correctly), not the ROM window (256 KB already applied and
+    the ELF fits it), and not the boot stack (the ROM sets `sp` itself at
+    `0x400016e4`).
+  - Post-CLIC run (same command, 2026-12-15): **PASSED**. Two rungs, in
+    order: (1) the CLIC/CLINT front-end (Applied table) gets `_init` past
+    the config read-modify-write and into `uart_hal_init_reset`, stalled
+    polling `PCR_UART0_READY` bit 2 at `0x40038a00` (ROM disassembly);
+    (2) the PCR READY readbacks (Applied table) clear that poll. Verbatim
+    UART0 output within the emulated second (the ROM prints it twice in
+    the test harness's 160M-cycle run; once via CLI):
+    ```
+    ESP-ROM:esp32c61-eco3-20250228
+    Build:Feb 28 2025
+    rst:0x1 (POWERON),boot:0x0 (USB_BOOT)
+    wait usb download
+    ```
+    `boot:0x0` is the strap word reading 0 through the shared GPIO model
+    (the C61 GPIO_STRAP residual, Deferred GPIO row) — the ROM takes the
+    USB download path in this model, so `SPI_FAST_FLASH_BOOT` is **not**
+    claimed; the test asserts the two verbatim lines above. CLI
+    corroboration (`--chip c61 --boot rom --rom <elf> --max-seconds 1`):
+    same banner, then `[emu] stop: Halted — 160000000 insns … 0
+    exceptions, 0 interrupts`, `pc=0x4001bf80 ets_delay_us+0x10`
+    (the download-wait delay loop).
 
 ## Sibling soc dirs identified (not cloned in this lane)
 

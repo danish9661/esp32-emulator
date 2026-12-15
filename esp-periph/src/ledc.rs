@@ -24,7 +24,11 @@ use emu_core::ClockDomain;
 /// 8-bit mask reads it. Gamma differs: CHn_GAMMA_CONF is at 0x100 + 4n (ledc_reg.h:1437,1465)
 /// and there are no CHn_GAMMA_WR/_ADDR registers, so the C6 gamma-write intercepts stay off
 /// and C5 gamma-table programming is not modelled (see C5-DELTA.md).
-pub enum LedcLayout { S3, C3, C6, C5, P4 }
+/// `H21`: the C6's register map (esp32h21 ledc_reg.h register offsets are identical to
+/// esp32h2's — whole-file offset diff, 2026-12-15) with a 9-bit OUT_SEL decode like
+/// the C5's, because H21 FUNCn_OUT_SEL is bits [8:0] with OUT_INV at bit 9 (esp32h21
+/// gpio_reg.h:4173,4182) and software signal 256.
+pub enum LedcLayout { S3, C3, C6, C5, H21, P4 }
 
 /// `CLASSIC` marks a classic ESP32 speed group: S3's eight channels, C6-width timer fields and a
 /// PARA_UP write that drops a pending duty update. S3/C3/C6/P4 use the default.
@@ -71,8 +75,8 @@ impl Ledc {
     pub fn output(&self, gpio: &Gpio, pin: u8) -> Option<(f64, u32)> {
         let matrix = *gpio.func_out_sel.get(pin as usize)?;
         if gpio.enable & (1u64 << pin) == 0 { return None; }
-        let base = match self.layout { LedcLayout::S3 => 73, LedcLayout::C3 => 45, LedcLayout::C6 | LedcLayout::C5 => 0, LedcLayout::P4 => 126 };
-        let bits = if matches!(self.layout, LedcLayout::S3 | LedcLayout::C5 | LedcLayout::P4) { 9 } else { 8 };
+        let base = match self.layout { LedcLayout::S3 => 73, LedcLayout::C3 => 45, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::H21 => 0, LedcLayout::P4 => 126 };
+        let bits = if matches!(self.layout, LedcLayout::S3 | LedcLayout::C5 | LedcLayout::H21 | LedcLayout::P4) { 9 } else { 8 };
         let channel = (matrix & ((1 << bits) - 1)).checked_sub(base)? as usize;
         let timer = self.channel_timer_settings(channel)?;
         let hz = self.source_hz();
@@ -114,10 +118,10 @@ impl Ledc<$classic> {
             tick_unit: (if matches!(layout, LedcLayout::P4) { 40_000_000 } else { APB_HZ }) / 256, active: 0, timer_params: [0; 4], raw: 0, ena: 0, external_clock_hz: 0, clock_enabled: true }
     }
     fn channels(&self) -> usize { if matches!(self.layout, LedcLayout::S3 | LedcLayout::P4) { 8 } else { 6 } }
-    fn shift(&self) -> u32 { u32::from($classic || matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::P4)) }
+    fn shift(&self) -> u32 { u32::from($classic || matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::H21 | LedcLayout::P4)) }
     fn source_hz(&self) -> u64 {
         if !self.clock_enabled { return 0; }
-        if matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::P4) { return self.external_clock_hz; }
+        if matches!(self.layout, LedcLayout::C6 | LedcLayout::C5 | LedcLayout::H21 | LedcLayout::P4) { return self.external_clock_hz; }
         match self.regs.read(0xd0) & 3 { 1 => APB_HZ, 2 => 17_500_000, 3 => 40_000_000, _ => 0 }
     }
     fn timer_settings(&self, n: usize) -> Option<(u64, u64)> {
@@ -191,7 +195,7 @@ impl Ledc<$classic> {
     /// The fade range count of channel `ch` (GAMMA_ENTRY_NUM; IDF writes at least 1).
     fn ranges(&self, ch: usize) -> u8 {
         match self.layout {
-            LedcLayout::C6 => (self.regs.read(0x180 + ch as u32 * 4) & 0x1f).max(1) as u8,
+            LedcLayout::C6 | LedcLayout::H21 => (self.regs.read(0x180 + ch as u32 * 4) & 0x1f).max(1) as u8,
             LedcLayout::C5 => (self.regs.read(0x100 + ch as u32 * 4) & 0x1f).max(1) as u8,
             LedcLayout::P4 => (self.regs.read(0x100 + ch as u32 * 4) & 0x1f).max(1) as u8,
             _ => 1,
@@ -201,7 +205,7 @@ impl Ledc<$classic> {
     fn range(&self, ch: usize, r: u8) -> (bool, u32, u32, u32) {
         // The C6 keeps its gamma RAM where the P4 maps its own (see `LedcLayout`).
         let w = match self.layout {
-            LedcLayout::C6 | LedcLayout::P4 => self.regs.read(0x400 + ch as u32 * 0x40 + (r as u32 & 15) * 4),
+            LedcLayout::C6 | LedcLayout::H21 | LedcLayout::P4 => self.regs.read(0x400 + ch as u32 * 0x40 + (r as u32 & 15) * 4),
             _ => {
                 let c = self.regs.read(ch as u32 * 0x14 + 12);
                 return (c & (1 << 30) != 0, (c >> 10) & 0x3ff, c & 0x3ff, (c >> 20) & 0x3ff);
@@ -271,7 +275,7 @@ impl Device for Ledc<$classic> {
         }
         match off {
             0xc0 => self.raw, 0xc4 => self.raw & self.ena, 0xc8 => self.ena, 0xcc => 0,
-            _ if matches!(self.layout, LedcLayout::C6) && (0x100..0x160).contains(&off) && off % 16 == 12 => {
+            _ if matches!(self.layout, LedcLayout::C6 | LedcLayout::H21) && (0x100..0x160).contains(&off) && off % 16 == 12 => {
                 let ch = (off - 0x100) / 16;
                 self.regs.read(0x400 + ch * 0x40 + (self.regs.read(off - 4) & 15) * 4)
             }
@@ -302,7 +306,7 @@ impl Device for Ledc<$classic> {
                 }
             }
             // C6 CHn_GAMMA_WR_ADDR: stores CHn_GAMMA_WR in the range it names.
-            _ if matches!(self.layout, LedcLayout::C6) && (0x100..0x160).contains(&off) && off % 16 == 4 => {
+            _ if matches!(self.layout, LedcLayout::C6 | LedcLayout::H21) && (0x100..0x160).contains(&off) && off % 16 == 4 => {
                 self.regs.write(off, value & 15);
                 self.regs.write(0x400 + (off - 0x100) / 16 * 0x40 + (value & 15) * 4, self.regs.read(off - 4));
             }

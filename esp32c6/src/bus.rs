@@ -1244,7 +1244,7 @@ mod parlio_dma_tests {
         bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
         arm(&mut bus, desc, buf);
         bus.tick(16); // 8 APB ticks -> 4 conversions in order
-        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // C6 type2: 4-bit channel [15:12]
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // C6 type2: 4-bit channel [16:13] (adc_types.h:228,236-238)
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
         }
@@ -1289,7 +1289,7 @@ mod parlio_dma_tests {
         c.running = true;
         bus.periph.gdma.gdma.refresh_adc_in_armed();
         bus.tick(16); // 8 APB ticks -> 4 conversions = first frame
-        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // C6 type2: 4-bit channel [15:12]
+        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)]; // C6 type2: 4-bit channel [16:13] (adc_types.h:228,236-238)
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i} in conversion order");
         }
