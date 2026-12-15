@@ -899,9 +899,9 @@ impl S31Bus {
     /// register-bit tasks, the PDMA AXI/AHB channel LINK start tasks, and the
     /// systimer CNT_UPD counter reload, and the SARADC sample (START pulse) / stop
     /// (CONTINUE_MODE_EN clear) tasks. Still unmounted (decode to `None` and warn
-    /// once per channel): the LEDC DUTY_SCALE_UPDATE task (no scale latch
-    /// bit/register), LP_PDMA_AHB/DMA2D start tasks,
-    /// and the MCPWM GEN_STOP task (no GEN_STOP control bit/state: TASK_EN only).
+    /// once per channel): LP_PDMA_AHB/DMA2D start tasks. The MCPWM GEN_STOP
+    /// task (187 + 28g) is dispatch-side state in the shared model: timers
+    /// stop counting, outputs unchanged (S31 TRM Table 31.3-8).
     fn run_etm_task(&mut self, task: esp_periph::EtmTask) -> bool {
         use esp_periph::EtmTask;
         match task {
@@ -913,6 +913,7 @@ impl S31Bus {
             EtmTask::GptimerEnAlarm { group, timer } => { self.periph.timg[group as usize].timers.t[timer as usize].config |= 1 << 10; false }
             EtmTask::GptimerReload { group, timer } => { let t = &mut self.periph.timg[group as usize].timers.t[timer as usize]; t.count = t.load; false }
             EtmTask::GptimerCapture { group, timer } => { let t = &mut self.periph.timg[group as usize].timers.t[timer as usize]; t.latch = t.count; false }
+            EtmTask::McpwmGenStop { group } => { self.mcpwm[group as usize].etm_gen_stop(); false }
             EtmTask::McpwmSync { group, timer } => { self.mcpwm[group as usize].etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { group, timer } => { self.mcpwm[group as usize].etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { group, oper, cmp } => { self.mcpwm[group as usize].etm_cmpr_up(oper as usize, cmp as usize); false }
@@ -936,6 +937,8 @@ impl S31Bus {
             EtmTask::LedcSigOutDis { group, channel } => { let off = 0x14 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v & !(1 << 2)); false }
             EtmTask::LedcOvfCntRst { group, channel } => { let off = 0x14 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 16)); false }
             EtmTask::LedcGammaRestart { group, channel } => { self.ledc.groups[group as usize].etm_gamma_restart(channel as usize); false }
+            // DUTY_SCALE_UPDATE restarts fade generation with the live GAMMA_RAM scale (§30.5).
+            EtmTask::LedcDutyScaleUp { group, channel } => { self.ledc.groups[group as usize].etm_duty_scale_update(channel as usize); false }
             EtmTask::LedcGammaPause { group, channel } => { let off = 0x100 + 4 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 5)); false }
             EtmTask::LedcGammaResume { group, channel } => { let off = 0x100 + 4 * u32::from(channel); let g = &mut self.ledc.groups[group as usize]; let v = g.read(off); g.write(off, v | (1 << 6)); false }
             // PDMA LINK starts are the same LINK1 writes the guest uses (IN START bit 2,
@@ -960,7 +963,10 @@ impl S31Bus {
     /// STOP/TEZ/TEP/TEA/TEB and operator compare matches on all four groups (80..226, soc_etm_source.h
     /// 42-id blocks from 80), LEDC duty-change ends, overflow-count pulses, timer
     /// overflows and timer compares (25..72), PDMA AXI/AHB
-    /// DONE/SUC_EOF/EOF/TOTAL_EOF completions (280..314/343..363), SARADC starts
+    /// DONE/SUC_EOF/EOF/TOTAL_EOF completions (280..314/343..363; the FIFO
+    /// EMPTY/FULL edge events stay unmounted — BLOCKED, no FIFO occupancy
+    /// state in the shared GDMA model, see the PDMA note in
+    /// `esp_periph::etm`), SARADC starts
     /// (252/253) then conversion dones (254/255), then GPIO edges recorded by the pads (1..24). The SoC
     /// tick calls this in the same round that delivered the events (`soc.rs` tick,
     /// after the timer/systimer/MCPWM advances and the board edges), so a toggle lands
@@ -1644,6 +1650,11 @@ impl S31Bus {
         if let Some(off) = offset(address, crate::analog_sensors::DAC_BASE, bytes, 0x400) {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             self.dac.write(off as u32, value);
+            // The SARADC samples the DAC loopback wire from the same latch
+            // state (`DacS31::adc_feed_volts`); sync it on every DAC write so
+            // oneshot (ADC write), ETM-sample and paced conversions agree.
+            let feed = self.dac.adc_feed_volts();
+            self.adc.set_dac_feed(feed);
             return Ok(());
         }
         if let Some(off) = offset(address, crate::analog_sensors::TOUCH_AON_BASE, bytes, 0x100) {
@@ -3107,6 +3118,44 @@ mod tests {
         assert_eq!(b.read32(GPIO + 4).unwrap() & 2, 2, "GPIO1 stayed set");
     }
 
+    /// MCPWM GEN_STOP (task 187, soc_etm_source.h:593): a TEZ event wired to it
+    /// freezes TIMER0 counting (S31 TRM Table 31.3-8: all timers stop, outputs
+    /// unchanged) — no further TEZ fires until a guest CFG1 start write.
+    #[test]
+    fn etm_mcpwm_gen_stop_freezes_timer_until_restart() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const GPIO: u32 = crate::pads::GPIO_BASE;
+        const PWM0: u32 = crate::counters::MCPWM[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        b.mcpwm[0].sync_clock((1 << 5) | 1, 40_000_000);
+        b.write32(PWM0 + 0x108, 1 | (1 << 2)).unwrap();
+        b.write32(PWM0, (99 << 8) | 9).unwrap(); // period 100, prescale 10
+        b.write32(PWM0 + 4, 2 | (1 << 3)).unwrap(); // CFG1: up-count, run-on start
+        wire(&mut b, 0, 83, 17); // TIMER0 TEZ -> GPIO0 toggle
+        wire(&mut b, 1, 83, 187); // TIMER0 TEZ -> GEN_STOP
+        b.mcpwm[0].advance(8_000, 320_000_000); // one wrap: TEZ toggles, then freezes
+        assert!(b.etm_dispatch());
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1, "first TEZ toggled GPIO0");
+        let frozen = b.read32(PWM0 + 0x0c).unwrap(); // TIMER0 counter (guest +0xc, counters.rs)
+        b.mcpwm[0].advance(16_000, 320_000_000);
+        assert!(!b.etm_dispatch(), "GEN_STOP froze the timer: no more TEZ");
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 1);
+        assert_eq!(b.read32(PWM0 + 0x0c).unwrap(), frozen, "counter value held");
+        // Guest restart through the CFG1 start edge resumes counting.
+        b.write32(PWM0 + 4, 1 << 3).unwrap();
+        b.write32(PWM0 + 4, 2 | (1 << 3)).unwrap();
+        b.mcpwm[0].advance(8_000, 320_000_000);
+        b.etm_dispatch();
+        assert_eq!(b.read32(GPIO + 4).unwrap() & 1, 0, "restarted timer wraps and toggles again");
+    }
+
     /// MCPWM0 timer timestamps (wave 2): TEA (evt 89, soc_etm_source.h:97) / TEB (92,
     /// :100) toggle per crossing of TIMER0_CFG2/3 actives (25/75 of period 100), the
     /// one-shot mode-3 timer stops at the wrap (STOP evt 80, :88), TIMER0_A_UP (203,
@@ -3337,6 +3386,45 @@ mod tests {
         b.ledc.groups[0].advance(3 * 3200, 80_000_000, 320_000_000);
         assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 3 << 4, "restarted fade completes");
         assert_ne!(b.read32(LEDC0 + 0xc0).unwrap() & (1 << 5), 0, "duty-end raw bit raised");
+    }
+
+    /// LEDC DUTY_SCALE_UPDATE (task 30 for ch1, soc_etm_source.h:436; TRM §30.5):
+    /// a systimer event restarts fade generation with the guest's newly
+    /// programmed GAMMA_RAM scale after the first fade has ended.
+    #[test]
+    fn etm_ledc_duty_scale_update_restarts_with_new_scale() {
+        use emu_core::Bus as _;
+        const ETM: u32 = 0x2039_3000;
+        const LEDC0: u32 = crate::ledc::BASE[0];
+        fn wire(b: &mut S31Bus, ch: u32, evt: u32, task: u32) {
+            b.write32(ETM + 0x18 + 8 * ch, evt).unwrap();
+            b.write32(ETM + 0x18 + 8 * ch + 4, task).unwrap();
+            b.write32(ETM + 0x04, 1 << ch).unwrap();
+        }
+        let mut b = S31Bus::new();
+        b.write32(ETM_CLOCK, (1 << 1) | (1 << 6)).unwrap();
+        b.write32(SYSTIMER_CLOCK, 0x11).unwrap();
+        b.write32(0x2039_9000, 0x4100_0000).unwrap();
+        b.write32(0x2039_9000 + 0x20, 4).unwrap();
+        b.write32(LEDC0 + 0xa8, 8 | (800 << 5)).unwrap(); // timer1: 8-bit, 100 kHz
+        b.write32(LEDC0 + 0x14, 1 | (1 << 2)).unwrap(); // ch1 on timer1, sig out
+        b.write32(LEDC0 + 0x14 + 8, 0).unwrap(); // DUTY = 0
+        b.write32(LEDC0 + 0x100 + 4, 1).unwrap();
+        b.write32(LEDC0 + 0x400 + 0x40, 1 | (1 << 1) | (1 << 11) | (2 << 21)).unwrap();
+        b.write32(LEDC0 + 0x14 + 0xc, 1 << 31).unwrap(); // DUTY_START
+        b.ledc.groups[0].advance(2 * 3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 2 << 4, "first fade (scale 1) ended");
+        assert!(!b.ledc.groups[0].running());
+        // New scale 10 x2 steps, then the ETM task (systimer cmp0 -> task 30).
+        b.write32(LEDC0 + 0x400 + 0x40, 1 | (1 << 1) | (10 << 11) | (2 << 21)).unwrap();
+        wire(&mut b, 0, 77, 30);
+        b.write32(0x2039_9000 + 0x50, 1).unwrap();
+        b.periph.systimer.advance_cpu(80, 320_000_000, 0, [false; 2]);
+        b.etm_dispatch();
+        assert!(b.ledc.groups[0].running(), "scale-update task restarted generation");
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 0, "restarted from DUTY");
+        b.ledc.groups[0].advance(3200, 80_000_000, 320_000_000);
+        assert_eq!(b.read32(LEDC0 + 0x14 + 0x10).unwrap(), 10 << 4, "new scale applies live");
     }
 
     /// PDMA-AXI: a systimer compare runs the OUT_START task (333, soc_etm_source.h:739)

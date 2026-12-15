@@ -7,8 +7,11 @@
 //! wakeup/reject status and sets `PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ`
 //! (`pmu_ll_hp_set_sleep_enable`, hal/esp32h2/include/hal/pmu_ll.h:464-467;
 //! CNTL0 at PMU+0x120, SLEEP_REQ bit 31 WT, soc/esp32h2/register/soc/
-//! pmu_reg.h:2257-2267), then polls `PMU_HP_EXT.INT_RAW.wakeup` (PMU+0x15c
-//! PMU_SOC_WAKEUP_INT_RAW bit 31, pmu_reg.h:2517,2549). Entry here is
+//! pmu_reg.h:2257-2267), then polls `PMU_HP_EXT.INT_RAW.wakeup` (PMU+0x160
+//! PMU_SOC_WAKEUP_INT_RAW bit 31, pmu_reg.h:2585,2614-2617 — one register
+//! higher than the C6's +0x15c; modelling the C6 offset here made the poll
+//! read INT_ST (raw & ena, ena never written) and spin until the interrupt
+//! watchdog panicked the guest into a SW_CPU reboot loop). Entry here is
 //! synchronous at that write, as on S3; the HP_SLEEP power/clock tables the
 //! firmware programmed beforehand (PMU+0x68.., pmu_reg.h:837+) are register
 //! RAM and their analog sequencing is not simulated.
@@ -60,7 +63,7 @@ impl SocBus {
     fn wake(&mut self, cause: u32) {
         let deep = self.sleep_mode == SLEEP_DEEP;
         // PMU_SLP_WAKEUP_STATUS0 (+0x140) latches the cause; the HP
-        // SOC_WAKEUP raw bit (INT_RAW +0x15c bit 31) is what firmware polls.
+        // SOC_WAKEUP raw bit (INT_RAW +0x160 bit 31) is what firmware polls.
         self.periph.pmu.write(0x140, cause);
         self.periph.pmu.hp_int_raw |= 1 << 31;
         // SLEEP_REQ is write-only/self-clearing (CNTL0 bit 31 WT).
@@ -101,11 +104,15 @@ mod tests {
         assert_eq!(b.sleep_mode, SLEEP_LIGHT);
         tick(&mut b);
         assert_eq!(b.sleep_mode, SLEEP_LIGHT, "not before the alarm");
+        assert!(b.periph.timg.iter().all(|g| g.frozen), "TIMG clock-gated by the PMU sleep FSM while asleep (bus tick)");
         b.tick(4096); // > one 1067-cycle slow tick: crosses TAR0=100, latching the alarm
         assert_eq!(b.sleep_mode, 0);
+        b.tick(1);
+        assert!(b.periph.timg.iter().all(|g| !g.frozen), "TIMG clock restored on wake");
         assert!(!b.periph.lpsys.sw_reset && b.periph.lpsys.reset_cause == 1, "resume keeps the old cause");
         assert_eq!(b.read32(PMU + 0x140).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_CAUSE lp_timer");
-        assert_ne!(b.read32(PMU + 0x15c).unwrap() & (1 << 31), 0, "HP SOC_WAKEUP raw latches");
+        assert_ne!(b.read32(PMU + 0x160).unwrap() & (1 << 31), 0, "HP SOC_WAKEUP raw latches (INT_RAW +0x160 on H2)");
+        assert_eq!(b.read32(PMU + 0x164).unwrap() & (1 << 31), 0, "INT_ST is raw & ena (ena never written by the polling guest): the pre-fix +0x15c layout returned this at the poll address forever");
         assert_eq!(b.read32(PMU + 0x120).unwrap() & (1 << 31), 0, "SLEEP_REQ self-clears");
         assert_eq!(b.read32(PMU + 0x128).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_ENA kept");
     }

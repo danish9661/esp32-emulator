@@ -227,6 +227,9 @@ pub struct TimgS31 {
     pub wdt: Mwdt,
     /// T0's and T1's source ticks owed, in 1/`cpu_hz` of a tick (`advance_cpu`).
     frac: [u64; 2],
+    /// The watchdog's XTAL ticks owed, in the same units (`advance_cpu`):
+    /// CPU cycles convert to 40 MHz XTAL ticks with this remainder.
+    wdt_frac: u64,
 }
 
 impl TimgS31 {
@@ -239,6 +242,14 @@ impl TimgS31 {
     #[inline]
     pub fn counting(&self) -> bool {
         (self.timers.t[0].config | self.timers.t[1].config) >> 31 != 0
+    }
+
+    /// Whether the watchdog counts (`Mwdt::enabled`); `SocBus` keeps it for
+    /// its rounds beside `counting`, so a WDT-only guest is ticked too and
+    /// a disabled watchdog costs the rounds nothing.
+    #[inline]
+    pub fn wdt_counting(&self) -> bool {
+        self.wdt.enabled()
     }
 
     /// TIMG_T0_INT and TIMG_T1_INT, as INT_ST_TIMERS bits 0 and 1.
@@ -254,7 +265,7 @@ impl TimgS31 {
     /// TIMERGRPn_CTRL0. RST_EN resets the whole group, so T0 and T1 with the watchdog.
     pub fn clock_write(&mut self, value: u32) -> Result<(), Fault> {
         self.wdt.clock_write(value)?;
-        if value & 2 != 0 { self.timers = TimerGroup::new(); self.frac = [0; 2]; }
+        if value & 2 != 0 { self.timers = TimerGroup::new(); self.frac = [0; 2]; self.wdt_frac = 0; }
         Ok(())
     }
 
@@ -269,9 +280,21 @@ impl TimgS31 {
     }
 
     /// Advances T0 and T1 by `cycles` of the `cpu_hz` machine clock, each at the rate of its own
-    /// source. A timer whose TnCONFIG.EN is clear costs a test. True when an alarm fired.
+    /// source, and the watchdog by the XTAL ticks those cycles span (40 MHz:
+    /// mwdt_ll.h selects XTAL unconditionally on this chip, and
+    /// `Mwdt::advance_xtal` is the stage ladder). A timer whose TnCONFIG.EN
+    /// is clear costs a test, and a disabled watchdog is one `enabled` test.
+    /// True when an alarm or a watchdog stage fired.
     pub fn advance_cpu(&mut self, cycles: u64, cpu_hz: u64, rc_fast_hz: u64) -> bool {
         let mut fired = false;
+        if cpu_hz != 0 && self.wdt.enabled() {
+            let before = (self.wdt.irq(), self.wdt.reset.is_some());
+            let owed = u128::from(cycles) * 40_000_000 + u128::from(self.wdt_frac);
+            self.wdt_frac = (owed % u128::from(cpu_hz)) as u64;
+            let ticks = (owed / u128::from(cpu_hz)).min(u128::from(u64::MAX)) as u64;
+            if ticks != 0 { let _ = self.wdt.advance_xtal(ticks); }
+            fired |= before != (self.wdt.irq(), self.wdt.reset.is_some());
+        }
         for t in 0..2 {
             if self.timers.t[t].config >> 31 == 0 { continue; }
             let hz = self.source_hz(t, rc_fast_hz);
@@ -283,6 +306,15 @@ impl TimgS31 {
             self.timers.t[t].step(ticks, (1 << 54) - 1, || { *raw |= 1 << t; fired = true; });
         }
         fired
+    }
+
+    /// Machine cycles until the watchdog's current stage boundary, rounded
+    /// up: the inverse of the XTAL conversion in `advance_cpu`.
+    pub fn cycles_until_wdt_stage(&self, cpu_hz: u64) -> Option<u64> {
+        let ticks = self.wdt.xtal_ticks_until_stage()?;
+        if cpu_hz == 0 { return None; }
+        let need = (u128::from(ticks) * u128::from(cpu_hz)).saturating_sub(u128::from(self.wdt_frac));
+        Some(need.div_ceil(40_000_000).min(u128::from(u64::MAX)) as u64)
     }
 
     /// Machine cycles until the earlier armed alarm of T0 and T1, rounded up so that it is never
@@ -516,9 +548,8 @@ impl Device for TwaiS31 {
 /// (it needs the pads and both timer groups); a reset here is completed by the bus
 /// draining the sources' fire counters, as on C6. Still unmounted (decode to `None`
 /// in the shared S31 layout, warn once per channel; see `S31Bus::etm_dispatch`):
-/// LEDC overflow/compare events and RES_UPDATE/DUTY_SCALE/CAP/SIG_OUT_DIS/OVF_CNT_RST/
-/// GAMMA tasks, MCPWM STOP/timer-compare events and GEN_STOP/TZ/capture/timer-A/B-up
-/// tasks, PDMA FIFO events and LP_PDMA_AHB/DMA2D/REGDMA ids, ADC threshold/start events.
+/// PDMA FIFO events and LP_PDMA_AHB/DMA2D/REGDMA ids, and the SARADC threshold
+/// events (CHANNEL encoding `need_des` in adc_reg.h — see `SarAdcS31`).
 pub struct EtmS31 {
     pub etm: esp_periph::Etm,
     pub clock: u32,
@@ -959,6 +990,30 @@ mod tests {
         g.clock_write(0x1b3).unwrap();
         assert_eq!((g.timers.t[1].config, g.timers.int_ena), (0x6000_2000, 0));
         assert_eq!(g.cycles_until_alarm(320_000_000, 17_500_000), None);
+    }
+
+    /// The watchdog counts XTAL ticks from `advance_cpu`'s CPU cycles (the
+    /// SoC tick path): stage0 (interrupt) at its 3-tick hold, stage1 (system
+    /// reset) 2 ticks later if unfed, with the deadline exact in cycles.
+    #[test]
+    fn timg_watchdog_advances_with_cpu_cycles() {
+        const CPU: u64 = 320_000_000; // 8 machine cycles per XTAL tick
+        let mut g = TimgS31::default();
+        assert!(!g.wdt_counting(), "WDT_EN clear at reset");
+        g.write_wdt_half(0x50, 3).unwrap(); // stage0 hold: 3 prescaled ticks
+        g.write_wdt_half(0x54, 2).unwrap(); // stage1 hold: 2 more
+        g.write_wdt_half(0x48, (1 << 31) | (1 << 29) | (3 << 27) | (1 << 22)).unwrap(); // EN, STG0 int, STG1 sys-reset, UPDATE
+        g.write_wdt_half(0x70, 4).unwrap(); // INT_ENA WDT
+        assert!(g.wdt_counting());
+        assert_eq!(g.cycles_until_wdt_stage(CPU), Some(24), "3 XTAL ticks at 8 cycles each");
+        assert!(!g.advance_cpu(23, CPU, 0)); assert!(!g.wdt.irq());
+        assert!(g.advance_cpu(1, CPU, 0), "stage0 fires on the 24th cycle"); assert!(g.wdt.irq());
+        assert_eq!(g.cycles_until_wdt_stage(CPU), Some(16));
+        assert!(!g.advance_cpu(15, CPU, 0)); assert_eq!(g.wdt.reset, None);
+        assert!(g.advance_cpu(1, CPU, 0), "stage1 fires unfed");
+        assert_eq!(g.wdt.reset, Some(crate::mwdt::Reset::System));
+        assert!(!g.wdt_counting(), "a fired reset stops the ladder");
+        assert_eq!(g.cycles_until_wdt_stage(CPU), None);
     }
 
     /// Each timer reads its own Tn_SRC_SEL and Tn_CLK_EN, as IDF's gptimer sets them one timer at a

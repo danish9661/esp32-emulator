@@ -83,6 +83,12 @@ pub enum EtmEvent {
     AdcDone(u8),
     /// SARADC start (S31 only): a TRIGGER_START write for the unit.
     AdcStart(u8),
+    /// SARADC DIGI monitor threshold crossings (C6/H2/C5): monitor n's
+    /// monitored-channel conversion is above its HIGH threshold / below its
+    /// LOW threshold. S31 keeps these undecoded (CHANNEL is `need_des` and
+    /// its adc_ll.h has no monitor programming — see the S31 decode arm).
+    AdcAboveThresh(u8),
+    AdcBelowThresh(u8),
     /// C5 analog-comparator zero-detector crosses (GPIO_EVT_ZERO_DET_POS0/NEG0, comparator 0).
     AnaCmprPos(u8),
     AnaCmprNeg(u8),
@@ -109,10 +115,16 @@ pub enum EtmTask {
     /// MCPWM capture software-trigger task (S31 only): set CAPn_SW in CAP_CHn_CFG.
     McpwmCap { group: u8, channel: u8 },
     /// MCPWM timer timestamp update task (S31 only): latch TIMERn_CFG2/3 shadow
-    /// A (cmp 0) or B (cmp 1) into the active register. GEN_STOP stays
-    /// undecoded: mcpwm_reg.h has no GEN_STOP control bit (TASK_EN only) and
-    /// no ll gen-stop function, so there is no register state to latch.
+    /// A (cmp 0) or B (cmp 1) into the active register.
     McpwmTimerUp { group: u8, timer: u8, cmp: u8 },
+    /// MCPWM all-generators stop task: all timers stop counting and the PWM
+    /// signals output by all operators remain unchanged (C6 TRM Table 36.3-8;
+    /// S31 TRM Table 31.3-8, same wording). There is no GEN_STOP control bit
+    /// in mcpwm_reg.h (TASK_EN bit 6 `TASK_GEN_STOP_EN` is the receive
+    /// enable only), so the stop is dispatch-side state in the MCPWM model:
+    /// its tick freezes (counter/output snapshot unchanged) until a guest
+    /// TIMERn_CFG1 start write restarts a timer.
+    McpwmGenStop { group: u8 },
     /// APB SAR ADC sample trigger (the shared model has one controller word; the unit is
     /// carried for the register write only).
     AdcSample(u8),
@@ -134,10 +146,16 @@ pub enum EtmTask {
     /// LEDC overflow-counter reset (S31 only): set CHn_CONF0.OVF_CNT_RESET (WT).
     LedcOvfCntRst { group: u8, channel: u8 },
     /// LEDC gamma tasks (S31 only): restart a running fade from range 0, pause
-    /// it (GAMMA_PAUSE WT), or resume it (GAMMA_RESUME WT). DUTY_SCALE_UPDATE
-    /// stays undecoded: there is no scale shadow/bit to latch (TASK_EN only,
-    /// gamma ranges are read directly by the S31 model).
+    /// it (GAMMA_PAUSE WT), or resume it (GAMMA_RESUME WT).
     LedcGammaRestart { group: u8, channel: u8 },
+    /// LEDC duty-scale update (S31 only): restart generation of the fading
+    /// PWM from the DUTY value using the currently programmed gamma ranges
+    /// (S31 TRM §30.5: "restarts generation of fading PWM signals according
+    /// to the newly configured LEDC_CHn_GAMMA_SCALE field" — the SCALE bits
+    /// [20:11] of the GAMMA_RAM range words, which the S31 model reads live;
+    /// there is no scale shadow register or latch bit, EVT_TASK_EN0 bits
+    /// 31:24 are the receive enables only).
+    LedcDutyScaleUp { group: u8, channel: u8 },
     LedcGammaPause { group: u8, channel: u8 },
     LedcGammaResume { group: u8, channel: u8 },
     /// PDMA channel LINK starts (S31 only): the AXI (3ch) and AHB (5ch) engines are
@@ -191,6 +209,12 @@ impl Etm {
                     // hal/esp32c6/include/hal/timer_ll.h TIMER_LL_ETM_EVENT_TABLE [2][1]).
                     48 => Some(EtmEvent::GptimerAlarm { group: 0, timer: 0 }),
                     49 => Some(EtmEvent::GptimerAlarm { group: 1, timer: 0 }),
+                    // ADC_EVT_EQ_ABOVE_THRESH{0,1} / EQ_BELOW_THRESH{0,1}
+                    // (soc_etm_source.h:96-99; C6 TRM §39.4.1).
+                    89 => Some(EtmEvent::AdcAboveThresh(0)),
+                    90 => Some(EtmEvent::AdcAboveThresh(1)),
+                    91 => Some(EtmEvent::AdcBelowThresh(0)),
+                    92 => Some(EtmEvent::AdcBelowThresh(1)),
                     50..=52 => Some(EtmEvent::SystimerCmp((id - 50) as u8)),
                     // MCPWM_EVT_TIMER{t}_TEZ/TEP, MCPWM_EVT_OP{o}_TE{A,B} (one group).
                     61..=63 => Some(EtmEvent::McpwmTez { group: 0, timer: (id - 61) as u8 }),
@@ -209,6 +233,12 @@ impl Etm {
                     // undecoded: the shared up-counting MCPWM model has no stop counter.
                     47..=50 => Some(EtmEvent::GptimerAlarm { group: ((id - 47) / 2) as u8, timer: ((id - 47) % 2) as u8 }),
                     51..=53 => Some(EtmEvent::SystimerCmp((id - 51) as u8)),
+                    // ADC_EVT_EQ_ABOVE_THRESH{0,1} / EQ_BELOW_THRESH{0,1}
+                    // (soc_etm_source.h:99-102).
+                    91 => Some(EtmEvent::AdcAboveThresh(0)),
+                    92 => Some(EtmEvent::AdcAboveThresh(1)),
+                    93 => Some(EtmEvent::AdcBelowThresh(0)),
+                    94 => Some(EtmEvent::AdcBelowThresh(1)),
                     57..=59 => Some(EtmEvent::McpwmTez { group: 0, timer: (id - 57) as u8 }),
                     60..=62 => Some(EtmEvent::McpwmTep { group: 0, timer: (id - 60) as u8 }),
                     63..=65 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 63) as u8, cmp: 0 }),
@@ -249,10 +279,14 @@ impl Etm {
                     69..=72 => Some(EtmEvent::LedcTimerCmp { group: 1, timer: (id - 69) as u8 }),
                     // ADC_EVT_ADC{1,2}_START at 252/253 and ADC{1,2}_DONE at
                     // 254/255 (soc_etm_source.h:260-263). The EQ_ABOVE/BELOW_THRESH
-                    // events (248..251) stay unmodelled (wave-2 BLOCKED): adc_reg.h
+                    // events (248..251) stay unmodelled on S31 (wave-2 BLOCKED,
+                    // re-checked 2026-12-15 against IDF master adc_reg.h:363-376 /
+                    // adc_struct.h:345-356 and esp_hal_ana_conv esp32s31 adc_ll.h):
                     // THRES0/1 CHANNEL is documented only as "need_des" and the
                     // esp32s31 adc_ll.h has no threshold-monitor programming, so
-                    // the channel-match semantics are unsourced at this revision.
+                    // the channel-match semantics are unsourced on this chip
+                    // (C5/C6/H2 source `(unit << 3) | channel` in their adc_ll.h
+                    // and decode above).
                     252 => Some(EtmEvent::AdcStart(0)),
                     253 => Some(EtmEvent::AdcStart(1)),
                     254 => Some(EtmEvent::AdcDone(0)),
@@ -264,17 +298,22 @@ impl Etm {
                     // TEB 18..20 (soc_etm_source.h:88-247; MCPWM0 TEZ :91, OP0_TEA :103).
                     // STOP and timer TEA/TEB are counted by the S31 wrapper
                     // (counters.rs: one-shot mode transition, active CFG2/3 timestamps).
-                    // PDMA_AHB events (soc_etm_source.h:288-324) and PDMA_AXI events
-                    // (:351-369): DONE/SUC_EOF/EOF/TOTAL_EOF per channel; FIFO_EMPTY/
+                    // PDMA_AHB events (soc_etm_source.h:288-332) and PDMA_AXI events
+                    // (:351-374): DONE/SUC_EOF/EOF/TOTAL_EOF per channel; FIFO_EMPTY/
                     // FULL events (AHB IN 290..299, OUT 315..324; AXI IN 349..354,
-                    // OUT 364..369) stay unmodelled (wave-2 item 3, BLOCKED): the
-                    // shared GDMA model moves bytes synchronously per descriptor
-                    // (gdma/receive.rs, gdma/transmit.rs) with no FIFO occupancy
-                    // between peripheral and memory, and its FIFO_STATUS reads are
-                    // synthetic (IN always empty, CNT 0; OUT empty unless running,
-                    // gdma.rs INFIFO/OUTFIFO_STATUS) — there is no level source to
-                    // counter without inventing occupancy semantics. LP_PDMA_AHB
-                    // and DMA2D blocks likewise stay unmodelled.
+                    // OUT 364..369) stay unmodelled (wave-2 item 3, BLOCKED,
+                    // re-checked 2026-12-15): S31 TRM §3.5 defines them as edges
+                    // ("RX/TX FIFO changed from non-empty to empty / non-full to
+                    // full") and the FIFO_STATUS registers carry FULL/EMPTY/CNT
+                    // levels (ahb_dma_reg.h IN FIFO_STATUS), but the shared GDMA
+                    // model moves bytes synchronously per descriptor
+                    // (gdma/receive.rs, gdma/transmit.rs) with no FIFO staging
+                    // between peripheral and memory — its FIFO_STATUS reads are
+                    // synthetic (IN always empty, CNT 0, FULL 0; OUT empty iff
+                    // not running-with-descriptor, gdma.rs:74,83 and
+                    // gdma/ahb.rs:170-176) — so there is no occupancy state whose
+                    // edges could be counted without inventing FIFO drain timing.
+                    // LP_PDMA_AHB and DMA2D blocks likewise stay unmodelled.
                     280..=284 => Some(EtmEvent::AhbInDone((id - 280) as u8)),
                     285..=289 => Some(EtmEvent::AhbInSucEof((id - 285) as u8)),
                     300..=304 => Some(EtmEvent::AhbOutDone((id - 300) as u8)),
@@ -329,6 +368,8 @@ impl Etm {
                     // (109 + t), TIMER{t}_PERIOD_UP (112 + t).
                     102..=104 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 102) as u8, cmp: 0 }),
                     105..=107 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 105) as u8, cmp: 1 }),
+                    // MCPWM_TASK_GEN_STOP (soc_etm_source.h:280; TASK_EN bit 6).
+                    108 => Some(EtmTask::McpwmGenStop { group: 0 }),
                     109..=111 => Some(EtmTask::McpwmSync { group: 0, timer: (id - 109) as u8 }),
                     112..=114 => Some(EtmTask::McpwmPeriodUp { group: 0, timer: (id - 112) as u8 }),
                     // ADC_TASK_{SAMPLE0,SAMPLE1,START0,STOP0} (124..127).
@@ -358,9 +399,11 @@ impl Etm {
                         })
                     }
                     // MCPWM0_TASK_CMPR{o}_{A,B}_UP (101 + o / 104 + o), TIMER{t}_SYN
-                    // (108 + t), TIMER{t}_PERIOD_UP (111 + t); GEN_STOP (107) unmodelled.
+                    // (108 + t), TIMER{t}_PERIOD_UP (111 + t); GEN_STOP (107,
+                    // soc_etm_source.h:259; TASK_EN bit 6).
                     101..=103 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 101) as u8, cmp: 0 }),
                     104..=106 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 104) as u8, cmp: 1 }),
+                    107 => Some(EtmTask::McpwmGenStop { group: 0 }),
                     108..=110 => Some(EtmTask::McpwmSync { group: 0, timer: (id - 108) as u8 }),
                     111..=113 => Some(EtmTask::McpwmPeriodUp { group: 0, timer: (id - 111) as u8 }),
                     // ADC_TASK_{SAMPLE0,SAMPLE1,START0,STOP0} (123..126).
@@ -391,6 +434,9 @@ impl Etm {
                     // TIMER{t}_SYN (120 + 22*g), TIMER{t}_PERIOD_UP (123 + 22*g).
                     113..=115 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 113) as u8, cmp: 0 }),
                     116..=118 => Some(EtmTask::McpwmCmprUp { group: 0, oper: (id - 116) as u8, cmp: 1 }),
+                    // MCPWM{g}_TASK_GEN_STOP (119 / 141, soc_etm_source.h:363/385).
+                    119 => Some(EtmTask::McpwmGenStop { group: 0 }),
+                    141 => Some(EtmTask::McpwmGenStop { group: 1 }),
                     120..=122 => Some(EtmTask::McpwmSync { group: 0, timer: (id - 120) as u8 }),
                     123..=125 => Some(EtmTask::McpwmPeriodUp { group: 0, timer: (id - 123) as u8 }),
                     135..=137 => Some(EtmTask::McpwmCmprUp { group: 1, oper: (id - 135) as u8, cmp: 0 }),
@@ -420,9 +466,9 @@ impl Etm {
                     // TIMER_RST 57..60 (:463), RESUME 61..64, PAUSE 65..68,
                     // GAMMA_RESTART 69..76, GAMMA_PAUSE 77..84, GAMMA_RESUME 85..92
                     // (g0, g1 at +68; soc_etm_source.h:431-566). DUTY_SCALE_UPDATE
-                    // (29..36 / 97..104) stays unmodelled: no scale shadow register
-                    // or control bit exists to latch (TASK_EN only).
+                    // (29..36 / 97..104) restarts fading with the live GAMMA_RAM scale.
                     25..=28 => Some(EtmTask::LedcTimerResUpdate { group: 0, timer: (id - 25) as u8 }),
+                    29..=36 => Some(EtmTask::LedcDutyScaleUp { group: 0, channel: (id - 29) as u8 }),
                     37..=40 => Some(EtmTask::LedcTimerCap { group: 0, timer: (id - 37) as u8 }),
                     41..=48 => Some(EtmTask::LedcSigOutDis { group: 0, channel: (id - 41) as u8 }),
                     49..=56 => Some(EtmTask::LedcOvfCntRst { group: 0, channel: (id - 49) as u8 }),
@@ -433,6 +479,7 @@ impl Etm {
                     77..=84 => Some(EtmTask::LedcGammaPause { group: 0, channel: (id - 77) as u8 }),
                     85..=92 => Some(EtmTask::LedcGammaResume { group: 0, channel: (id - 85) as u8 }),
                     93..=96 => Some(EtmTask::LedcTimerResUpdate { group: 1, timer: (id - 93) as u8 }),
+                    97..=104 => Some(EtmTask::LedcDutyScaleUp { group: 1, channel: (id - 97) as u8 }),
                     105..=108 => Some(EtmTask::LedcTimerCap { group: 1, timer: (id - 105) as u8 }),
                     109..=116 => Some(EtmTask::LedcSigOutDis { group: 1, channel: (id - 109) as u8 }),
                     117..=124 => Some(EtmTask::LedcOvfCntRst { group: 1, channel: (id - 117) as u8 }),
@@ -456,8 +503,8 @@ impl Etm {
                     295 => Some(EtmTask::AdcStop(0)),
                     296 => Some(EtmTask::AdcStop(1)),
                     // MCPWM{g} task blocks of 28 ids from 181: CMPR_A_UP 0..2, CMPR_B_UP
-                    // 3..5, GEN_STOP 6 (unmodelled: no GEN_STOP control bit in
-                    // mcpwm_reg.h, TASK_GEN_STOP_EN only), TIMER_SYN 7..9,
+                    // 3..5, GEN_STOP 6 (soc_etm_source.h:593 per group; TASK_EN
+                    // bit 6 enable only — dispatch-side stop, see EtmTask), TIMER_SYN 7..9,
                     // TIMER_PERIOD_UP 10..12, TZ_OST 13..15, CLR_OST 16..18, CAP 19..21,
                     // TIMER_A_UP 22..24, TIMER_B_UP 25..27
                     // (soc_etm_source.h:587-761; CMPR0_A_UP :587, GEN_STOP :593).
@@ -467,6 +514,7 @@ impl Etm {
                         match k {
                             0..=2 => Some(EtmTask::McpwmCmprUp { group, oper: k, cmp: 0 }),
                             3..=5 => Some(EtmTask::McpwmCmprUp { group, oper: k - 3, cmp: 1 }),
+                            6 => Some(EtmTask::McpwmGenStop { group }),
                             7..=9 => Some(EtmTask::McpwmSync { group, timer: k - 7 }),
                             10..=12 => Some(EtmTask::McpwmPeriodUp { group, timer: k - 10 }),
                             13..=15 => Some(EtmTask::McpwmTzOst { group, oper: k - 13 }),
@@ -667,6 +715,12 @@ mod tests {
         assert_eq!(c6.decode_event(53), None);
         assert_eq!(c6.decode_task(88), Some(EtmTask::GptimerStart { group: 0, timer: 0 }));
         assert_eq!(c6.decode_task(97), Some(EtmTask::GptimerCapture { group: 1, timer: 0 }));
+        assert_eq!(c6.decode_task(108), Some(EtmTask::McpwmGenStop { group: 0 }), "C6 GEN_STOP (soc_etm_source.h:280)");
+        assert_eq!(c6.decode_event(89), Some(EtmEvent::AdcAboveThresh(0)), "C6 EQ_ABOVE_THRESH0 (:96)");
+        assert_eq!(c6.decode_event(90), Some(EtmEvent::AdcAboveThresh(1)));
+        assert_eq!(c6.decode_event(91), Some(EtmEvent::AdcBelowThresh(0)));
+        assert_eq!(c6.decode_event(92), Some(EtmEvent::AdcBelowThresh(1)));
+        assert_eq!(c6.decode_event(88), None, "CONV_CMPLT stays undecoded: no ADC done counter on C6");
         assert_eq!(c6.decode_task(159), Some(EtmTask::GdmaInStart(0)));
         assert_eq!(c6.decode_task(124), Some(EtmTask::AdcSample(0)));
         let p4 = Etm::new(EtmLayout::P4);
@@ -678,6 +732,8 @@ mod tests {
         assert_eq!(p4.decode_event(25), None);
         assert_eq!(p4.decode_event(63), Some(EtmEvent::McpwmTez { group: 0, timer: 0 }));
         assert_eq!(p4.decode_event(99), Some(EtmEvent::McpwmTez { group: 1, timer: 0 }));
+        assert_eq!(p4.decode_task(119), Some(EtmTask::McpwmGenStop { group: 0 }), "P4 GEN_STOP g0 (soc_etm_source.h:363)");
+        assert_eq!(p4.decode_task(141), Some(EtmTask::McpwmGenStop { group: 1 }), "P4 GEN_STOP g1 (:385)");
     }
 
     #[test]
@@ -707,11 +763,13 @@ mod tests {
         assert_eq!(e.decode_task(91), Some(EtmTask::GptimerStart { group: 1, timer: 0 }));
         assert_eq!(e.decode_task(100), Some(EtmTask::GptimerCapture { group: 1, timer: 1 }));
         assert_eq!(e.decode_task(101), Some(EtmTask::McpwmCmprUp { group: 0, oper: 0, cmp: 0 }));
-        assert_eq!(e.decode_task(107), None, "MCPWM GEN_STOP stays unmodelled");
+        assert_eq!(e.decode_task(107), Some(EtmTask::McpwmGenStop { group: 0 }), "MCPWM GEN_STOP (soc_etm_source.h:259)");
         assert_eq!(e.decode_task(108), Some(EtmTask::McpwmSync { group: 0, timer: 0 }));
         assert_eq!(e.decode_task(111), Some(EtmTask::McpwmPeriodUp { group: 0, timer: 0 }));
         assert_eq!(e.decode_task(123), Some(EtmTask::AdcSample(0)));
         assert_eq!(e.decode_task(125), Some(EtmTask::AdcStart(0)));
+        assert_eq!(e.decode_event(91), Some(EtmEvent::AdcAboveThresh(0)), "C5 EQ_ABOVE_THRESH0 (:99)");
+        assert_eq!(e.decode_event(94), Some(EtmEvent::AdcBelowThresh(1)), "C5 EQ_BELOW_THRESH1 (:102)");
         assert_eq!(e.decode_task(143), Some(EtmTask::GdmaInStart(0)));
         assert_eq!(e.decode_task(146), Some(EtmTask::GdmaOutStart(0)));
         // Status words + DATE (soc_etm_reg.h: EVT_ST0 +0x1a8, TASK_ST0 +0x1d0, DATE +0x1fc
@@ -759,7 +817,8 @@ mod tests {
         assert_eq!(e.decode_task(191), Some(EtmTask::McpwmPeriodUp { group: 0, timer: 0 }));
         assert_eq!(e.decode_task(265), Some(EtmTask::McpwmCmprUp { group: 3, oper: 0, cmp: 0 }));
         assert_eq!(e.decode_task(272), Some(EtmTask::McpwmSync { group: 3, timer: 0 }));
-        assert_eq!(e.decode_task(187), None, "MCPWM GEN_STOP task is unmodelled: no control bit");
+        assert_eq!(e.decode_task(187), Some(EtmTask::McpwmGenStop { group: 0 }), "MCPWM GEN_STOP (soc_etm_source.h:593)");
+        assert_eq!(e.decode_task(243), Some(EtmTask::McpwmGenStop { group: 2 }));
         assert_eq!(e.decode_task(194), Some(EtmTask::McpwmTzOst { group: 0, oper: 0 }));
         assert_eq!(e.decode_task(197), Some(EtmTask::McpwmClrOst { group: 0, oper: 0 }));
         assert_eq!(e.decode_task(200), Some(EtmTask::McpwmCap { group: 0, channel: 0 }));
@@ -779,7 +838,8 @@ mod tests {
         assert_eq!(e.decode_task(66), Some(EtmTask::LedcTimerPause { group: 0, timer: 1 }));
         assert_eq!(e.decode_task(133), Some(EtmTask::LedcTimerPause { group: 1, timer: 0 }));
         assert_eq!(e.decode_task(25), Some(EtmTask::LedcTimerResUpdate { group: 0, timer: 0 }));
-        assert_eq!(e.decode_task(29), None, "LEDC DUTY_SCALE_UPDATE has no latch bit/register");
+        assert_eq!(e.decode_task(29), Some(EtmTask::LedcDutyScaleUp { group: 0, channel: 0 }), "LEDC DUTY_SCALE_UPDATE (soc_etm_source.h:435)");
+        assert_eq!(e.decode_task(97), Some(EtmTask::LedcDutyScaleUp { group: 1, channel: 0 }));
         assert_eq!(e.decode_task(37), Some(EtmTask::LedcTimerCap { group: 0, timer: 0 }));
         assert_eq!(e.decode_task(41), Some(EtmTask::LedcSigOutDis { group: 0, channel: 0 }));
         assert_eq!(e.decode_task(49), Some(EtmTask::LedcOvfCntRst { group: 0, channel: 0 }));

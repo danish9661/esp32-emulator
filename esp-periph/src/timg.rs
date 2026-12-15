@@ -21,6 +21,18 @@ pub struct TimerGroup {
     /// system), so the polling SoC can pick the matching reset cause. 0 while none fired.
     pub wdt_reset_action: u32,
     wdt_int_bit: u32, wdt_cfg0: u32, wdt_cfg1: u32, wdt_hold: [u32; 4], wdt_wkey: u32,
+    /// RTC calibration rates for RTCCALICFG1's value (XTAL cycles counted over the
+    /// programmed number of slow-clock cycles): the shared defaults are the classic
+    /// ESP32's (lib.rs XTAL_HZ/RTC_SLOW_HZ); chips with a different XTAL or RC_SLOW
+    /// nominal (the H2: 32 MHz XTAL, 136 kHz RC_SLOW, clk_tree_defs.h) set their own
+    /// at construction — a wrong pair here skews the guest's `rtc_clk_cal` period
+    /// and every slow-clock timeout derived from it (sleep wake targets included).
+    pub cali_xtal_hz: u64,
+    pub cali_rtc_slow_hz: u64,
+    /// Clock-gated (the PMU's HP_SLEEP state gates this block's APB clock on
+    /// silicon): timers and the watchdog ladder do not advance. The SoC sets it
+    /// for the duration of a modelled sleep; cleared on wake.
+    pub frozen: bool,
     /// Cached `(timers mask | wdt bit)` for `irq_sources`, computed once at
     /// construction (both inputs are constructor-fixed): the dispatcher's
     /// before/after source compare reaches here every tick.
@@ -152,7 +164,7 @@ impl TimerGroup {
         TimerGroup { ram: RegRam::new(), timers_per_group: timers, t: [t; 2], int_raw: 0, int_ena: 0, wdt_reset: false, wdt_reset_action: 0,
                      wdt_int_bit: wdt_bit, irq_mask: ((1 << timers) - 1) | (1 << wdt_bit), wdt_cfg0: 0x4c000, wdt_cfg1: 1 << 16,
                      wdt_hold: [26_000_000, 134_217_727, 1_048_575, 1_048_575], wdt_wkey: 0,
-                     wdt_stage: 0, wdt_elapsed: 0, wdt_frac: 0 }
+                     wdt_stage: 0, wdt_elapsed: 0, wdt_frac: 0, cali_xtal_hz: XTAL_HZ, cali_rtc_slow_hz: RTC_SLOW_HZ, frozen: false }
     }
     fn wdt_counter_reset(&mut self) { self.wdt_stage = 0; self.wdt_elapsed = 0; self.wdt_frac = 0; }
     /// WDTFEED: restart the stage ladder (the raw bits stay until INT_CLR, as the handler's
@@ -206,12 +218,13 @@ impl TimerGroup {
     /// APB ticks to the current stage boundary, for `next_deadline` and the classic adapter.
     #[inline(always)]
     pub fn wdt_deadline(&self) -> Option<u64> {
-        if self.wdt_cfg0 >> 31 == 0 || self.wdt_reset || self.wdt_stage >= 4 { return None; }
+        if self.frozen || self.wdt_cfg0 >> 31 == 0 || self.wdt_reset || self.wdt_stage >= 4 { return None; }
         let remain = (self.wdt_hold[self.wdt_stage] as u64).saturating_sub(self.wdt_elapsed);
         Some(remain.saturating_mul(self.wdt_prescale()).saturating_sub(self.wdt_frac))
     }
     #[inline(always)]
     pub fn tick(&mut self, apb_ticks: u64) {
+        if self.frozen { return; }
         // Const-indexed steps (the dynamic range/slice forms de-inlined this
         // into per-tick outlined calls in the dispatcher): 1-timer groups skip T1.
         let int_raw = &mut self.int_raw;
@@ -232,7 +245,7 @@ impl TimerGroup {
         }
         match off {
             0x68 => (self.ram.read(off) & !(1 << 15)) | (1 << 15),                       // RTCCALICFG: always RDY
-            0x6c => { let n = (self.ram.read(0x68) >> 16) & 0x7fff; ((n as u64 * XTAL_HZ / RTC_SLOW_HZ) as u32) << 7 }   // RTCCALICFG1 value
+            0x6c => { let n = (self.ram.read(0x68) >> 16) & 0x7fff; ((n as u64 * self.cali_xtal_hz / self.cali_rtc_slow_hz.max(1)) as u32) << 7 }   // RTCCALICFG1 value
             0x48 => self.wdt_cfg0, 0x4c => self.wdt_cfg1,
             0x50 | 0x54 | 0x58 | 0x5c => self.wdt_hold[((off - 0x50) / 4) as usize], 0x64 => self.wdt_wkey,
             0x70 => self.int_ena, 0x74 => self.int_raw, 0x78 => self.int_raw & self.int_ena,
@@ -273,6 +286,7 @@ impl Device for TimerGroup {
     fn has_deadline(&self) -> bool { true }
     #[inline(always)]
     fn next_deadline(&self) -> Option<u64> {
+        if self.frozen { return None; }
         let mut best: Option<u64> = None;
         for (i, t) in self.t.iter().enumerate() {
             if i >= self.timers_per_group as usize { break; }
@@ -288,6 +302,7 @@ impl Device for TimerGroup {
 #[cfg(test)]
 mod prescaler_tests {
     use super::Timer;
+    use super::{TimerGroup, RTC_SLOW_HZ, XTAL_HZ};
 
     /// `Timer::step` as it was before the sub-divisor early return: it always divides.
     fn reference(t: &mut Timer, apb_ticks: u64, width_mask: u64, alarms: &mut u32) {
@@ -358,5 +373,39 @@ mod prescaler_tests {
             reference(&mut b, ticks, mask, &mut want);
             assert_eq!(state(&a, got), state(&b, want), "case={i}");
         }
+    }
+
+    /// RTCCALICFG1's value is the XTAL cycles counted over the programmed number
+    /// of slow-clock cycles (MAX at RTCCALICFG bits 22:16, value at bits 22:7):
+    /// the shared classic pair by default, the chip's own pair when set (the H2:
+    /// 32 MHz / 136 kHz — with the classic pair its `rtc_clk_cal` period is off by
+    /// ~12% and a 500 ms sleep target lands at ~440 ms of slow-clock time).
+    #[test]
+    fn rtccali_value_uses_the_instance_rates() {
+        let mut g = TimerGroup::new();
+        g.write(0x68, 10 << 16); // CALI_MAX = 10 slow cycles
+        assert_eq!(g.read(0x6c), (((10u64 * XTAL_HZ / RTC_SLOW_HZ) as u32) << 7), "shared classic defaults");
+        g.cali_xtal_hz = 32_000_000;
+        g.cali_rtc_slow_hz = 136_000;
+        assert_eq!(g.read(0x6c), (((10u64 * 32_000_000 / 136_000) as u32) << 7), "H2 silicon pair");
+    }
+
+    /// A frozen group (PMU-gated clock) neither counts its timers nor advances
+    /// the watchdog ladder, and reports no deadline.
+    #[test]
+    fn frozen_group_does_not_tick() {
+        use crate::Device as _;
+        let mut g = TimerGroup::new();
+        g.write(0x10, 5); // T0 alarm
+        g.write(0x00, (1 << 31) | (1 << 30) | (1 << 10) | (10 << 13)); // T0 enable + increase + alarm_en, divider 10
+        assert_eq!(g.next_deadline(), Some(50));
+        g.frozen = true;
+        assert_eq!(g.next_deadline(), None);
+        g.tick(100);
+        assert_eq!(g.t[0].count, 0, "timer did not count while frozen");
+        assert_eq!(g.int_raw & 1, 0, "no alarm fired while frozen");
+        g.frozen = false;
+        g.tick(100);
+        assert_ne!(g.int_raw & 1, 0, "alarm fires again after thaw");
     }
 }

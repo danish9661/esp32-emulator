@@ -80,6 +80,33 @@
 //! reg_base.h (25 lines) still defines no BT/BLE window, and raw bt_ll.h /
 //! ble_ll.h / bt_reg.h / ble_reg.h at the hal/soc paths all 404.
 //!
+//! Rechecked 2026-12-15, still blocked, no new source (fresh sparse
+//! fetches this date): IDF master has moved to
+//! `5b795ce66ff460733a2b44a0c0dae1172a8222a3` (2026-12-14) and
+//! release/v6.1 reads `f055aa2808c74600d73215977dc53365f2b4010d`
+//! (2026-12-09); at both revs soc/esp32s31/register/soc still lists 201
+//! files with no BT/BLE header (`bt`/`ble`/`mac` name hits are only
+//! bitscrambler/emac/gmac/hmac), hal/esp32s31/include/hal still lists the
+//! same 15 files (no `bt_ll`/`ble_ll`), soc/esp32s31/include/modem still
+//! holds the same 8 files and reg_base.h (25 lines) still defines only
+//! FE/Wi-Fi/modem-timer/syscon/lpcon windows — `SOC_BT_SUPPORTED` (:143 in
+//! master), `SOC_BLE_SUPPORTED` (:671) and `SOC_ESP_NIMBLE_CONTROLLER`
+//! (:675) are capability bits, not a register map. The BTDM closed library
+//! is still a headerless gitlink submodule
+//! (`components/bt/controller/lib_esp32s31/esp32s31-bt-lib`, rev
+//! `4498e1bb6f717bca4a40c4c4b095813c13886c04` at release/v6.1, moved from
+//! the pin's `7f20740d...`); `bt.c` still ends in
+//! `hci_transport_init(HCI_TRANSPORT_VHCI)` into that binary. The S31 TRM
+//! re-fetched 2026-12-15 is bit-identical to the audits above (sha256
+//! 87cc211d102691e054ceb091b06d437e4d09b913b83761402992deafcaf016a9; latest
+//! listed rev is still v0.2, 2026-11-18): no Bluetooth/BLE/Wi-Fi/802.15.4
+//! chapter, `bluetooth` only on the trademark line. The sibling sbc-emu
+//! S31 implementation (HEAD 932065b) has no BT model to cite-diff either:
+//! no `ble.rs` file, `bluetooth|vhci` score 0 hits across its esp32s31
+//! sources, and its `modem_lpcon.rs` models only clock/wakeup enables.
+//! Both halves of the missing surface (register map and guest transport
+//! contract) remain unsourced, so no VHCI mailbox is invented here.
+//!
 //! Nor is the S31 guest transport the C6's NimBLE shape to copy. S31's
 //! `components/bt/controller/esp32s31/bt.c` (369 lines at the pin) is a
 //! BTDM port: `esp_bt_controller_init` runs `btdm_osal_elem_mempool_init`

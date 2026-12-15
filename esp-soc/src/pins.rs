@@ -30,6 +30,13 @@ impl ChipPins {
     /// so the software signal is 128, the OUT_SEL reset default (:4462) — the C6 electricals
     /// at the H2 pin count. GPIO0's pad is at IO_MUX +0x4 (io_mux_reg.h:186), so mux_base 4.
     pub const H2: Self = Self { valid: (1 << 28) - 1, input_select: 0x80, output_mask: 0x1ff, mux_base: 4 };
+    /// ESP32-C61 (IDF v5.5.4): 30 pins (`SOC_GPIO_PIN_COUNT` 30, `SOC_GPIO_IN_RANGE_MAX` 29 —
+    /// soc/esp32c61/include/soc/soc_caps.h:167,184); `input_select` is `GPIO_SIGn_IN_SEL`
+    /// bit 8 (soc/esp32c61/register/soc/gpio_reg.h:2094); `output_mask` covers OUT_SEL
+    /// bits[8:0] plus OUT_INV_SEL bit 9 (gpio_reg.h:3318,3327), so the software signal is
+    /// 256, the OUT_SEL reset default. GPIO0's pad is at IO_MUX +0x0
+    /// (io_mux_reg.h:122, PERIPHS_IO_MUX_XTAL_32K_P_U), so mux_base 0.
+    pub const C61: Self = Self { valid: (1 << 30) - 1, input_select: 0x100, output_mask: 0x3ff, mux_base: 0 };
     pub const S3: Self = Self { valid: ((1u64 << 49) - 1) & !(15 << 22), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };
     /// Classic ESP32 routes read the linear, S3-numbered pad copy kept by its GPIO adapter.
     pub const ESP32: Self = Self { valid: ((1u64 << 40) - 1) & !((1 << 20) | (1 << 24) | (15 << 28)), input_select: 0x80, output_mask: 0x3ff, mux_base: 4 };

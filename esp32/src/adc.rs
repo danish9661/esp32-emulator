@@ -53,17 +53,33 @@ const RTC_GPIO_FIELD: u32 = 0x3fff_c000;
 /// 2 falling, 3 any edge, 4 low level, 5 high level (:98-104); PAD_DRIVER bit 2:
 /// 0 normal output, 1 open drain (:105-110).
 const RTC_GPIO_PIN_OFF: u32 = 0x28;
-// RTC_GPIO_STATUS (+0x18 RW, +0x1c W1TS, +0x20 W1TC, rtc_io_reg.h:59-81) edge
-// latching is BLOCKED, storage readback intentionally unchanged: the INT_TYPE
-// encoding above is sourced, but no latch semantics are — hal/esp32
-// rtc_io_ll.h has no STATUS_INT getter/setter or latch/clear behavior (its
-// only INT_TYPE use is wakeup_enable, asserting LOW/HIGH level types for
-// light-sleep wakeup), and esp_driver_gpio rtc_io.c / test_rtcio.c never
-// reference RTC_GPIO_STATUS. Whether level types latch or read
-// combinationally, and how direct/W1TC writes interact with hardware-latched
-// bits, is unsourced; implementing it would fabricate semantics. Host pin
-// changes also funnel through ClassicGpio::set_input (periph.rs), which has
-// no rtc_io access, so MMIO-side latching alone would miss host edges.
+/// RTC_GPIO_STATUS (+0x18 RW, +0x1c W1TS, +0x20 W1TC, rtc_io_reg.h:59-81).
+pub(crate) const RTC_GPIO_STATUS_OFF: u32 = 0x18;
+pub(crate) const RTC_GPIO_STATUS_W1TS_OFF: u32 = 0x1c;
+pub(crate) const RTC_GPIO_STATUS_W1TC_OFF: u32 = 0x20;
+// STATUS latch semantics are sourced by the ESP32 TRM v5.9 (sha256
+// 1007b90e...a64b82, documentation.espressif.com
+// esp32_technical_reference_manual_en.pdf): Reg 6.41 RTC_GPIO_STATUS_INT
+// (R/W) is "GPIO0-17 interrupt status... This register should be used
+// together with RTCIO_RTC_GPIO_PINn_INT_TYPE... 1: corresponding interrupt;
+// 0: no interrupt" (p151), Reg 6.42 W1TS sets and Reg 6.43 W1TC clears the
+// STATUS bits (p152, "for every bit that is 1 in the value written here"),
+// and Reg 6.45 names INT_TYPE 1 rising edge / 2 falling edge / 3 any edge /
+// 4 low level / 5 high level trigger (p153, same encoding as
+// rtc_io_reg.h:98-104 above). Model (`rtc_gpio_sync_status`): edge types
+// 1/2/3 latch the STATUS bit on a matching RTC_GPIO_IN transition and hold
+// it until a direct/W1TC write clears it; level types 4/5 track the pad
+// level at each sync (set/cleared in storage at sync, the same level-overlay
+// choice the digital GPIO model documents in esp_periph gpio.rs
+// `status_now`); type 0 never sets, and a latched bit survives a later type
+// change. Sync points: host board-input delivery (bus.rs
+// `deliver_board_inputs`), the MMIO STATUS/IN reads and RTC_IO writes
+// (periph.rs), and the ULP RD_REG path (ulp.rs). An edge that rises and
+// falls entirely between two sync points is missed — the same sampling
+// limitation the live RTC_GPIO_IN compose itself has. No RTC GPIO IRQ line
+// is driven from STATUS: no sourced guest-visible IRQ routing for it exists
+// in this engine (the ll wakeup path uses INT_TYPE only as a light-sleep
+// level selector, rtc_io_ll.h `rtcio_ll_wakeup_enable`).
 
 /// Live RTC_GPIO_IN_NEXT value for a ClassicGpio input bitmask: bit 14+channel
 /// for each RTC-IO channel whose pad reads high, no input-enable or mux gate
@@ -132,6 +148,18 @@ pub struct ClassicAdc {
     temperature_celsius: Option<f32>,
     /// Host Hall seam (`set_hall_input`): field in millitesla, drives ADC1 ch0/ch3 differentially.
     hall_millitesla: Option<f32>,
+    /// DIGI continuous (SYSCON saradc) pattern state, driven from the I2S0
+    /// RX step (i2s.rs): per-unit pattern indices, the ALTER turn, the
+    /// MAX_MEAS_NUM counter and the previous CTRL word (PATT_P_CLEAR and
+    /// START edges). Zero-cost while `data_to_i2s` is off.
+    digi_idx: [u8; 2],
+    digi_alter: u8,
+    digi_meas: u32,
+    digi_prev_ctrl: u32,
+    /// Last synced RTC_GPIO_IN_NEXT word, for edge detection in
+    /// `rtc_gpio_sync_status`; 0 at boot (all INT_TYPEs are 0 then, so no
+    /// boot level can latch spuriously).
+    rtc_gpio_prev_in: u32,
 }
 
 impl Default for ClassicAdc {
@@ -160,6 +188,11 @@ impl ClassicAdc {
             touch_timer: false,
             temperature_celsius: None,
             hall_millitesla: None,
+            digi_idx: [0; 2],
+            digi_alter: 0,
+            digi_meas: 0,
+            digi_prev_ctrl: 0,
+            rtc_gpio_prev_in: 0,
         }
     }
 
@@ -173,9 +206,14 @@ impl ClassicAdc {
 
     /// Host temperature input in °C, mirroring `set_touch_input`'s seam shape (bool = accepted).
     /// Non-finite input is refused (previous value kept); finite input clamps to -40..=125 °C.
-    /// Transfer is inferred (header disclaimer): TSENS_OUT raw8 = 128 + 2·(T−25), clamped
-    /// 0..=255, anchored on the existing stub's raw 0x80 at room temperature. It surfaces in
-    /// SENS_SAR_SLAVE_ADDR3_REG (+0x44): TSENS_RDY_OUT bit 30 + TSENS_OUT [29:22]
+    /// Transfer matches the guest's own conversion, inverted: Arduino-ESP32's classic
+    /// `temperatureRead()` is `(temprature_sens_read() - 32) / 1.8` over the ROM function's
+    /// raw TSENS_OUT (cores/esp32/esp32-hal-misc.c:80-82, CONFIG_IDF_TARGET_ESP32 branch;
+    /// IDF 5.5.4 has no classic TSENS LL/driver — soc/esp32 soc_caps.h defines no
+    /// SOC_TEMP_SENSOR_SUPPORTED), so the model emits raw8 = round(32 + 1.8·T), clamped
+    /// 0..=255. (The earlier inferred 128 + 2·(T−25) made the guest print 67.2 °C for a
+    /// 37.5 °C host value: (153−32)/1.8.) It surfaces in SENS_SAR_SLAVE_ADDR3_REG (+0x44):
+    /// TSENS_RDY_OUT bit 30 + TSENS_OUT [29:22]
     /// (ESP-IDF v5.5.4 soc/esp32/register/soc/sens_reg.h:351-356; control SAR_TSENS_CTRL +0x4c).
     pub fn set_temperature_celsius(&mut self, celsius: f32) -> bool {
         if !celsius.is_finite() { return false; }
@@ -195,7 +233,8 @@ impl ClassicAdc {
     }
 
     fn temp_raw(&self) -> Option<u32> {
-        self.temperature_celsius.map(|t| (128.0 + (t - 25.0) * 2.0).round().clamp(0.0, 255.0) as u32)
+        // Inverse of the guest's (raw - 32) / 1.8; see set_temperature_celsius.
+        self.temperature_celsius.map(|t| (32.0 + t * 1.8).round().clamp(0.0, 255.0) as u32)
     }
 
     fn hall_volts(&self, channel: usize) -> Option<f32> {
@@ -211,12 +250,41 @@ impl ClassicAdc {
         (self.rtc_io.read(off) & (1 << mux) != 0).then_some(pin)
     }
 
-    /// RTC_IO storage write with OUT/ENABLE W1TS/W1TC folding into the RW
-    /// registers (rtc_io_reg.h:19-33,43-57; the ll setters write only the
-    /// W1x mirrors, rtc_io_ll.h:74-101). The written word itself is stored too,
-    /// preserving the existing plain-storage readback of every RTC_IO offset.
-    /// Used by the MMIO intercept (periph.rs `write32`) and the ULP WR_REG path
-    /// (ulp.rs `ulp_reg_write`, sel 1) so both fold identically.
+    /// RTC_IO storage write with OUT/ENABLE/STATUS W1TS/W1TC folding into the
+    /// RW registers (rtc_io_reg.h:19-33,43-57,67-81; the ll setters write only
+    /// the W1x mirrors, rtc_io_ll.h:74-101). The written word itself is stored
+    /// too, preserving the existing plain-storage readback of every RTC_IO
+    /// offset. Used by the MMIO intercept (periph.rs `write32`) and the ULP
+    /// WR_REG path (ulp.rs `ulp_reg_write`, sel 1) so both fold identically.
+    /// Latch RTC_GPIO_STATUS from the live RTC_GPIO_IN word for the given
+    /// host input bitmask (see the STATUS doc above `rtc_gpio_in_value`):
+    /// edge types 1/2/3 set the bit on a matching transition since the last
+    /// sync; level types 4/5 rewrite their bit from the current level;
+    /// other types leave stored bits alone. Also refreshes the IN storage
+    /// word, so every sync point leaves IN_NEXT and STATUS mutually
+    /// consistent.
+    pub(crate) fn rtc_gpio_sync_status(&mut self, input: u64) {
+        let live = rtc_gpio_in_value(input, &self.rtc_io) & RTC_GPIO_FIELD;
+        self.rtc_io.write(RTC_GPIO_IN_OFF, live);
+        let edges = live ^ self.rtc_gpio_prev_in;
+        self.rtc_gpio_prev_in = live;
+        let mut status = self.rtc_io.read(RTC_GPIO_STATUS_OFF) & RTC_GPIO_FIELD;
+        for chan in 0..18u32 {
+            let bit = 1 << (14 + chan);
+            let typ = (self.rtc_io.read(RTC_GPIO_PIN_OFF + 4 * chan) >> 7) & 7;
+            let high = live & bit != 0;
+            match typ {
+                1 if edges & bit != 0 && high => status |= bit,
+                2 if edges & bit != 0 && !high => status |= bit,
+                3 if edges & bit != 0 => status |= bit,
+                4 => status = if high { status & !bit } else { status | bit },
+                5 => status = if high { status | bit } else { status & !bit },
+                _ => {}
+            }
+        }
+        self.rtc_io.write(RTC_GPIO_STATUS_OFF, status);
+    }
+
     pub(crate) fn rtc_io_write(&mut self, off: u32, v: u32) {
         self.rtc_io.write(off, v);
         let (rw, set) = match off {
@@ -224,6 +292,10 @@ impl ClassicAdc {
             RTC_GPIO_OUT_W1TC_OFF => (RTC_GPIO_OUT_OFF, false),
             RTC_GPIO_ENABLE_W1TS_OFF => (RTC_GPIO_ENABLE_OFF, true),
             RTC_GPIO_ENABLE_W1TC_OFF => (RTC_GPIO_ENABLE_OFF, false),
+            // STATUS W1TS/W1TC fold into the RW STATUS register (TRM v5.9
+            // Reg 6.42/6.43); a direct STATUS write stores as R/W (Reg 6.41).
+            RTC_GPIO_STATUS_W1TS_OFF => (RTC_GPIO_STATUS_OFF, true),
+            RTC_GPIO_STATUS_W1TC_OFF => (RTC_GPIO_STATUS_OFF, false),
             _ => return,
         };
         let cur = self.rtc_io.read(rw);
@@ -311,18 +383,7 @@ impl ClassicAdc {
             let attenuation =
                 ((self.sens.read(0x34 + unit as u32 * 4) >> (channel * 2)) & 3) as usize;
             let width = ((self.sens.read(0x2c) >> (unit * 2)) & 3) + 9;
-            // IDF v5.5.4 components/esp_adc/esp32/adc_cali_line_fitting.c:84-87, nominal Vref.
-            let scales = [
-                [57431, 76236, 105481, 196602],
-                [57236, 76175, 105678, 197170],
-            ];
-            let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
-            let slope = 1100 * scales[unit][attenuation] / 4096;
-            let code = |volts: f32| {
-                let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
-                    .saturating_sub(offsets[unit][attenuation]);
-                ((mv * 65536 + slope / 2) / slope).min(4095)
-            };
+            let code = |volts: f32| Self::classic_code(unit, attenuation, volts);
             // Hall seam: ADC1 ch0/ch3 take the differential element voltage instead of the pads.
             let hall = if unit == 0 { self.hall_volts(channel) } else { None };
             // DAC loopback: GPIO25/26 are DAC1/DAC2 outputs *and* ADC2 ch8/ch9
@@ -346,6 +407,73 @@ impl ClassicAdc {
             }
         }
         DONE | raw
+    }
+
+    /// 12-bit code for a pad voltage at (unit, attenuation): IDF v5.5.4
+    /// components/esp_adc/esp32/adc_cali_line_fitting.c:84-87, nominal Vref.
+    /// Shared by the SENS one-shot path above and DIGI continuous below.
+    fn classic_code(unit: usize, attenuation: usize, volts: f32) -> u32 {
+        let scales = [
+            [57431, 76236, 105481, 196602],
+            [57236, 76175, 105678, 197170],
+        ];
+        let offsets = [[75, 78, 107, 142], [63, 66, 89, 128]];
+        let slope = 1100 * scales[unit][attenuation] / 4096;
+        let mv = ((volts.clamp(0.0, 3.3) * 1000.0).round() as u32)
+            .saturating_sub(offsets[unit][attenuation]);
+        ((mv * 65536 + slope / 2) / slope).min(4095)
+    }
+
+    /// One classic DIGI continuous frame (SYSCON saradc, syscon_reg.h):
+    /// pattern items are 8 bits (atten[1:0] | width[3:2]<<2 | channel[7:4]<<4,
+    /// hal/esp32 adc_ll.h adc_ll_digi_set_pattern_table) packed from bit 31
+    /// down in each PATT_TAB word. WORK_MODE [4:3]: 0 = SAR_SEL's unit
+    /// (bit 5), 1 = both units, 2 = ALTER (units take turns). SAR1_PATT_LEN
+    /// [18:15] / SAR2 [22:19]; PATT_P_CLEAR bits 23/24 (rising) restart a
+    /// unit's pointer; MAX_MEAS_NUM [8:1] with MEAS_NUM_LIMIT (CTRL2 bit 0)
+    /// halts conversions at the count. Returns [ADC1 word, ADC2 word] as
+    /// type1 u16s (data12 | channel<<12, hal adc_types.h ESP32 branch) for
+    /// the I2S0 RX DMA stream (`data_to_i2s`); unselected units read 0.
+    /// Hall/DAC loopback seams of the one-shot path do not apply here.
+    pub(crate) fn digi_frame(&mut self, ctrl: u32, ctrl2: u32, tabs: &[[u32; 4]; 2]) -> [u16; 2] {
+        if ctrl & (1 << 23) != 0 && self.digi_prev_ctrl & (1 << 23) == 0 { self.digi_idx[0] = 0; }
+        if ctrl & (1 << 24) != 0 && self.digi_prev_ctrl & (1 << 24) == 0 { self.digi_idx[1] = 0; }
+        if ctrl & 2 != 0 && self.digi_prev_ctrl & 2 == 0 { self.digi_meas = 0; } // START rising
+        self.digi_prev_ctrl = ctrl;
+        let mut out = [0u16; 2];
+        match (ctrl >> 3) & 3 {
+            1 => { out[0] = self.digi_one(0, ctrl, ctrl2, tabs); out[1] = self.digi_one(1, ctrl, ctrl2, tabs); }
+            0 => { let u = ((ctrl >> 5) & 1) as usize; out[u] = self.digi_one(u, ctrl, ctrl2, tabs); }
+            _ => { let u = self.digi_alter as usize; self.digi_alter ^= 1; out[u] = self.digi_one(u, ctrl, ctrl2, tabs); }
+        }
+        out
+    }
+
+    fn digi_one(&mut self, unit: usize, ctrl: u32, ctrl2: u32, tabs: &[[u32; 4]; 2]) -> u16 {
+        if ctrl2 & 1 != 0 {
+            let max = (ctrl2 >> 1) & 0xff;
+            if max != 0 && self.digi_meas >= max { return 0; } // MEAS_NUM_LIMIT reached
+        }
+        self.digi_meas = self.digi_meas.wrapping_add(1);
+        let len = (((ctrl >> (15 + 4 * unit as u32)) & 0xf) + 1) as usize;
+        let idx = {
+            let p = &mut self.digi_idx[unit];
+            if u32::from(*p) as usize >= len { *p = 0; }
+            let i = usize::from(*p);
+            *p = ((i + 1) % len) as u8;
+            i
+        };
+        let item = (tabs[unit][idx / 4] >> (24 - 8 * (idx & 3))) & 0xff;
+        let atten = (item & 3) as usize;
+        let width_bits = ((item >> 2) & 3) + 9;
+        let ch = ((item >> 4) & 0xf) as usize;
+        let pins: &[u8] = if unit == 0 { &ADC1_PINS } else { &ADC2_PINS };
+        let Some(&pin) = pins.get(ch) else { return 0 };
+        let inv = ctrl2 & (1 << (9 + unit as u32)) != 0; // SAR1_INV/SAR2_INV (CTRL2 bits 9/10)
+        let mut raw = self.analog.convert(pin, self.now_cycles, |v| Self::classic_code(unit, atten, v));
+        raw >>= 12 - width_bits;
+        if inv { raw ^= (1 << width_bits) - 1; }
+        ((raw & 0xfff) as u16) | ((ch as u16) << 12)
     }
 
     fn measure_touch(&mut self) {
@@ -541,24 +669,93 @@ mod tests {
         assert!(!adc.set_touch_input(34, true));
     }
 
+    /// RTC_GPIO_STATUS (+0x18) latch model (TRM v5.9 Reg 6.41-6.43, 6.45;
+    /// see the STATUS doc above `rtc_gpio_in_value`): edge types 1/2/3 latch
+    /// on the matching IN transition and hold until W1TC/direct write; level
+    /// types 4/5 track the level at each sync. Chan 0 = GPIO36 -> bit 14.
+    #[test]
+    fn rtc_gpio_status_edge_latch_level_track_and_w1tc() {
+        let mut adc = ClassicAdc::new();
+        let b14 = 1 << 14;
+        let hi = 1u64 << 36;
+        let status = |adc: &ClassicAdc| adc.rtc_io.read(crate::adc::RTC_GPIO_STATUS_OFF) & b14;
+        // Rising edge (INT_TYPE 1): stimulus latches, release does not clear.
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 1 << 7);
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), 0, "no edge yet");
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), b14, "rising edge latched");
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), b14, "latched bit holds after the edge");
+        // W1TC clears the latched bit (TRM Reg 6.43).
+        adc.rtc_io_write(crate::adc::RTC_GPIO_STATUS_W1TC_OFF, b14);
+        assert_eq!(status(&adc), 0, "W1TC cleared the latch");
+        // Falling edge (INT_TYPE 2): rising does not latch, falling does.
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 2 << 7);
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), 0, "rising is not a falling trigger");
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), b14, "falling edge latched");
+        // Direct R/W write clears too (TRM Reg 6.41).
+        adc.rtc_io_write(crate::adc::RTC_GPIO_STATUS_OFF, 0);
+        assert_eq!(status(&adc), 0, "direct STATUS write cleared");
+        // Any edge (INT_TYPE 3) latches on the way back up as well.
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 3 << 7);
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), b14, "any-edge latched the rise");
+        adc.rtc_io_write(crate::adc::RTC_GPIO_STATUS_OFF, 0);
+        // High level (INT_TYPE 5) tracks the level at sync, not a latch.
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 5 << 7);
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), 0, "level high: low pad reads clear");
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), b14, "level high: high pad reads set");
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), 0, "level high tracks down without a clear");
+        // Low level (INT_TYPE 4) is the mirror image.
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 4 << 7);
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), b14, "level low: low pad reads set");
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), 0, "level low tracks up");
+        // Disabled (INT_TYPE 0): stimulus never latches, W1TS still sets
+        // (TRM Reg 6.42) and the bit then holds (type-change does not clear).
+        adc.rtc_io_write(RTC_GPIO_PIN_OFF, 0);
+        adc.rtc_gpio_sync_status(0);
+        adc.rtc_gpio_sync_status(hi);
+        assert_eq!(status(&adc), 0, "disabled type never latches");
+        adc.rtc_io_write(crate::adc::RTC_GPIO_STATUS_W1TS_OFF, b14);
+        assert_eq!(status(&adc), b14, "W1TS set the bit");
+        adc.rtc_gpio_sync_status(0);
+        assert_eq!(status(&adc), b14, "W1TS bit holds at type 0");
+    }
+
     /// Temperature seam -> TSENS_OUT band at +0x44 (ready+raw); Hall seam -> signed
-    /// ch0-ch3 differential through the ADC1 convert path. Transfers are inferred
-    /// (see seam docs); signs/bands are the contract, not silicon calibration.
+    /// ch0-ch3 differential through the ADC1 convert path. The temperature transfer is
+    /// the inverse of the guest's `(raw - 32) / 1.8` (see `set_temperature_celsius`), so
+    /// the raw assertions below are replayed through that guest math; the Hall transfer
+    /// stays inferred (signs/bands are the contract, not silicon calibration).
     #[test]
     fn temperature_and_hall_seams_feed_their_read_paths() {
         let mut adc = ClassicAdc::new();
         assert_eq!(adc.read_sens(0x50) & 0x1ff, 0x180, "boot stub preserved before any seam");
         assert_eq!(adc.read_sens(0x44) & 0x7fc0_0000, 0, "TSENS bits read register RAM while unset");
+        // Guest replay: Arduino classic temperatureRead() = (raw - 32) / 1.8.
+        let guest_c = |raw: u32| (raw as f32 - 32.0) / 1.8;
+        assert!(adc.set_temperature_celsius(37.5));
+        let raw = (adc.read_sens(0x44) >> 22) & 0xff;
+        assert_eq!(raw, 100, "37.5 C -> raw8 round(32 + 1.8*37.5) = 100");
+        assert!((guest_c(raw) - 37.5).abs() <= 1.0, "guest reads {} C for a 37.5 C host", guest_c(raw));
         assert!(adc.set_temperature_celsius(25.0));
         let tsens = adc.read_sens(0x44);
         assert_ne!(tsens & (1 << 30), 0, "TSENS_RDY_OUT set");
-        assert_eq!((tsens >> 22) & 0xff, 128, "25 C anchors on the stub raw");
+        assert_eq!((tsens >> 22) & 0xff, 77, "25 C -> raw8 32 + 1.8*25 = 77");
         assert!(adc.set_temperature_celsius(75.0));
-        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 228);
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 167, "75 C -> raw8 32 + 1.8*75 = 167");
         assert!(adc.set_temperature_celsius(-25.0));
-        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 28);
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 0, "-25 C -> raw8 -13 clamps to 0 (guest floor -17.8 C)");
         assert!(!adc.set_temperature_celsius(f32::NAN), "non-finite refused");
-        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 28, "refusal keeps the previous value");
+        assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 0, "refusal keeps the previous value");
         assert!(adc.set_temperature_celsius(1000.0), "finite clamps to 125 C");
         assert_eq!((adc.read_sens(0x44) >> 22) & 0xff, 255);
         // Hall: ADC1 ch0/ch3 at max attenuation, non-inverted (same setup as sample() tests).

@@ -7,6 +7,7 @@
 //! RTC timer, store registers, watchdog), PCR, PMU and the RNG.
 
 use crate::radio::Ieee802154;
+use crate::wifi::ModemBb;
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
 use esp_periph::{Aes, Efuse, Etm, EtmLayout, EtmTask, FlashEncrypt, Gpio, GpioLayout, GpSpi, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
@@ -273,12 +274,14 @@ impl Device for LpSys {
 
 /// The PMU (`0x600B0000`, offsets in `pmu_reg.h`): only the pieces the LP core lives by are
 /// modelled — both interrupt sets, the LP CPU power registers and the HP<->LP trigger register
-/// (offset +0x184, HP_TRIGGER_LP bit 31 / LP_TRIGGER_HP bit 30, both write-only pulses).
-/// HP side (+0x15c INT_RAW, +0x160 ST, +0x164 ENA, +0x168 CLR): SW bit 29 is what an LP
-/// trigger raises; LP side (+0x16c, bit 31 HP_SW_TRIGGER) is what an HP trigger raises and
-/// also wakes a sleeping LP core when enabled in LP_CPU_PWR1.wakeup_en (+0x180, bit 0 = HP
+/// (offset +0x188, HP_TRIGGER_LP bit 31 / LP_TRIGGER_HP bit 30, both write-only pulses).
+/// HP side (+0x160 INT_RAW, +0x164 ST, +0x168 ENA, +0x16c CLR; pmu_reg.h:2585,2625,2665,2705 —
+/// one register higher than the C6's +0x15c set, pmu_reg.h:2517): SW bit 29 is what an LP
+/// trigger raises; LP side (+0x170 RAW, +0x174 ST, +0x178 ENA, +0x17c CLR; pmu_reg.h:2745+,
+/// bit 31 HP_SW_TRIGGER) is what an HP trigger raises and
+/// also wakes a sleeping LP core when enabled in LP_CPU_PWR1.wakeup_en (+0x184, bit 0 = HP
 /// CPU, bit 4 = LP timer, matching `LP_CORE_LL_WAKEUP_SOURCE_*` in hal/lp_core_ll.h).
-/// LP_CPU_PWR0 (+0x17c): slp_stall_en bit 29 and slp_reset_en bit 30 gate the sleep_req
+/// LP_CPU_PWR0 (+0x180): slp_stall_en bit 29 and slp_reset_en bit 30 gate the sleep_req
 /// (PWR1 bit 31) behaviour; bits 0/1 are the RO WAITI_RDY / STALL_RDY status the bus pump
 /// maintains. Everything else (power-mode tables the sleep code writes) is register RAM.
 /// IDF v5.5.4 components/soc/esp32h2/register/soc/pmu_reg.h.
@@ -309,24 +312,24 @@ impl Pmu {
     pub fn slp_reset_en(&self) -> bool { self.lp_pwr0 & (1 << 30) != 0 }
     pub fn read(&self, off: u32) -> u32 {
         match off {
-            0x15c => self.hp_int_raw, 0x160 => self.hp_int_raw & self.hp_int_ena, 0x164 => self.hp_int_ena,
-            0x168 | 0x178 | 0x184 => 0,   // INT_CLRs and the trigger register are write-only
-            0x16c => self.lp_int_raw, 0x170 => self.lp_st(), 0x174 => self.lp_int_ena,
-            0x17c => (self.lp_pwr0 & !3) | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1,
-            0x180 => self.lp_wakeup_en,
+            0x160 => self.hp_int_raw, 0x164 => self.hp_int_raw & self.hp_int_ena, 0x168 => self.hp_int_ena,
+            0x16c | 0x17c | 0x188 => 0,   // INT_CLRs and the trigger register are write-only
+            0x170 => self.lp_int_raw, 0x174 => self.lp_st(), 0x178 => self.lp_int_ena,
+            0x180 => (self.lp_pwr0 & !3) | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1,
+            0x184 => self.lp_wakeup_en,
             _ => self.ram.read(off),
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x164 => self.hp_int_ena = v & 0xf800_0000,
-            0x168 => self.hp_int_raw &= !v,
-            0x174 => self.lp_int_ena = v & 0xfff0_0000,
-            0x178 => self.lp_int_raw &= !v,
-            0x15c | 0x16c => {}   // INT_RAW latches are hardware-set; INT_CLR clears them
-            0x17c => self.lp_pwr0 = v,
-            0x180 => { self.lp_wakeup_en = v & 0xffff; if v & (1 << 31) != 0 { self.sleep_req = true; } }
-            0x184 => { if v & (1 << 31) != 0 { self.hp_trigger = true; }
+            0x168 => self.hp_int_ena = v & 0xf800_0000,
+            0x16c => self.hp_int_raw &= !v,
+            0x178 => self.lp_int_ena = v & 0xfff0_0000,
+            0x17c => self.lp_int_raw &= !v,
+            0x160 | 0x170 => {}   // INT_RAW latches are hardware-set; INT_CLR clears them
+            0x180 => self.lp_pwr0 = v,
+            0x184 => { self.lp_wakeup_en = v & 0xffff; if v & (1 << 31) != 0 { self.sleep_req = true; } }
+            0x188 => { if v & (1 << 31) != 0 { self.hp_trigger = true; }
                        if v & (1 << 30) != 0 { self.lp_trigger = true; } }
             _ => self.ram.write(off, v),
         }
@@ -585,6 +588,9 @@ pub struct Peripherals {
     pub gdma: GdmaH2,
     pub spi2: GpSpi,
     pub radio: Ieee802154,
+    /// the modem baseband block (0x600A0000): the PHY library's PWDET/IQ-estimate
+    /// handshakes (`wifi.rs`). No Wi-Fi MAC exists on the H2; the modem BB does.
+    pub modem_bb: ModemBb,
     /// ECDSA at 0x6008_E000 (reg_base.h:37): register storage only — the engine is not
     /// modelled (START has no effect, no completion interrupt; see H2-DELTA.md).
     pub ecdsa: RegRam,
@@ -667,8 +673,10 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0x90 "IO_MUX" (io_mux) => [];
     0x91 "GPIO" (gpio) => [src::GPIO];
     0x96 "PCR" (pcr) => [];
-    // No MODEM_BB/WIFI_MAC blocks exist on the H2 (no SOC_WIFI_SUPPORTED; see
-    // H2-DELTA.md) — nothing is mounted at 0xa0/0xa4, so no phantom MAC answers.
+    // MODEM_BB at 0x600A0000: no WIFI_MAC exists on the H2 (no SOC_WIFI_SUPPORTED),
+    // but the modem baseband registers are real and the closed PHY library drives
+    // PWDET_CONF at +0x810 (reg_base.h:71; see wifi.rs and H2-DELTA.md).
+    0xa0 "MODEM_BB" (modem_bb) => [];
     0xa3 "IEEE802154" (radio) => [src::ZB_MAC];
     0xad "I2C_ANA_MST" (ana_mst) delta -0x800 @ 0x800..=0xfff => [];
     // the LP address space (IDF v5.5.4 soc/esp32h2/register/soc/reg_base.h:55-64): PMU is its
@@ -722,13 +730,17 @@ impl Peripherals {
         Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new_h2(CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
-            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
+            // TIMG cali rates are the H2's silicon pair (32 MHz XTAL, 136 kHz RC_SLOW
+            // approx — soc/esp32h2/include/soc/clk_tree_defs.h:41-48), not the shared
+            // classic pair; the guest's rtc_clk_cal derives every slow-clock timeout
+            // (sleep wake targets included) from them.
+            timg: { let mut t = [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)]; for g in &mut t { g.cali_xtal_hz = 32_000_000; g.cali_rtc_slow_hz = 136_000; } t }, gpio: { let mut g = Gpio::with_layout(28, GpioLayout::C6); g.func_out_sel.fill(128); g.etm = true; g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), i2c1: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
             efuse: efuse_h2(mac, 0, 1, 1, 0, 3),
             spi0: SpiMemH2({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
             spi1: SpiMemH2({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the H2
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
             // H2 APB is 32 MHz (soc.h:140), not the shared Rmt 80 MHz default.
-            rmt: RmtH2::new_with_clock(CPU_HZ, 32_000_000), gdma: GdmaH2::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), ecdsa: RegRam::new(),
+            rmt: RmtH2::new_with_clock(CPU_HZ, 32_000_000), gdma: GdmaH2::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), ecdsa: RegRam::new(),
             intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::with_seed(mac_rng_seed(mac)), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
@@ -746,7 +758,7 @@ impl Peripherals {
             0x19 => "PVT_MONITOR", 0x80 => "GDMA", 0x81 => "SPI2", 0x88 => "AES",
             0x89 => "SHA", 0x8a => "RSA", 0x8b => "ECC_MULT", 0x8c => "DS", 0x8d => "HMAC", 0x8e => "ECDSA", 0x90 => "IO_MUX",
             0x91 => "GPIO", 0x92 => "MEM_MONITOR", 0x93 => "PAU", 0x95 => "HP_SYSTEM", 0x96 => "PCR", 0x98 => "TEE",
-            0x99 => "HP_APM", 0x9f => "MISC", 0xa3 => "IEEE802154", 0xad => "I2C_ANA_MST", 0xb0 => "PMU/LP_CLKRST/EFUSE/LP_TIMER",
+            0x99 => "HP_APM", 0x9f => "MISC", 0xa0 => "MODEM_BB", 0xa3 => "IEEE802154", 0xad => "I2C_ANA_MST", 0xb0 => "PMU/LP_CLKRST/EFUSE/LP_TIMER",
             0xb1 => "LP_AON/LP_WDT", 0xb2 => "LP_IO/LPPERI/LP_ANA_PERI",
             0xb3 => "LP_TEE/LP_APM/OTP_DEBUG", 0xc0 => "TRACE", 0xc2 => "ASSIST_DEBUG", 0xc5 => "INTPRI", 0xc8 => "CACHE",
             _ => "?",
@@ -824,10 +836,15 @@ impl Peripherals {
         if addr == 0x6000_d024 { self.refresh_work(); }
         if addr == PERIPH_BASE + 0x9603c || addr == PERIPH_BASE + 0x96040 {
             let conf = self.pcr.read(0x3c); let clock = self.pcr.read(0x40);
-            // LEDC_SCLK_SEL 1 = the PLL source (PLL_F96M on the H2, clk_tree_defs.h
-            // LEDC clocks; the pcr_reg.h "80MHz" text is a stale C6 template — see
-            // H2-DELTA.md). 2 = FOSC (RC_FAST ~17.5 MHz as modelled), 3 = XTAL 32 MHz.
-            self.ledc.external_clock_hz = if conf & 3 != 1 || clock & (1 << 22) == 0 { 0 } else { match (clock >> 20) & 3 { 1 => 96_000_000, 2 => 17_500_000, 3 => 32_000_000, _ => 0 } };
+            // LEDC_SCLK_SEL as the H2 guest driver encodes it (hal/esp32h2/include/hal/
+            // ledc_ll.h:85-99 set, :107-122 get): 0 = XTAL 32 MHz, 1 = RC_FAST (~17.5 MHz
+            // as modelled), 2 = PLL_DIV (PLL_F96M 96 MHz on the H2, clk_tree_defs.h:453);
+            // 3 maps to no guest source (the ll get aborts on it). This is NOT the C6
+            // encoding (1 = PLL, 2 = FOSC, 3 = XTAL) the pcr_reg.h doc text still carries;
+            // with the C6 table the AUTO pick (XTAL, first in SOC_LEDC_CLKS) wrote sel 0 and
+            // the source clock read 0 forever, so pwm_output never snapshot (sweep-B2 H2
+            // buzzer Silent/0 Hz behind a successful guest attach).
+            self.ledc.external_clock_hz = if conf & 3 != 1 || clock & (1 << 22) == 0 { 0 } else { match (clock >> 20) & 3 { 0 => 32_000_000, 1 => 17_500_000, 2 => 96_000_000, _ => 0 } };
             self.refresh_optional(0x08);
         }
         if addr == PERIPH_BASE + 0x9609c || addr == PERIPH_BASE + 0x960a0 {
@@ -895,6 +912,7 @@ impl Peripherals {
             EtmTask::GptimerEnAlarm { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.config |= 1 << 10; } false }
             EtmTask::GptimerReload { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.count = t.load; } false }
             EtmTask::GptimerCapture { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.latch = t.count; } false }
+            EtmTask::McpwmGenStop { .. } => { self.mcpwm.etm_gen_stop(); false }
             EtmTask::McpwmSync { timer, .. } => { self.mcpwm.etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { timer, .. } => { self.mcpwm.etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { oper, cmp, .. } => { self.mcpwm.etm_cmpr_up(oper as usize, cmp as usize); false }
@@ -936,6 +954,10 @@ impl Peripherals {
                 for oper in 0..3 { for cmp in 0..2 { for _ in 0..mp[6 + oper * 2 + cmp] { changed |= self.etm_fire((67 + oper + 3 * cmp) as u16); } } }
             }
         }
+        // SARADC DIGI monitor thresholds (89..92, soc_etm_source.h:96-99, H2
+        // shares the C6 ids; [above0, above1, below0, below1]).
+        let th = std::mem::take(&mut self.adc.etm_thres_fires);
+        if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((89 + i) as u16); } } }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {

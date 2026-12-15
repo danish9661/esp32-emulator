@@ -72,9 +72,24 @@
 //! sdio_slc_struct.h, sdio_slc_host_reg.h and hal/esp32s3 sdio_slave_ll.h
 //! all 404, soc_caps.h still has no SDIO_SLAVE, and reg_base.h still gives
 //! only the bases (HINF :19, SLCHOST :26, SLC :29).
+//!
+//! Rechecked 2026-12-15, still blocked, no new source (third pass): the ESP32-S3 TRM
+//! re-downloaded from documentation.espressif.com is byte-identical to the 2026-12-14
+//! fetch above (Version 1.8, sha256 4484bf8a…444f); word SLC0/SLCHOST/HINF score 0
+//! in a fresh extraction. Raw probes today: IDF v6.1 and master
+//! soc/esp32s3/register/soc/sdio_slc_reg.h both 404 while reg_base.h is 200 with the
+//! same three bases, and v6.1's classic sdio_slc_struct.h (200) confirms the S3 gap
+//! is not a tree-wide rename. Upstream QEMU (gitlab.com/qemu-project/qemu) has no
+//! ESP32 model at all: the hw/ tree contains only the generic sd/ directory among
+//! esp/sd names, hw/misc/espressif_slc.c 404s, and the API tree listing shows no
+//! esp* directory. The esp32s3 PAC (docs.rs, latest) index lists no slc peripheral
+//! module. The sibling sbc-emu tree (espressif/esp32s31, esp-soc, esp-periph) greps
+//! 0 hits for SLCHOST/sdio_slc and for the three S3 bases. Nothing changes the
+//! unblock condition above.
 use emu_core::Fault;
 use crate::sdmmc::{SdCmdError, SdDataError, SdResponse};
 use crate::{Device, RegRam, WriteEffect};
+use std::collections::VecDeque;
 
 /// Block offsets in this device's space.
 pub const HINF: u32 = 0x0000;
@@ -126,6 +141,10 @@ pub const FIFO_END: u32 = 0x1_f800;
 /// mask register addresses with 0x3FF (esp_hosted 2.12.13 host/drivers/transport/sdio/sdio_reg.h,
 /// ESP_ADDRESS_MASK).
 pub const FIFO_START: u32 = 0x400;
+/// Host-bridge packet seam caps (`esp32sim_bridge_slc_*`), mirroring the classic
+/// ESP32 `ClassicSlc` queue: one packet at most 16 KiB, at most 64 queued per direction.
+pub const BRIDGE_MAX_FRAME: usize = 16_384;
+pub const BRIDGE_QUEUE_CAP: usize = 64;
 /// The common CIS: what IDF's `sdmmc_io_print_cis_info` printed for an ESP32-C6 slave (esp_hosted
 /// 2.12.13 docs/esp32_p4_function_ev_board.md, "Checking ESP-Hosted"). MANFID is CFG_DATA0's.
 pub const CIS_ADDR: u32 = 0x1000;
@@ -221,6 +240,10 @@ pub struct SdioSlave {
     /// this machine cycle, when the bus has carried the data (`deferred`)
     defer_to: Option<u64>,
     deferred: Vec<(u64, Effect)>,
+    /// Host-bridge seam queues: host->guest packets awaiting receive (tx) descriptors,
+    /// and guest->host packets completed whole by the send (rx) link.
+    host_in: VecDeque<Vec<u8>>,
+    host_out: VecDeque<Vec<u8>>,
     slc: RegRam,
     host_raw: u32,
     host_ena: u32,
@@ -255,6 +278,7 @@ impl SdioSlave {
             cfg_data0: CFG_DATA0_RESET, cfg_data1: CFG_DATA1_RESET, hinf: RegRam::new(), conf0: 0, int_raw: 0, int_ena: 0, token: [0; 2], len: 0,
             rx: RxLink::default(), tx: TxLink::default(), rx_kick: false, new_packet_armed: false, host_len: 0, defer_to: None, deferred: Vec::new(), slc, host_raw: 0, host_ena: 0, host_ram: RegRam::new(),
             state: CardState::Inactive, rca: 0, ioe: 0, ien: 0, bus_ctrl: 0, ehs: false, blksz: [512; 3], xfer: None,
+            host_in: VecDeque::new(), host_out: VecDeque::new(),
             stats: SdioStats::default(), token1_hold: None, tx_closed: 0, token1_base: 0, log: false,
         }
     }
@@ -281,9 +305,11 @@ impl SdioSlave {
     /// The data lines the card drives: 4 after CCCR Bus Width 10b, else 1 (§6.9).
     pub fn bus_width(&self) -> u8 { if self.bus_ctrl & 3 == 2 { 4 } else { 1 } }
 
-    /// Work a register write left for the DMA.
+    /// Work a register write left for the DMA: an rx START to fetch, or queued
+    /// host-bridge packets on a running receive link (classic `dma_pending`'s
+    /// second arm, so a guest START fills already-queued bridge packets).
     #[inline]
-    pub fn dma_pending(&self) -> bool { self.rx_kick }
+    pub fn dma_pending(&self) -> bool { self.rx_kick || (!self.host_in.is_empty() && self.tx.running) }
 
     /// An rx START or RESTART: the DMA fetches the descriptor. One the hardware owns is a packet
     /// to send: SLC0_RX_DONE once it is loaded, which the driver waits for with a one-byte
@@ -299,6 +325,95 @@ impl SdioSlave {
                 if self.log { eprintln!("[sdio] rx link at {:#010x}: {} bytes{}", self.rx.cur, d.length(), if d.eof() { ", EOF" } else { "" }); }
             }
         }
+    }
+
+    // ------------------------------------------------------------ the host-bridge packet seam
+    // Packet queues in front of the descriptor links, mirroring the classic ESP32
+    // ClassicSlc host seam (`slave_host_push`/`host_peek_len`/`take_host_packet` there):
+    // host->guest packets wait until owned receive (tx) descriptors can hold the whole
+    // packet (classic `slc_recv` pre-walk), guest->host packets complete whole at their
+    // EOF descriptor (classic `slc_send`). The peer CMD53 host moves the same links
+    // directly; the two hosts are not mixed mid-packet by any caller here.
+    /// Host seam: queue one host->guest packet for the receive (TX) links, EOF at its end.
+    pub fn slave_host_push(&mut self, data: &[u8]) -> bool {
+        if data.is_empty() || data.len() > BRIDGE_MAX_FRAME || self.host_in.len() >= BRIDGE_QUEUE_CAP { return false; }
+        self.host_in.push_back(data.to_vec());
+        true
+    }
+    /// Host seam (bridge): length of the oldest queued guest->host packet, if any.
+    pub fn host_peek_len(&self) -> Option<usize> { self.host_out.front().map(|p| p.len()) }
+    /// Host seam (bridge): pop the oldest queued guest->host packet, if any.
+    pub fn take_host_packet(&mut self) -> Option<Vec<u8>> { self.host_out.pop_front() }
+
+    /// Move queued packets across the links whose descriptors are offered: complete
+    /// guest->host packets (whole, at EOF) into `host_out`, and queued host->guest
+    /// packets into receive buffers whose owned capacity covers them whole.
+    pub fn bridge_step(&mut self, mem: &mut dyn DmaMem) {
+        while self.host_out.len() < BRIDGE_QUEUE_CAP {
+            match self.bridge_pull_packet(mem) { Some(packet) => self.host_out.push_back(packet), None => break }
+        }
+        while let Some(need) = self.host_in.front().map(|p| p.len()) {
+            if self.bridge_tx_capacity(mem) < need { break; }
+            let packet = self.host_in.pop_front().unwrap();
+            self.tx_push(mem, &packet, true);
+        }
+    }
+
+    /// Owned receive-buffer bytes from the tx link's next descriptor on (the first
+    /// descriptor's unfilled room counts), following the same next-pointer fallback
+    /// `tx_desc` uses after a list end.
+    fn bridge_tx_capacity(&mut self, mem: &mut dyn DmaMem) -> usize {
+        if !self.tx.running { return 0; }
+        if self.tx.cur == 0 && self.tx.last != 0 { self.tx.cur = Desc::load(mem, self.tx.last).map_or(0, |d| d.next); }
+        let (mut cur, mut cap, mut steps, mut first) = (self.tx.cur, 0usize, 0usize, true);
+        while cur != 0 && steps < MAX_DESCS {
+            steps += 1;
+            let Some(d) = Desc::load(mem, cur).filter(|d| d.owned()) else { break };
+            cap += d.size().saturating_sub(if first { self.tx.fill } else { 0 }) as usize;
+            first = false;
+            cur = d.next;
+        }
+        cap
+    }
+
+    /// One whole guest->host packet off the rx link: the owned chain is pre-walked to
+    /// its EOF descriptor first, so an incomplete packet consumes nothing (classic
+    /// `slc_send` holds ownership the same way). Consumption then mirrors `rx_pull`:
+    /// AUTO_WRBACK word-0 hand-back and RX_DONE/RX_EOF per descriptor.
+    fn bridge_pull_packet(&mut self, mem: &mut dyn DmaMem) -> Option<Vec<u8>> {
+        if !self.rx.running { return None; }
+        let (mut cur, mut off, mut total, mut steps) = (self.rx.cur, self.rx.off, 0usize, 0usize);
+        loop {
+            if steps >= MAX_DESCS { return None; }
+            steps += 1;
+            let d = Desc::load(mem, cur).filter(|d| d.owned())?;
+            total += d.length().saturating_sub(off) as usize;
+            if total > BRIDGE_MAX_FRAME { return None; }
+            let eof = d.eof();
+            (cur, off) = (d.next, 0);
+            if eof { break; }
+            if cur == 0 { return None; }
+        }
+        let mut packet = vec![0u8; total];
+        let mut n = 0usize;
+        steps = 0;
+        loop {
+            if steps >= MAX_DESCS { return None; }
+            steps += 1;
+            let d = Desc::load(mem, self.rx.cur).filter(|d| d.owned())?;
+            let eof = d.eof();
+            let k = (d.length().saturating_sub(self.rx.off) as usize).min(total - n);
+            if k > 0 && mem.read(d.buf.wrapping_add(self.rx.off), &mut packet[n..n + k]).is_err() { packet[n..n + k].fill(0); }
+            n += k;
+            self.rx.off += k as u32;
+            if self.rx.off >= d.length() {
+                if self.conf0 & slc::RX_AUTO_WRBACK != 0 { self.effect(mem, Effect::DescWord0 { at: self.rx.cur, w0: d.w0 & !Desc::OWNER }); }
+                self.effect(mem, Effect::Int(sint::RX_DONE | if d.eof() { sint::RX_EOF } else { 0 }));
+                (self.rx.cur, self.rx.off) = (d.next, 0);
+            }
+            if eof { break; }
+        }
+        (n == total).then_some(packet)
     }
 
     /// Apply `e` now, or queue it for the end of the data phase in progress.

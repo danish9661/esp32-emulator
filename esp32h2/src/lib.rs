@@ -18,6 +18,7 @@ mod parlio;
 pub mod radio;
 mod sleep;
 pub mod soc;
+pub mod wifi;
 
 pub use esp_soc::Stop;
 pub use soc::{machine, Machine, H2};

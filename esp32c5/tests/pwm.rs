@@ -6,7 +6,7 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     let b = &mut m.bus;
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x60096048, 1);
-    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
+    b.periph.write32(0x6009604c, 1 << 22);
     b.periph.write32(0x60091038, 1 << 4);
     b.periph.write32(0x600070d0, 3);
     b.periph.write32(0x600070a0, 8 | (256 << 5) | (1 << 26));
@@ -27,15 +27,15 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     b.periph.write32(0x60096048, 0);
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x60096048, 1);
-    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
+    b.periph.write32(0x6009604c, 1 << 22);
     assert_eq!(b.pwm_output(4), Some((187500.0, 49151)));
     for (sel, hz) in [(2, 80_000_000.0), (1, 17_500_000.0), (0, 48_000_000.0)] { // C5 LEDC_SCLK_SEL: 2=PLL_F80M, 1=RC_FAST, 0=XTAL
-        b.periph.write32(0x6009604c, (1 << 22) | (sel << 20));
+        b.periph.write32(0x6009604c, 1 << 22 | (sel << 20));
         assert_eq!(b.pwm_output(4), Some((hz / 256.0, 49151)));
     }
-    b.periph.write32(0x6009604c, 0 << 20);
+    b.periph.write32(0x6009604c, 0);
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x6009604c, (1 << 22) | (0 << 20));
+    b.periph.write32(0x6009604c, 1 << 22);
     b.periph.write32(0x60096048, 3);
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x60096048, 1);
@@ -49,7 +49,7 @@ fn mcpwm_matrix_clock_reset_and_block_wiring() {
         let mut m = esp32c5::machine([0; 6], 4 << 20);
         let b = &mut m.bus;
         b.periph.write32(0x600960a4, 1);
-        b.periph.write32(0x600960a8, (1 << 22) | (2 << 20));
+        b.periph.write32(0x600960a8, 1 << 22 | (2 << 20));
         b.periph.write32(0x60091038, 1 << 4);
         for (off, value) in [(0, 15), (4, (19999 << 8) | 9), (8, 2 | (1 << 3)), (0x40, 1500), (0x50, 2 | (1 << 4))] {
             b.periph.write32(base + off, value);
@@ -63,12 +63,12 @@ fn mcpwm_matrix_clock_reset_and_block_wiring() {
         assert!(b.pwm_output(4).is_none(), "signal 80 + 256 is not a channel");
         b.periph.write32(0x6009_1ae4, signal | (1 << 9));
         for (sel, hz) in [(2, 160_000_000.0), (0, 48_000_000.0), (1, 17_500_000.0)] { // C5 PWM_CLKM_SEL: 2=PLL_F160M, 0=XTAL, 1=RC_FAST
-            b.periph.write32(0x600960a8, (1 << 22) | (sel << 20) | (3 << 12));
+            b.periph.write32(0x600960a8, 1 << 22 | (sel << 20) | (3 << 12));
             assert_eq!(b.pwm_output(4), Some((hz / 4.0 / 3_200_000.0, 60620)));
         }
         b.periph.write32(0x600960a8, 1 << 20);
         assert!(b.pwm_output(4).is_none());
-        b.periph.write32(0x600960a8, (1 << 22) | (2 << 20));
+        b.periph.write32(0x600960a8, 1 << 22 | (2 << 20));
         b.periph.write32(0x600960a4, 0);
         assert!(b.pwm_output(4).is_none());
         b.periph.write32(0x600960a4, 1);

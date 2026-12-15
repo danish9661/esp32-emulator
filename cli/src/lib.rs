@@ -25,7 +25,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --rom F               the chip's mask ROM ELF; default: $ESP32SIM_ROM_DIR, then ~/.espressif/tools/esp-rom-elfs/*/");
     eprintln!("                        (Espressif's, not in the tarball: tools/fetch-rom-elfs.sh DIR downloads all of them)");
     eprintln!("  --board NAME          board model (S3: atech14, waveshare-lcd4b, waveshare-amoled18-v2, waveshare-cam, stopwatch, none;");
-    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
+    eprintln!("                        C6: waveshare-c6-lcd147, xiao-esp32c6, none; C5: waveshare-c5-lcd147, xiao-esp32c5, none; H2: waveshare-h2-lcd147, xiao-esp32h2, none; C61: waveshare-c61-lcd147, xiao-esp32c61, none; P4: waveshare-p4-lcd35, none; S31: mosaico, none;");
     eprintln!("                        classic: ttgo-tdisplay, cyd, ulanzi-tc001, ai-thinker-cam, waveshare-ros-driver, esp32dev, none;");
     eprintln!("                        waveshare-ros-driver,sim=HOST:PORT links a physics simulation and implies --realtime;");
     eprintln!("                        classic, S3, C6: socket:PATH or tcp:HOST:PORT, a board in another process: docs/socket-board.md)");
@@ -452,10 +452,11 @@ pub fn run_cli(default_chip: &str) {
         "c6" | "esp32c6" => { let m = setup_c6(&o); run(m, &o) }
         "c5" | "esp32c5" => { let m = setup_c5(&o); run(m, &o) }
         "h2" | "esp32h2" => { let m = setup_h2(&o); run(m, &o) }
+        "c61" | "esp32c61" => { let m = setup_c61(&o); run(m, &o) }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, p4 or s31", c); std::process::exit(2) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, c61, p4 or s31", c); std::process::exit(2) }
     }
 }
 
@@ -928,7 +929,8 @@ fn setup_c6(o: &Opts) -> esp32c6::Machine {
 fn setup_c5(o: &Opts) -> esp32c5::Machine {
     let mut m = esp32c5::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc]), o.flash_mb.unwrap_or(4) << 20);
     m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
-    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+    if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e)); }
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the C5", flag); std::process::exit(2); }
     }
     if let Some(p) = &o.efuse_regs {
@@ -971,6 +973,33 @@ fn setup_h2(o: &Opts) -> esp32h2::Machine {
     let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
     m.bus.board = esp32h2::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-h2-lcd147 or xiao-esp32h2 on the H2", name); std::process::exit(2) });
     m.bus.attach_board_devices();
+    m
+}
+
+/// The ESP32-C61: cloned from the C6 setup (see esp32c61/C61-DELTA.md for what is and is not
+/// yet verified on the C61). No socket-board routing here, mirroring the C5 setup. Wi-Fi/BLE
+/// attach as on the C6 (the C61 has both); PSRAM exists in silicon (soc_caps.h:68) but is not
+/// modelled yet, so `--psram-mb` is refused.
+fn setup_c61(o: &Opts) -> esp32c61::Machine {
+    let mut m = esp32c61::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf]), o.flash_mb.unwrap_or(4) << 20);
+    m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+        if on { eprintln!("{} is not available on the C61", flag); std::process::exit(2); }
+    }
+    if let Some(p) = &o.efuse_regs {
+        // C61 DR_REG_EFUSE0_BASE 0x600b4800 (IDF v5.5.4
+        // soc/esp32c61/register/soc/reg_base.h:55).
+        let n = load_shared_efuse_regs(&mut m.bus.periph.efuse.ram, 0x600b_4800, p);
+        eprintln!("[emu] loaded {} efuse words from {}", n, p);
+    }
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
+    let name = if o.board == "atech14" { "none" } else { o.board.as_str() };   // the S3 default means "bare module" here
+    m.bus.board = esp32c61::board::make_board(name).unwrap_or_else(|| { eprintln!("--board {}: none, waveshare-c61-lcd147 or xiao-esp32c61 on the C61", name); std::process::exit(2) });
+    m.bus.attach_board_devices();
+    let net_log = m.bus.debug.has("net");
+    if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
+    attach_wifi_station(&mut m.bus, o, net_log);
+    attach_nearby_networks(&mut m.bus.periph.wifi_mac.link, o);
     m
 }
 

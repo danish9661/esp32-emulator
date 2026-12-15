@@ -161,9 +161,12 @@ struct SdState {
     idle: bool,
     out: VecDeque<u8>,
     cmd: Vec<u8>,
-    phase: u8, // 0 cmd, 1 write-token, 2 write-data
+    phase: u8, // 0 cmd, 1 write-token, 2 write-data, 3 stream-write-token
     wdata: Vec<u8>,
     waddr: u32,
+    raddr: u32,
+    stream_r: bool,
+    wstream: bool,
 }
 
 fn crc16_sd(data: &[u8]) -> u16 {
@@ -278,14 +281,28 @@ impl SpiSlave {
                 }
             }
             SPI_SLAVE_SD => {
+                // Seed from cfg when the host supplied a card image (the FE
+                // passes the JS SD model's storage): truncate/zero-pad to
+                // the fixed 8MiB card the CSD below describes. A short cfg
+                // cannot hold a FAT image, so it falls back to zeros.
+                let image = if cfg.len() >= 512 {
+                    let mut image = cfg.to_vec();
+                    image.resize(8 << 20, 0);
+                    image
+                } else {
+                    vec![0u8; 8 << 20]
+                };
                 s.sd = Some(Box::new(SdState {
-                    image: vec![0u8; 8 << 20],
+                    image,
                     idle: false,
                     out: VecDeque::new(),
                     cmd: Vec::new(),
                     phase: 0,
                     wdata: Vec::new(),
                     waddr: 0,
+                    raddr: 0,
+                    stream_r: false,
+                    wstream: false,
                 }));
             }
             _ => {}
@@ -395,6 +412,23 @@ impl SpiSlave {
         self.marcstate
     }
 
+    /// Queue one read sector: 0xFE data token + 512 bytes + CRC16, the
+    /// exact framing CMD17 has always used (shared with CMD18).
+    fn sd_queue_read_block(sd: &mut SdState, sector: u32) {
+        // u64 offset math: a wild guest sector must zero-fill, never wrap
+        // or panic (same discipline as the CMD24 store path).
+        let off = u64::from(sector) * 512;
+        let mut block = [0u8; 512];
+        for (i, b) in block.iter_mut().enumerate() {
+            *b = sd.image.get((off + i as u64) as usize).copied().unwrap_or(0);
+        }
+        let crc = crc16_sd(&block);
+        sd.out.push_back(0xFE);
+        sd.out.extend(block);
+        sd.out.push_back((crc >> 8) as u8);
+        sd.out.push_back((crc & 0xFF) as u8);
+    }
+
     fn sd_exec(sd: &mut SdState) {
         if sd.out.len() > 16384 { sd.out.clear(); }
         let cmd = sd.cmd[0] & 0x3F;
@@ -413,9 +447,18 @@ impl SpiSlave {
             }
             55 => { sd.out.push_back(if sd.idle { 0x01 } else { 0x00 }); }
             41 => {
+                sd.idle = false;
                 sd.out.push_back(0x00); // ready immediately (SDHC assumed)
             }
-            58 => { sd.out.extend([0x00, 0x40, 0xFF, 0x80, 0x00]); }
+            42 => { sd.out.push_back(0x00); }
+            58 => {
+                // R1 idle bit is live state: FatFs glue (arduino-esp32
+                // sd_diskio, READ_OCR after CMD0/CMD8) requires token==1
+                // while idle and aborts init on 0x00. OCR bytes unchanged.
+                let r1 = if sd.idle { 0x01 } else { 0x00 };
+                sd.out.push_back(r1);
+                sd.out.extend([0x40, 0xFF, 0x80, 0x00]);
+            }
             16 => { sd.out.push_back(0x00); }
             13 => { sd.out.extend([0x00, 0x00]); }
             9 => {
@@ -429,22 +472,41 @@ impl SpiSlave {
             }
             17 => {
                 sd.out.push_back(0x00);
-                sd.out.push_back(0xFE);
-                let off = arg as usize * 512;
-                for i in 0..512 { sd.out.push_back(sd.image.get(off + i).copied().unwrap_or(0)); }
-                let mut block = Vec::with_capacity(512);
-                for i in 0..512 { block.push(sd.image.get(off + i).copied().unwrap_or(0)); }
-                let crc = crc16_sd(&block);
-                sd.out.push_back((crc >> 8) as u8);
-                sd.out.push_back((crc & 0xFF) as u8);
+                Self::sd_queue_read_block(sd, arg);
+            }
+            18 => {
+                // Multiple-block read: R1, then one token+data+CRC sector
+                // queued now; `byte` refills on demand while the guest
+                // clocks 0xFF against an empty queue (see SPI_SLAVE_SD).
+                sd.out.push_back(0x00);
+                Self::sd_queue_read_block(sd, arg);
+                sd.raddr = arg.wrapping_add(1);
+                sd.stream_r = true;
             }
             24 => {
                 sd.out.push_back(0x00);
                 sd.phase = 1;
                 sd.waddr = arg;
+                sd.wstream = false;
                 sd.wdata.clear();
             }
-            12 => { sd.out.push_back(0x00); }
+            25 => {
+                // Multiple-block write: 0xFC data blocks land at waddr,
+                // waddr+1, ... (phase 3 token wait); 0xFD ends the stream.
+                sd.out.push_back(0x00);
+                sd.phase = 3;
+                sd.waddr = arg;
+                sd.wstream = true;
+                sd.wdata.clear();
+            }
+            12 => {
+                // Stop transmission: drop any queued stream sector so the
+                // R1 lands clean even when CMD12 arrives mid-sector.
+                sd.stream_r = false;
+                sd.phase = 0;
+                sd.out.clear();
+                sd.out.push_back(0x00);
+            }
             _ => { sd.out.push_back(0x05); } // illegal command (R1 bit2 + idle bit)
         }
         sd.cmd.clear();
@@ -540,10 +602,28 @@ impl SpiSlave {
             }
             SPI_SLAVE_SD => {
                 let Some(sd) = self.sd.as_deref_mut() else { return 0xFF };
+                // CMD18 on-demand refill: the guest clocks 0xFF to pull the
+                // next sector; a non-0xFF MOSI byte (e.g. the 0x4C of
+                // CMD12) must fall through to command collection instead.
+                if sd.stream_r && sd.phase == 0 && sd.out.is_empty() && mosi == 0xFF {
+                    let sector = sd.raddr;
+                    Self::sd_queue_read_block(sd, sector);
+                    sd.raddr = sector.wrapping_add(1);
+                }
                 let miso = sd.out.pop_front().unwrap_or(0xFF);
                 match sd.phase {
                     1 => {
                         if mosi == 0xFE { sd.phase = 2; sd.wdata.clear(); }
+                    }
+                    3 => {
+                        if mosi == 0xFC { sd.phase = 2; sd.wdata.clear(); }
+                        else if mosi == 0xFD {
+                            // Stop token: brief busy while the last block
+                            // programs, then the 0xFF default reads ready.
+                            sd.phase = 0;
+                            sd.wstream = false;
+                            for _ in 0..4 { sd.out.push_back(0x00); }
+                        }
                     }
                     2 => {
                         sd.wdata.push(mosi);
@@ -560,7 +640,12 @@ impl SpiSlave {
                             }
                             sd.out.push_back(0x05); // data accepted
                             for _ in 0..4 { sd.out.push_back(0x00); } // busy
-                            sd.phase = 0;
+                            if sd.wstream {
+                                sd.waddr = sd.waddr.wrapping_add(1);
+                                sd.phase = 3;
+                            } else {
+                                sd.phase = 0;
+                            }
                             sd.wdata.clear();
                         }
                     }
@@ -599,6 +684,8 @@ impl SpiSlave {
                     // Aborted write: discard partial block.
                     sd.wdata.clear();
                 }
+                sd.stream_r = false;
+                sd.wstream = false;
                 sd.phase = 0;
                 sd.cmd.clear();
                 sd.out.clear();
@@ -1009,13 +1096,34 @@ pub fn board(inner: Board, state: &Shared) -> Board { Box::new(BridgeBoard::new(
 /// Classic ESP32 bus for the guest-slave seams below. The shared `esp_soc::SocBus`
 /// trait has no slave-host methods, and adding them there is outside this bridge
 /// file's flagged scope; the classic machine is borrowed directly instead (the
-/// C3/C6/C5 I2C-slave and any future SPI/SLC mounts are the named gap: they
-/// need either trait methods or per-chip borrows here). The S3 GP-SPI HD lane
-/// seam has its own per-chip borrow (`esp32s3_bus`) of the same shape.
+/// C3/C6/C5 I2C-slave mounts are the named gap: they need either trait methods or
+/// per-chip borrows here; the C6/C5 SLC mounts below are per-chip borrows of this
+/// shape). The S3 GP-SPI HD lane seam has its own per-chip borrow (`esp32s3_bus`).
 fn esp32_bus(e: &mut Emu) -> Option<&mut esp32::bus::SocBus> {
     use super::machine::MachineKind;
     match &mut e.m {
         MachineKind::Esp32(m) => Some(&mut m.bus),
+        _ => None,
+    }
+}
+
+/// ESP32-C6 bus for the SLC bridge seam (`esp32sim_bridge_slc_*`): the C6 mounts the
+/// shared-core SDIO slave, whose bus forwards (`slc_host_push`/`slc_host_peek_len`/
+/// `slc_take_host_packet`) mirror the classic arm's queue shapes. `None` on every
+/// other chip (the S3 has no SLC map and stays refused there).
+fn esp32c6_bus(e: &mut Emu) -> Option<&mut esp32c6::bus::SocBus> {
+    use super::machine::MachineKind;
+    match &mut e.m {
+        MachineKind::C6(m) => Some(&mut m.bus),
+        _ => None,
+    }
+}
+
+/// ESP32-C5 bus for the SLC bridge seam, the C5 sibling of `esp32c6_bus`.
+fn esp32c5_bus(e: &mut Emu) -> Option<&mut esp32c5::bus::SocBus> {
+    use super::machine::MachineKind;
+    match &mut e.m {
+        MachineKind::C5(m) => Some(&mut m.bus),
         _ => None,
     }
 }
@@ -1575,12 +1683,13 @@ pub unsafe extern "C" fn esp32sim_bridge_spi_slave_transfer_hd_lanes(
     n as i32
 }
 
-/// SLC host push (classic ESP32): queue one host->guest packet (`ptr[0..len]`,
-/// 1..=16384 bytes, the ClassicSlc frame cap) for the slave's receive (TX) DMA
-/// links, then run the SLC step so owned descriptors fill now. 0 on success,
-/// 1 when the queue is full, the packet is out of range, or the machine is not
-/// classic. The peer SDIO host (CMD5/52/53 + SLCHOST) is not modelled by this
-/// seam — it is the packet queue only.
+/// SLC host push (classic ESP32, ESP32-C6, ESP32-C5): queue one host->guest packet
+/// (`ptr[0..len]`, 1..=16384 bytes, the ClassicSlc/shared-core frame cap) for the
+/// slave's receive (TX) DMA links, then run the SLC step so owned descriptors fill
+/// now. 0 on success, 1 when the queue is full, the packet is out of range, or the
+/// machine has no SLC slave (the S3 has no sourced SLC map and stays refused here).
+/// The peer SDIO host (CMD5/52/53 + SLCHOST) is not modelled by this seam — it is
+/// the packet queue only.
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access;
@@ -1592,17 +1701,20 @@ pub unsafe extern "C" fn esp32sim_bridge_slc_host_push(e: *mut Emu, ptr: *const 
     let data = unsafe { bytes(ptr, len) };
     // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
     let emu = unsafe { &mut *e };
+    if let Some(b) = esp32c6_bus(emu) { return u32::from(!b.slc_host_push(data)); }
+    if let Some(b) = esp32c5_bus(emu) { return u32::from(!b.slc_host_push(data)); }
     let Some(b) = esp32_bus(emu) else { return 1 };
     if !b.periph.slc.slave_host_push(data) { return 1; }
     b.slc_step();
     0
 }
 
-/// SLC host take (classic ESP32): drain guest->host packets completed by the
-/// slave's send (RX) DMA links. Wire format per frame: `[len u32le][payload]`,
-/// a frame is only consumed whole (the `esp32sim_bridge_rmt_take` pattern), so a
-/// too-small buffer defers it. Returns bytes written (0 when nothing fits, on
-/// bad arguments, or on a non-classic machine).
+/// SLC host take (classic ESP32, ESP32-C6, ESP32-C5): drain guest->host packets
+/// completed by the slave's send (RX) DMA links. Wire format per frame:
+/// `[len u32le][payload]`, a frame is only consumed whole (the
+/// `esp32sim_bridge_rmt_take` pattern), so a too-small buffer defers it. Returns
+/// bytes written (0 when nothing fits, on bad arguments, or on a machine with no
+/// SLC slave — the S3 stays refused).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access;
@@ -1614,6 +1726,28 @@ pub unsafe extern "C" fn esp32sim_bridge_slc_take(e: *mut Emu, ptr: *mut u8, cap
     let out = unsafe { std::slice::from_raw_parts_mut(ptr, cap as usize) };
     // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
     let emu = unsafe { &mut *e };
+    if let Some(b) = esp32c6_bus(emu) {
+        let mut n = 0usize;
+        while let Some(len) = b.slc_host_peek_len() {
+            if n + 4 + len > out.len() { break; }
+            let packet = b.slc_take_host_packet().unwrap_or_default();
+            out[n..n + 4].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            out[n + 4..n + 4 + packet.len()].copy_from_slice(&packet);
+            n += 4 + packet.len();
+        }
+        return n as u32;
+    }
+    if let Some(b) = esp32c5_bus(emu) {
+        let mut n = 0usize;
+        while let Some(len) = b.slc_host_peek_len() {
+            if n + 4 + len > out.len() { break; }
+            let packet = b.slc_take_host_packet().unwrap_or_default();
+            out[n..n + 4].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            out[n + 4..n + 4 + packet.len()].copy_from_slice(&packet);
+            n += 4 + packet.len();
+        }
+        return n as u32;
+    }
     let Some(b) = esp32_bus(emu) else { return 0 };
     let mut n = 0usize;
     while let Some(len) = b.periph.slc.host_peek_len() {
@@ -1704,10 +1838,12 @@ pub unsafe extern "C" fn esp32sim_bridge_adc_get(e: *mut Emu, pin: u32) -> u64 {
 /// Supply the host die temperature in millidegrees Celsius (e.g. 37_500 for
 /// 37.5 C). The value is stored at the chip's TSENS model consume point, so
 /// guest temperature reads convert from it through the model exactly as from
-/// silicon (classic/S3/S31 in-engine models; shared inferred raw8 transfer
-/// 128 + 2*(T-25), 0.5 C per count). Returns 0 on success, -1 for a null
-/// emulator or a chip with no consumable TSENS model (C3/C5/C6/H2/P4 refuse
-/// via the `SocBus::temp_set` default rather than inventing behavior).
+/// silicon (every chip's in-engine TSENS model; each model's raw8 transfer is
+/// the inverse of its guest conversion — classic `(raw-32)/1.8`, the IDF
+/// `0.4386*raw - 20.52` degree math at DAC offset 0 on S3/S31/C3/C6/C5/H2/P4).
+/// Returns 0 on success, -1 for a null emulator or a chip with no consumable
+/// TSENS model (the `SocBus::temp_set` default refuses rather than inventing
+/// behavior).
 ///
 /// # Safety
 /// `e` must point to a live emulator to which the caller has exclusive access.
@@ -2214,8 +2350,10 @@ mod tests {
         assert_eq!(sd_responses(&mut s, [0x40, 0, 0, 0, 0, 0x95], 1), [0x01], "CMD0 R1 idle");
         assert_eq!(sd_responses(&mut s, [0x48, 0, 0, 0x01, 0xAA, 0xFF], 5), [0x01, 0, 0, 0x01, 0xAA], "CMD8 R7 echo");
         assert_eq!(sd_responses(&mut s, [0x77, 0, 0, 0, 0, 0xFF], 1), [0x01], "CMD55 while idle");
+        assert_eq!(sd_responses(&mut s, [0x7A, 0, 0, 0, 0, 0xFF], 5), [0x01, 0x40, 0xFF, 0x80, 0x00], "CMD58 while idle: R1 idle bit + OCR");
         assert_eq!(sd_responses(&mut s, [0x69, 0x40, 0, 0, 0, 0xFF], 1), [0x00], "CMD41 ready");
-        assert_eq!(sd_responses(&mut s, [0x7A, 0, 0, 0, 0, 0xFF], 5), [0x00, 0x40, 0xFF, 0x80, 0x00], "CMD58 OCR");
+        assert_eq!(sd_responses(&mut s, [0x7A, 0, 0, 0, 0, 0xFF], 5), [0x00, 0x40, 0xFF, 0x80, 0x00], "CMD58 after ACMD41: idle cleared");
+        assert_eq!(sd_responses(&mut s, [0x6A, 0, 0, 0, 0, 0xFF], 1), [0x00], "CMD42 R1");
         let r = sd_responses(&mut s, [0x51, 0, 0, 0, 0, 0xFF], 516);
         assert_eq!((r[0], r[1]), (0x00, 0xFE), "CMD17 R1 + token");
         assert_eq!(&r[2..514], block0.as_slice(), "CMD17 block 0 at offset 0*512");
@@ -2242,6 +2380,97 @@ mod tests {
         }
         let r = sd_responses(&mut s, [0x51, 0, 0, 0, 1, 0xFF], 516);
         assert_eq!(&r[2..514], block1.as_slice(), "block 1 still reads back after wild CMD24");
+    }
+
+    #[test]
+    fn spi_slave_sd_cfg_seed_stream18_cmd12_and_write25() {
+        // cfg seeding: a >=512B host image lands at offset 0, zero-padded
+        // to the fixed 8MiB card (the FE passes its JS model's storage).
+        let blk = |seed: u8| -> Vec<u8> { (0..512).map(|i| seed.wrapping_add(i as u8)).collect() };
+        let (b0, b1, b2) = (blk(0x10), blk(0x41), blk(0x72));
+        let mut cfg = Vec::new();
+        cfg.extend_from_slice(&b0);
+        cfg.extend_from_slice(&b1);
+        cfg.extend_from_slice(&b2);
+        let mut s = SpiSlave::new(SPI_SLAVE_SD, &cfg);
+        {
+            let sd = s.sd.as_deref().unwrap();
+            assert_eq!(sd.image.len(), 8 << 20, "cfg image resized to 8MiB");
+            assert_eq!(&sd.image[..512], b0.as_slice(), "cfg sector 0 seeded");
+            assert_eq!(&sd.image[1024..1536], b2.as_slice(), "cfg sector 2 seeded");
+            assert_eq!(sd.image[1536], 0, "past cfg end zero-padded");
+        }
+        // Init dance the FatFs glue drives: CMD58 must report idle (R1=1)
+        // until ACMD41 clears it.
+        assert_eq!(sd_responses(&mut s, [0x40, 0, 0, 0, 0, 0x95], 1), [0x01], "CMD0 R1 idle");
+        assert_eq!(sd_responses(&mut s, [0x48, 0, 0, 0x01, 0xAA, 0xFF], 5), [0x01, 0, 0, 0x01, 0xAA], "CMD8 R7 echo");
+        assert_eq!(sd_responses(&mut s, [0x7A, 0, 0, 0, 0, 0xFF], 5), [0x01, 0x40, 0xFF, 0x80, 0x00], "CMD58 idle R1=1 + OCR");
+        assert_eq!(sd_responses(&mut s, [0x77, 0, 0, 0, 0, 0xFF], 1), [0x01], "CMD55 idle");
+        assert_eq!(sd_responses(&mut s, [0x69, 0x40, 0, 0, 0, 0xFF], 1), [0x00], "ACMD41 ready");
+        assert_eq!(sd_responses(&mut s, [0x7A, 0, 0, 0, 0, 0xFF], 5), [0x00, 0x40, 0xFF, 0x80, 0x00], "CMD58 ready R1=0 + OCR");
+        assert_eq!(sd_responses(&mut s, [0x6A, 0, 0, 0, 0, 0xFF], 1), [0x00], "CMD42 R1");
+
+        // CMD18 streaming read: sector 0 rides the command frame, then
+        // each further 0xFF-clocked frame pulls the next sector on demand
+        // (no CS release between — sd_responses would abort the stream).
+        let check_sector = |r: &[u8], data: &[u8], what: &str| {
+            assert_eq!(r[1], 0xFE, "{what} data token");
+            assert_eq!(&r[2..514], data, "{what} exact bytes");
+            let crc = crc16_sd(data);
+            assert_eq!((r[514], r[515]), ((crc >> 8) as u8, (crc & 0xFF) as u8), "{what} CRC16");
+        };
+        let r = sd_responses(&mut s, [0x52, 0, 0, 0, 0, 0xFF], 516);
+        assert_eq!(r[0], 0x00, "CMD18 R1");
+        check_sector(&r, &b0, "CMD18 sector 0");
+        let r = slave_xfer(&mut s, &[0xFF; 515]);
+        assert_eq!(&r[..515], &{
+            let mut v = vec![0xFE];
+            v.extend_from_slice(&b1);
+            let crc = crc16_sd(&b1);
+            v.push((crc >> 8) as u8);
+            v.push((crc & 0xFF) as u8);
+            v
+        }, "CMD18 sector 1 token stream");
+        let r = slave_xfer(&mut s, &[0xFF; 515]);
+        let mut expect2 = vec![0xFE];
+        expect2.extend_from_slice(&b2);
+        let crc2 = crc16_sd(&b2);
+        expect2.push((crc2 >> 8) as u8);
+        expect2.push((crc2 & 0xFF) as u8);
+        assert_eq!(&r[..515], expect2.as_slice(), "CMD18 sector 2 token stream");
+
+        // CMD12 at a sector boundary queues R1=0x00 and ends the stream.
+        let r = slave_xfer(&mut s, &[0x4C, 0, 0, 0, 0, 0xFF, 0xFF]);
+        assert_eq!(r[6], 0x00, "CMD12 R1 after boundary stop");
+        assert!(!s.sd.as_deref().unwrap().stream_r, "stream_r cleared by CMD12");
+
+        // CMD12 mid-sector: restart CMD18, clock only part of sector 0,
+        // then CMD12 — the queued remainder is dropped, R1 stays clean.
+        let _ = sd_responses(&mut s, [0x52, 0, 0, 0, 0, 0xFF], 10);
+        let r = slave_xfer(&mut s, &[0x4C, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(r[6], 0x00, "CMD12 R1 after mid-sector stop");
+        assert_eq!(r[7], 0xFF, "ready after CMD12 R1");
+        assert!(!s.sd.as_deref().unwrap().stream_r, "mid-sector CMD12 ends stream");
+
+        // CMD25 streaming write: two 0xFC blocks at sectors 3..4, 0xFD stop.
+        let (d3, d4) = (blk(0xA0), blk(0xC3));
+        assert_eq!(sd_responses(&mut s, [0x59, 0, 0, 0, 3, 0xFF], 1), [0x00], "CMD25 R1");
+        for data in [&d3, &d4] {
+            let mut tx = vec![0xFC];
+            tx.extend_from_slice(data);
+            tx.extend_from_slice(&[0xFF, 0xFF]); // block CRC16, model ignores
+            let _ = slave_xfer(&mut s, &tx);
+            assert_eq!(slave_xfer(&mut s, &[0xFF; 5]), [0x05, 0, 0, 0, 0], "CMD25 block accepted + busy");
+        }
+        let r = slave_xfer(&mut s, &[0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&r[1..5], &[0x00, 0x00, 0x00, 0x00], "CMD25 stop token busy");
+        assert_eq!(r[5], 0xFF, "ready after stop busy");
+        // Exact readback of both streamed blocks via CMD17.
+        let r = sd_responses(&mut s, [0x51, 0, 0, 0, 3, 0xFF], 516);
+        assert_eq!((r[0], r[1]), (0x00, 0xFE), "CMD17 R1 + token");
+        check_sector(&r, &d3, "CMD25 sector 3 readback");
+        let r = sd_responses(&mut s, [0x51, 0, 0, 0, 4, 0xFF], 516);
+        check_sector(&r, &d4, "CMD25 sector 4 readback");
     }
 
     fn cc_read(s: &mut SpiSlave, reg: u8) -> u8 {
@@ -2871,6 +3100,56 @@ mod tests {
         unsafe { crate::esp32sim_delete(p) };
     }
 
+    fn h2_write(p: *mut Emu, addr: u32, v: u32) {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: p is live and exclusively borrowed for this scope.
+        let emu = unsafe { &mut *p };
+        let MachineKind::H2(m) = &mut emu.m else { panic!("H2 bridge machine") };
+        m.bus.write32(addr, v).unwrap();
+    }
+
+    /// Sweep-B2 H2 LEDC bridge snapshot: a guest-programmed H2 LEDC channel (the Arduino
+    /// `ledcAttach(4,1000,8)` + `ledcWrite(4,128)` sequence through the IDF driver) must be
+    /// visible through esp32sim_bridge_pwm_hz/duty at 1000 Hz / 50%. The driver's AUTO clock
+    /// pick on the H2 is XTAL (SOC_LEDC_CLKS tries XTAL first, soc/esp32h2 clk_tree_defs.h:453)
+    /// and ledc_ll_set_slow_clk_sel encodes XTAL as LEDC_SCLK_SEL=0 (hal/esp32h2 ledc_ll.h:85-99);
+    /// the model decoded SEL with the C6 table (3=XTAL), so the source clock read 0 and this
+    /// snapshot never appeared (guest printed LEDC_ATTACH:1 + BZ=DONE, host stayed Silent/0 Hz).
+    #[test]
+    fn h2_bridge_pwm_snapshot_reports_guest_ledc() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32h2".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "H2 bridge factory");
+        // SAFETY: no snapshot before the guest programs anything.
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, -1.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, u32::MAX);
+        // PCR LEDC_CONF +0x3c: bus clock on, reset released (pcr_reg.h:468-490).
+        h2_write(p, 0x6009_603c, 1);
+        // PCR LEDC_SCLK_CONF +0x40: SCLK_EN bit 22, SEL=0 = XTAL (ledc_ll.h:85-99).
+        h2_write(p, 0x6009_6040, 1 << 22);
+        h2_write(p, 0x6009_1024, 1 << 4); // GPIO ENABLE_W1TS pin4
+        // LEDC timer0 (LEDC base 0x60008000): 8-bit, clk_div 32000 (Q8: 32 MHz -> 1000 Hz), PARA_UP.
+        h2_write(p, 0x6000_80a0, 8 | (32000 << 5) | (1 << 26));
+        h2_write(p, 0x6000_8008, 128 << 4); // CH0_DUTY: ledcWrite(128) at 8-bit resolution
+        h2_write(p, 0x6000_800c, 1 << 31); // DUTY_START
+        h2_write(p, 0x6000_8000, 4 | (1 << 4)); // SIG_OUT_EN | PARA_UP, timer 0
+        h2_write(p, 0x6009_1564, 0); // GPIO4 matrix: LEDC ch0 (H2 signal 0)
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::H2(m) = &mut emu.m else { panic!("H2 bridge machine") };
+            m.bus.tick(1_000_000); // duty latches at the first 1 ms timer wrap
+        }
+        // SAFETY: p live; bridge reads the machine bus snapshot.
+        assert_eq!(unsafe { esp32sim_bridge_pwm_hz(p, 4) }, 1000.0);
+        assert_eq!(unsafe { esp32sim_bridge_pwm_duty(p, 4) }, 32768);
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
     #[test]
     fn spi_slave_gpio_callback_edges_release_only_the_registered_cs() {
         use esp_soc::board::NoBoard;
@@ -3430,6 +3709,31 @@ mod tests {
     }
 
     #[test]
+    fn s31_bridge_coreboard1_applies_the_function_coreboard_1_preset() {
+        use crate::machine::MachineKind;
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"coreboard1".as_ptr(), 10, 16, 0) };
+        assert!(!p.is_null(), "coreboard1 bridge machine constructs");
+        // SAFETY: p is live and the query does not overlap mutable access.
+        assert_eq!(unsafe { crate::esp32sim_cpu_hz(p) }, 320e6, "S31 CPU clock");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::S31(m) = &mut emu.m else { panic!("S31 bridge machine") };
+            let inputs = m.bus.board_inputs.as_ref().expect("preset applied");
+            assert_eq!(inputs.psram_bytes, 16 << 20, "preset PSRAM size");
+            assert_eq!(inputs.psram_mode, Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]), "preset MR2 density 5");
+            assert_eq!(inputs.flash_id, [0xef, 0x40, 0x18], "preset 16 MiB NOR");
+            assert_eq!(m.bus.inner.psram_controller.mode(), Some([0x0c, 0x0d, 0xdd, 0x80, 0x20, 5]), "die mode attached");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+        // SAFETY: board literal readable for its length; a refused construction retains nothing.
+        let p = unsafe { crate::esp32sim_new_bridge(b"coreboard2".as_ptr(), 10, 16, 0) };
+        assert!(p.is_null(), "unknown board refused");
+    }
+
+    #[test]
     fn s31_bridge_i2c_staging_attaches_preboot_without_reset() {
         use crate::machine::MachineKind;
         // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
@@ -3450,6 +3754,119 @@ mod tests {
         assert_eq!(unsafe { esp32sim_bridge_i2c_regfile_set(p, 0, 0x43, 1, regs.as_ptr(), regs.len()) }, 0, "regfile staging");
         assert!(has(0x43), "regfile host device attaches pre-boot, without a guest reset");
         assert!(has(0x42), "first device survives the second attach refresh");
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// P4 bridge staging for I2C0 (board-bus 1), FE order: queue-stage both
+    /// buses, then regfile-stage both. The browser lane read Wire1 (I2C1,
+    /// board-bus 0) exact but Wire0 (I2C0, board-bus 1) NACKed the address
+    /// (P4_I2C_WIRE0:2) with the slave registered on bus 1. This stages the
+    /// same way natively and drives an I2C0 master write+read through the
+    /// staged regfile (mirror of esp32p4/tests/i2c_master_p4.rs port 0,
+    /// which attaches the slave directly and passes).
+    #[test]
+    fn p4_bridge_i2c0_regfile_staging_serves_master_readback() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare P4 bridge machine constructs");
+        let queue = [0xffu8; 32];
+        for bus in [0u32, 1] {
+            assert_eq!(unsafe { esp32sim_bridge_i2c_set(p, bus, 0x68, queue.as_ptr(), queue.len()) }, 0, "queue staging bus {bus}");
+        }
+        let mut shadow = [0u8; 0x12];
+        shadow[0x10] = 0xA5;
+        for bus in [0u32, 1] {
+            assert_eq!(unsafe { esp32sim_bridge_i2c_regfile_set(p, bus, 0x68, 1, shadow.as_ptr(), shadow.len()) }, 0, "regfile staging bus {bus}");
+        }
+        {
+            let emu = unsafe { &mut *p };
+            assert!(!emu.booted, "still pre-boot");
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            assert!(m.bus.periph.i2c0.has_device(0x68), "bus-1 regfile device attached to I2C0");
+            assert!(m.bus.periph.i2c1.has_device(0x68), "bus-0 regfile device attached to I2C1");
+        }
+        // IDF-sequence I2C0 master transaction against the staged regfile.
+        const HP_CLKRST: u32 = 0x500E_6000;
+        const IO_MUX: u32 = 0x500E_1000;
+        const I2C0: u32 = 0x500C_4000;
+        fn wr(b: &mut esp32p4::bus::SocBus, addr: u32, v: u32) { b.write32(addr, v).unwrap(); }
+        fn rd(b: &mut esp32p4::bus::SocBus, addr: u32) -> u32 { b.read32(addr).unwrap() }
+        fn complete(b: &mut esp32p4::bus::SocBus, what: &str) {
+            for _ in 0..200 {
+                b.tick(24_000);
+                let raw = rd(b, I2C0 + 0x20);
+                if raw & (1 << 7) != 0 {
+                    assert_eq!(raw & (1 << 10), 0, "{what}: NACK, INT_RAW={raw:#x}");
+                    return;
+                }
+                assert_eq!(raw & (1 << 10), 0, "{what}: NACK mid-transfer, INT_RAW={raw:#x}");
+            }
+            panic!("{what}: no TRANS_COMPLETE, INT_RAW={:#x}", rd(b, I2C0 + 0x20));
+        }
+        {
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            let b = &mut m.bus;
+            // i2c_ll bring-up for port 0 (i2c_master_p4.rs).
+            let v = rd(b, HP_CLKRST + 0x1c) | (1 << 12); // SOC_CLK_CTRL2 I2C0 APB gate
+            wr(b, HP_CLKRST + 0x1c, v);
+            let v = (rd(b, HP_CLKRST + 0x40) & !(0xff << 2) & !(1 << 0)) | (1 << 1) | (9 << 2); // PERI_CLK_CTRL10 div9+en
+            wr(b, HP_CLKRST + 0x40, v);
+            let v = rd(b, HP_CLKRST + 0xc4) | (1 << 22); // HP_RST_EN1 I2C0 reset
+            wr(b, HP_CLKRST + 0xc4, v);
+            wr(b, HP_CLKRST + 0xc4, v & !(1 << 22));
+            for pad in [7u32, 8] { wr(b, IO_MUX + 4 + 4 * pad, (1 << 9) | (1 << 7)); }
+            wr(b, I2C0 + 0x04, (1 << 4) | 1 | (1 << 1) | (1 << 10)); // CTR master, force outs, FSM rst
+            wr(b, I2C0 + 0x04, (1 << 4) | 1 | (1 << 1));
+            wr(b, I2C0 + 0x18, (1 << 13) | (1 << 12)); // FIFO_CONF tx/rx rst
+            wr(b, I2C0, 39); wr(b, I2C0 + 0x38, 39);
+            wr(b, I2C0 + 0x3c, 9); wr(b, I2C0 + 0x40, 9); wr(b, I2C0 + 0x48, 9);
+            wr(b, I2C0 + 0x28, (1 << 7) | (1 << 10) | (1 << 3)); // INT_ENA
+            // Write reg 0x10 = 0x5A.
+            for byte in [0x68u32 << 1, 0x10, 0x5A] { wr(b, I2C0 + 0x1c, byte); }
+            wr(b, I2C0 + 0x58, 6 << 11);
+            wr(b, I2C0 + 0x5c, (1 << 11) | (1 << 8) | 3);
+            wr(b, I2C0 + 0x60, 2 << 11);
+            wr(b, I2C0 + 0x64, 4 << 11);
+            wr(b, I2C0 + 0x04, (1 << 4) | 1 | (1 << 1) | (1 << 11) | (1 << 5));
+            complete(b, "I2C0 bridge write");
+            // Read reg 0x10 back.
+            wr(b, I2C0 + 0x24, (1 << 7) | (1 << 3));
+            for byte in [0x68u32 << 1, 0x10, (0x68u32 << 1) | 1] { wr(b, I2C0 + 0x1c, byte); }
+            wr(b, I2C0 + 0x58, 6 << 11);
+            wr(b, I2C0 + 0x5c, (1 << 11) | (1 << 8) | 2);
+            wr(b, I2C0 + 0x60, 6 << 11);
+            wr(b, I2C0 + 0x64, (3 << 11) | 1);
+            wr(b, I2C0 + 0x68, 2 << 11);
+            wr(b, I2C0 + 0x6c, 4 << 11);
+            wr(b, I2C0 + 0x04, (1 << 4) | 1 | (1 << 1) | (1 << 11) | (1 << 5));
+            complete(b, "I2C0 bridge read");
+            assert_eq!(rd(b, I2C0 + 0x1c), 0x5A, "reg 0x10 readback through staged regfile");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
+    }
+
+    /// Convention pin: P4 board-bus 0 maps to I2C1 and board-bus 1 to I2C0
+    /// (esp32p4 attach_board_devices). Staging a slave only on bus 0 — the
+    /// pre-5c227b89 FE runner behaviour — leaves I2C0 with no device to ACK
+    /// (the reproof-2 browser Wire0 NACK), while I2C1 serves it. The engine
+    /// side is correct iff bus-1 registration lands on I2C0, asserted above.
+    #[test]
+    fn p4_bridge_bus0_only_staging_leaves_i2c0_unserved() {
+        use crate::machine::MachineKind;
+        // SAFETY: as above.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "bare P4 bridge machine constructs");
+        let regs = [0u8; 4];
+        assert_eq!(unsafe { esp32sim_bridge_i2c_regfile_set(p, 0, 0x68, 1, regs.as_ptr(), regs.len()) }, 0, "bus-0 staging");
+        let emu = unsafe { &mut *p };
+        let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+        assert!(m.bus.periph.i2c1.has_device(0x68), "bus 0 serves I2C1");
+        assert!(!m.bus.periph.i2c0.has_device(0x68), "bus 0 does not serve I2C0 (needs bus-1 registration)");
         // SAFETY: p is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(p) };
     }
@@ -3603,10 +4020,11 @@ mod tests {
         unsafe { crate::esp32sim_delete(p) };
     }
 
-    /// `esp32sim_bridge_temp_set` (millidegrees C): the classic/S3/S31 TSENS
-    /// models surface the host value at their guest read points (raw8 =
-    /// 128 + 2*(T-25), so 37.5 C -> 153); C5/C6 have no TSENS model in-engine
-    /// and refuse (-1), as does a null emulator.
+    /// `esp32sim_bridge_temp_set` (millidegrees C): every chip's TSENS model
+    /// surfaces the host value at its guest read point, each inverted from its
+    /// guest conversion (classic: round(32 + 1.8T) = 100 at 37.5 C; S3/S31/C3/
+    /// C6/C5/H2/P4: round((T + 20.52)/0.4386) = 132, factors computed in-test);
+    /// a null emulator still refuses (-1).
     #[test]
     fn bridge_temp_set_drives_tsens_guest_reads() {
         use crate::machine::MachineKind;
@@ -3627,7 +4045,7 @@ mod tests {
             let MachineKind::Esp32(m) = &mut emu.m else { panic!("classic bridge machine") };
             let v = m.bus.read32(0x3ff4_8844).unwrap();
             assert_ne!(v & (1 << 30), 0, "TSENS_RDY_OUT set");
-            assert_eq!((v >> 22) & 0xff, 153, "37.5 C -> raw8 153");
+            assert_eq!((v >> 22) & 0xff, 100, "37.5 C -> raw8 round(32 + 1.8*37.5) = 100 (guest (100-32)/1.8 = 37.8 C)");
         }
         // SAFETY: p is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(p) };
@@ -3644,7 +4062,7 @@ mod tests {
             let MachineKind::S3(m) = &mut emu.m else { panic!("S3 bridge machine") };
             let v = m.bus.periph.read32(0x6000_8000 + 0x850);
             assert_ne!(v & (1 << 8), 0, "TSENS_READY set");
-            assert_eq!(v & 0xff, 153, "37.5 C -> raw8 153");
+            assert_eq!(v & 0xff, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386) = 132 (guest degree 37)");
         }
         // SAFETY: p is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(p) };
@@ -3663,22 +4081,61 @@ mod tests {
             m.bus.write32(base, (1 << 22) | (1 << 12)).unwrap();
             let v = m.bus.read32(base).unwrap();
             assert_ne!(v & (1 << 8), 0, "TSENS_READY set");
-            assert_eq!(v & 0xff, 153, "37.5 C -> raw8 153");
+            assert_eq!(v & 0xff, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386) = 132 (guest degree 37)");
         }
         // SAFETY: p is live, uniquely owned, and not subsequently used.
         unsafe { crate::esp32sim_delete(p) };
 
-        // C5/C6: no consumable TSENS model in-engine — the seam refuses (-1)
-        // rather than inventing silicon behavior.
-        for board in [b"esp32c5".as_slice(), b"esp32c6".as_slice()] {
+        // C3/C6/C5/H2: APB_TSENS_CTRL (+0x58 of each chip's APB_SARADC base —
+        // C3 0x60040000, the rest 0x6000E000) carries TSENS_OUT [7:0]. The seam
+        // now serves all four (rc 0); expected raw computed in-test from the
+        // sourced IDF factors 0.4386/20.52.
+        let expected = ((37.5f32 + 20.52) / 0.4386).round() as u32;
+        assert_eq!(expected, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386) = 132 (guest degree 37)");
+        for (board, addr) in [
+            (b"esp32c3".as_slice(), 0x6004_0058u32),
+            (b"esp32c6".as_slice(), 0x6000_e058),
+            (b"esp32c5".as_slice(), 0x6000_e058),
+            (b"esp32h2".as_slice(), 0x6000_e058),
+        ] {
             // SAFETY: board slice readable for its length; ptr exclusively owned until delete.
             let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
             assert!(!p.is_null(), "bridge factory for {}", String::from_utf8_lossy(board));
-            // SAFETY: p is live and exclusively borrowed for this call.
-            assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, -1, "{} refuses: no TSENS model", String::from_utf8_lossy(board));
+            // SAFETY: p is live and exclusively borrowed for these calls.
+            assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, 0, "{} accepts host temp", String::from_utf8_lossy(board));
+            {
+                // SAFETY: p is live and exclusively borrowed for this scope.
+                let emu = unsafe { &mut *p };
+                let v = match &mut emu.m {
+                    MachineKind::C3(m) => m.bus.periph.read32(addr),
+                    MachineKind::C6(m) => m.bus.periph.read32(addr),
+                    MachineKind::C5(m) => m.bus.periph.read32(addr),
+                    MachineKind::H2(m) => m.bus.periph.read32(addr),
+                    _ => panic!("expected C3/C6/C5/H2 bridge machine for {}", String::from_utf8_lossy(board)),
+                };
+                assert_eq!(v & 0xff, expected, "{} TSENS_OUT raw8 at {:#x}", String::from_utf8_lossy(board), addr);
+            }
             // SAFETY: p is live, uniquely owned, and not subsequently used.
             unsafe { crate::esp32sim_delete(p) };
         }
+
+        // P4: LP_TSENS TSENS_CTRL at 0x5012F000 asserts READY once POWER_UP is set.
+        // SAFETY: board literal readable for its length; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"esp32p4".as_ptr(), 7, 4, 0) };
+        assert!(!p.is_null(), "P4 bridge machine constructs");
+        // SAFETY: p is live and exclusively borrowed for these calls.
+        assert_eq!(unsafe { esp32sim_bridge_temp_set(p, 37_500) }, 0, "P4 accepts host temp");
+        {
+            // SAFETY: p is live and exclusively borrowed for this scope.
+            let emu = unsafe { &mut *p };
+            let MachineKind::P4(m) = &mut emu.m else { panic!("P4 bridge machine") };
+            m.bus.periph.write32(0x5012_f000, (1 << 22) | (6 << 14)); // POWER_UP | CLK_DIV=6
+            let v = m.bus.periph.read32(0x5012_f000);
+            assert_ne!(v & (1 << 8), 0, "P4 TSENS_READY set");
+            assert_eq!(v & 0xff, expected, "P4 TSENS_OUT raw8 (guest degree 37)");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
     }
 
     #[test]
@@ -3972,5 +4429,73 @@ mod tests {
             unsafe { crate::esp32sim_delete(q) };
         }
         assert_eq!(miso[2..], [0xaau8; 2], "refusals never touched the MISO tail");
+    }
+
+    /// SLC bridge dispatch arms: classic/C6/C5 share the packet-queue call shape and
+    /// rc parity (0 queued, 1 refused: empty/over-cap/full); the S3 stays refused (no
+    /// sourced SLC map). On C6/C5 a guest send packet completed through the SLC
+    /// registers also drains framed (`[len u32le][payload]`) by the take export.
+    #[test]
+    fn slc_bridge_queue_rc_parity_classic_c6_c5_and_s3_refused() {
+        use crate::machine::MachineKind;
+        use emu_core::Bus as _;
+        let mut out = [0u8; 64];
+        for board in [b"esp32".as_slice(), b"esp32c6".as_slice(), b"esp32c5".as_slice()] {
+            // SAFETY: board literal readable; ptr exclusively owned until delete.
+            let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
+            assert!(!p.is_null(), "bridge factory for {board:?}");
+            // SAFETY: p live; buffers readable/writable for their stated lengths.
+            unsafe {
+                assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 0), 1, "empty refused");
+                assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 16_385), 1, "over the 16 KiB cap refused");
+                assert_eq!(esp32sim_bridge_slc_host_push(p, std::ptr::null(), 2), 1, "null refused");
+                assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 2), 0, "queued");
+                assert_eq!(esp32sim_bridge_slc_take(p, out.as_mut_ptr(), out.len() as u32), 0, "no guest packet completed");
+                for _ in 1..64 { assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 2), 0, "queueing to cap"); }
+                assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 2), 1, "65th packet refused (queue full)");
+                assert_eq!(esp32sim_bridge_slc_take(p, out.as_mut_ptr(), 3), 0, "cap under a frame header");
+                assert_eq!(esp32sim_bridge_slc_take(p, std::ptr::null_mut(), 64), 0, "null out refused");
+            }
+            if board != b"esp32".as_slice() {
+                // C6/C5 guest send: one owned EOF descriptor on the rx link, started
+                // through the SLC registers (0x60017000 + LINK_ADDR/LINK), completes
+                // the packet the take export then drains framed.
+                // SAFETY: p live and exclusively borrowed for this scope.
+                let emu = unsafe { &mut *p };
+                const AT: u32 = 0x4081_0000;
+                match &mut emu.m {
+                    MachineKind::C6(m) => {
+                        for (o, v) in [(0, 8 | 5 << 14 | 1 << 30 | 1 << 31), (4, AT + 0x100), (8, 0)] { m.bus.write32(AT + o, v).unwrap(); }
+                        for (i, b) in b"hello".iter().enumerate() { m.bus.write8(AT + 0x100 + i as u32, *b).unwrap(); }
+                        m.bus.write32(0x6001_7040, AT).unwrap(); // SLC RX_LINK_ADDR
+                        m.bus.write32(0x6001_703c, 1 << 29).unwrap(); // RX_LINK START
+                    }
+                    MachineKind::C5(m) => {
+                        for (o, v) in [(0, 8 | 5 << 14 | 1 << 30 | 1 << 31), (4, AT + 0x100), (8, 0)] { m.bus.write32(AT + o, v).unwrap(); }
+                        for (i, b) in b"hello".iter().enumerate() { m.bus.write8(AT + 0x100 + i as u32, *b).unwrap(); }
+                        m.bus.write32(0x6001_7040, AT).unwrap();
+                        m.bus.write32(0x6001_703c, 1 << 29).unwrap();
+                    }
+                    _ => panic!("C6/C5 bridge machine"),
+                }
+                // SAFETY: p live; out writable for its length.
+                let n = unsafe { esp32sim_bridge_slc_take(p, out.as_mut_ptr(), out.len() as u32) };
+                assert_eq!(n, 9, "one framed packet");
+                assert_eq!(&out[..9], &[5, 0, 0, 0, b'h', b'e', b'l', b'l', b'o']);
+            }
+            // SAFETY: p is live, uniquely owned, and not subsequently used.
+            unsafe { crate::esp32sim_delete(p) };
+        }
+        // S3: no SLC slave map (esp-periph sdio block notes) — both exports refuse.
+        // SAFETY: board literal readable; ptr exclusively owned until delete.
+        let p = unsafe { crate::esp32sim_new_bridge(b"none".as_ptr(), 4, 4, 0) };
+        assert!(!p.is_null(), "S3 bridge factory");
+        // SAFETY: p live; buffers readable/writable for their stated lengths.
+        unsafe {
+            assert_eq!(esp32sim_bridge_slc_host_push(p, b"hi".as_ptr(), 2), 1, "S3 refused");
+            assert_eq!(esp32sim_bridge_slc_take(p, out.as_mut_ptr(), out.len() as u32), 0, "S3 refused");
+        }
+        // SAFETY: p is live, uniquely owned, and not subsequently used.
+        unsafe { crate::esp32sim_delete(p) };
     }
 }

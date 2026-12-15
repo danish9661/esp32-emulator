@@ -221,6 +221,7 @@ impl esp_soc::SocBus for SocBus {
         self.ble.restore_flash(&mut self.flash);
         self.ble.reset(self.cycles, periph::CPU_HZ);
         let cause = self.periph.rtc.reset_cause;
+        let host_temp = self.periph.adc.temperature_celsius();
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac));
         let p = &mut self.periph;
         p.wifi.link = old.wifi.link.surviving_reboot();
@@ -233,6 +234,7 @@ impl esp_soc::SocBus for SocBus {
         p.i2s0.keep_rx_input(&mut old.i2s0);
         p.i2s0.take_capture(&mut old.i2s0);   // host TX capture is not chip state
         p.adc.analog = old.adc.analog;
+        if let Some(t) = host_temp { p.adc.set_temperature_celsius(t); } // host ambient survives a chip reset
         p.adc.analog.set_stream_clock_offset(self.cycles); // the new peripheral clock starts at zero
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
@@ -282,6 +284,7 @@ impl esp_soc::SocBus for SocBus {
         self.periph.adc.analog.set_stream_clock_offset(offset);
     }
     fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { pin <= 5 && self.periph.adc.analog.set_raw(pin, raw) }
+    fn temp_set(&mut self, millidegrees: i32) -> bool { self.periph.adc.set_temperature_celsius(millidegrees as f32 / 1000.0) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
         (pin <= 5).then(|| self.periph.adc.analog.observation(pin))
     }
@@ -343,5 +346,40 @@ impl SocBus {
         if !self.board_edges { return timer; }
         let board = self.board.next_deadline().map(|t| t.saturating_sub(self.cycles).max(1));
         match (timer, board) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::bus::SocBus;
+    use esp_soc::SocBus as _;
+
+    /// APB_TSENS_CTRL at DR_REG_APB_SARADC_BASE 0x60040000 + 0x58 (IDF v5.5.4
+    /// soc/esp32c3/register/soc/apb_saradc_reg.h:549, reg_base.h:45): TSENS_OUT
+    /// [7:0] is what `temperature_sensor_ll_get_raw_value` reads (hal/esp32c3
+    /// temperature_sensor_ll.h:112-115). Unset, the register-RAM stub reads back
+    /// verbatim; the host seam inverts the IDF guest conversion (factor triple
+    /// hal/esp32c3 temperature_sensor_ll.h:33-35) at DAC offset 0.
+    const TSENS_CTRL: u32 = 0x6004_0058;
+
+    #[test]
+    fn tsens_host_seam_drives_apb_tsens_ctrl_and_survives_reboot() {
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        let ctrl = (1 << 22) | (6 << 14) | 0x5a; // TSENS_PU | CLK_DIV=6 | stub out byte
+        bus.periph.write32(TSENS_CTRL, ctrl);
+        assert_eq!(bus.periph.read32(TSENS_CTRL), ctrl, "unset: stub readback unchanged");
+        assert!(!bus.periph.adc.set_temperature_celsius(f32::NAN), "non-finite refused at the model");
+        assert_eq!(bus.periph.read32(TSENS_CTRL), ctrl, "refusal keeps the stub");
+        let expected = ((37.5f32 + 20.52) / 0.4386).round() as u32;
+        assert_eq!(expected, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386)");
+        assert!(bus.temp_set(37_500), "C3 accepts the host temperature seam");
+        let v = bus.periph.read32(TSENS_CTRL);
+        assert_eq!(v & 0xff, expected, "TSENS_OUT carries the inverted-IDF raw");
+        assert_eq!(v & !0xff, ctrl & !0xff, "PU/CLK_DIV bits preserved");
+        let degree = (0.4386 * expected as f32 - 20.52) as i32;
+        assert!((degree as f32 - 37.5).abs() <= 1.0, "guest reads {degree} C for a 37.5 C host");
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        bus.periph.write32(TSENS_CTRL, (1 << 22) | (6 << 14));
+        assert_eq!(bus.periph.read32(TSENS_CTRL) & 0xff, expected, "host ambient survives a chip reset");
     }
 }

@@ -6,8 +6,9 @@
 use emu_core::Fault;
 pub use esp_periph::sdmmc::{SdCmdError, SdDataError, SdResponse};
 pub use esp_periph::sdio::{
-    host, hint, slc, sint, CardState, DmaMem, SdioSlave, SdioStats, CARD_CAP, CFG_DATA0_RESET, CFG_DATA1_RESET, CIS_ADDR,
-    CIS_TAIL, FIFO_END, FIFO_START, HIGHSPEED_ENABLE, HINF, HOST, IOREADY1, IO_OCR, IO_FUNCTIONS, SDIO_INT_MASK, SLC,
+    host, hint, slc, sint, CardState, DmaMem, SdioSlave, SdioStats, BRIDGE_MAX_FRAME, BRIDGE_QUEUE_CAP, CARD_CAP, CFG_DATA0_RESET,
+    CFG_DATA1_RESET, CIS_ADDR, CIS_TAIL, FIFO_END, FIFO_START, HIGHSPEED_ENABLE, HINF, HOST, IOREADY1, IO_OCR, IO_FUNCTIONS,
+    SDIO_INT_MASK, SLC,
 };
 #[cfg(test)]
 use esp_periph::Device;
@@ -86,13 +87,43 @@ impl crate::bus::SocBus {
     pub fn sdio_interrupt(&self) -> bool { self.periph.optional.sdio.host_interrupt() }
     pub fn sdio_bus_width(&self) -> u8 { self.periph.optional.sdio.bus_width() }
 
-    /// After a write to SLC: the DMA reads the descriptor a link START pointed it at.
+    /// Host-bridge SLC seam (`esp32sim_bridge_slc_*`, mirroring the classic bus arm):
+    /// queue one host->guest packet for the receive (TX) link, then step so owned
+    /// descriptors fill now. False when the queue refuses it (empty, over the frame
+    /// cap, or 64 already queued) — the bridge reports that as its 1.
+    pub fn slc_host_push(&mut self, data: &[u8]) -> bool {
+        if !self.periph.optional.sdio.slave_host_push(data) { return false; }
+        self.slc_bridge_step();
+        true
+    }
+    /// Oldest completed guest->host packet's length, if any (steps first, so a packet
+    /// the guest finished since the last SLC write is visible).
+    pub fn slc_host_peek_len(&mut self) -> Option<usize> {
+        self.slc_bridge_step();
+        self.periph.optional.sdio.host_peek_len()
+    }
+    /// Pop the oldest completed guest->host packet, if any (steps first, as above).
+    pub fn slc_take_host_packet(&mut self) -> Option<Vec<u8>> {
+        self.slc_bridge_step();
+        self.periph.optional.sdio.take_host_packet()
+    }
+    #[cold]
+    #[inline(never)]
+    fn slc_bridge_step(&mut self) {
+        let mut mem = Sram { base: crate::bus::SRAM_LOW, bytes: &mut self.sram, ver: &mut self.code_ver[..crate::bus::SRAM_PAGES] };
+        self.periph.optional.sdio.bridge_step(&mut mem);
+        self.sdio_settle();
+    }
+
+    /// After a write to SLC: the DMA reads the descriptor a link START pointed it at,
+    /// and queued host-bridge packets cross any link the write started.
     #[cold]
     #[inline(never)]
     pub(crate) fn sdio_slc_write(&mut self) {
         if !self.periph.optional.sdio.dma_pending() { return; }
         let mut mem = Sram { base: crate::bus::SRAM_LOW, bytes: &mut self.sram, ver: &mut self.code_ver[..crate::bus::SRAM_PAGES] };
         self.periph.optional.sdio.run_dma(&mut mem);
+        self.periph.optional.sdio.bridge_step(&mut mem);
         self.sdio_settle();
     }
 

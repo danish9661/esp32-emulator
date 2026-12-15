@@ -65,6 +65,14 @@ const PSRAM_CODE: usize = FLASH_CODE + MMU_ENTRIES;
 /// components/soc/esp32p4/include/soc/soc.h:152-182, the same for every revision; MMU entries:
 /// ext_mem_defs.h:57-78.
 const CODE_PAGES: usize = PSRAM_CODE;
+/// The PSRAM array size a request sizes to, so the backing never falls short of
+/// what the guest reads from MR2 (see `resize_psram`): the density codes exist
+/// only for 4/8/16/32/64 MiB (`esp_periph::opi_psram_density`, the same AP-field
+/// table the hex driver decodes). Zero stays absent.
+pub(crate) fn coherent_psram_size(bytes: usize) -> usize {
+    if bytes == 0 { return 0; }
+    [4usize, 8, 16, 32, 64].iter().map(|mb| mb << 20).find(|&s| bytes <= s).unwrap_or(bytes)
+}
 /// Every bus starts its versions where no earlier bus's can still be.
 static CODE_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The code versions of `n` bytes written at offset `off` of the memory whose versions start at
@@ -197,6 +205,9 @@ pub struct SocBus {
     pub reset_request: Option<(usize, u32)>,
     /// where each core was when the reset took effect (`SocBus::note_core_pcs`)
     pub core_pcs: [u32; 2],
+    /// HP sleep state (sleep.rs): 0 awake, SLEEP_LIGHT/SLEEP_DEEP while the PMU
+    /// SLP_WAKEUP_CNTL0.SLEEP_REQ sequence is parked, cleared by the wake that ends it.
+    pub(crate) sleep_mode: u8,
 }
 
 impl SocBus {
@@ -208,7 +219,7 @@ impl SocBus {
             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
+            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], sleep_mode: 0,
         }
     }
 
@@ -252,8 +263,20 @@ impl SocBus {
 
     /// `bytes` of PSRAM (0 = none), zeroed, with a code version per page. The versions never
     /// shrink: compiled code reads them without a bounds check.
+    ///
+    /// The fitted size is coerced to a density the hex PSRAM's MR2 can report and
+    /// MR2 is reprogrammed to match: ESP-IDF sizes the chip from MR2's density
+    /// field alone (IDF v5.5.4 `esp_psram_impl_ap_hex.c`:466-470 — codes 1/3/5/7/6
+    /// for 32/64/128/256/512 Mbit), so leaving the reset density 7 (32 MiB) over
+    /// an 8 MiB array made the guest map 32 MiB and fault storing at physical
+    /// offset 8 MiB in `s_test_psram` (mirrors the S3 `coherent_psram_size` fix).
+    /// A nonzero request with no code rounds up to the smallest coded chip; a
+    /// request above the largest code keeps its size (MR2 then understates it,
+    /// and `SpiMem::set_psram_size` leaves the field), as on the S3.
     pub(crate) fn resize_psram(&mut self, bytes: usize) {
+        let bytes = coherent_psram_size(bytes);
         self.psram = vec![0; bytes];
+        self.periph.psram1.set_psram_size(bytes);
         let pages = CODE_PAGES + bytes.div_ceil(1 << CODE_PAGE_SHIFT);
         if pages > self.code_ver.len() { let epoch = self.code_ver[0]; self.code_ver.resize(pages, epoch); }
         self.invalidate_code();
@@ -369,6 +392,9 @@ impl SocBus {
         self.periph.write32(a, v);
         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
         if !resetting && self.periph.lp.sw_reset { self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc)); }
+        // HP sleep-entry hook (sleep.rs): PMU SLP_WAKEUP_CNTL0.SLEEP_REQ write
+        // (0x50115000 + 0x120 bit 31, pmu_reg.h:2341-2348), decode on write only
+        if a == 0x5011_5120 && v & (1 << 31) != 0 { self.enter_sleep(); }
         if self.periph.spi_exec { self.run_spi(); }
         if self.periph.psram_exec { self.run_psram(); }
         if self.periph.sdmmc.pending() { self.run_sdmmc(); }
@@ -473,6 +499,56 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
+    /// AES through the AXI-GDMA (trigger 4, SOC_GDMA_TRIG_PERIPH_AES0,
+    /// include/soc/gdma_channel.h:23; bus AXI, :43), the only way IDF's driver uses the
+    /// block on this chip (SOC_AES_SUPPORT_DMA/SOC_AES_GDMA, soc_caps.h:115,119;
+    /// mbedtls port/aes/dma/esp_aes_dma_core.c `esp_aes_process_dma`): the OUT chain is the
+    /// input, the cipher is the shared model's, the result goes into the IN chain, each
+    /// descriptor written back with its length, SUC_EOF on the last and the owner handed
+    /// to the CPU (the C6/H2 `aes_dma_step`, on the AXI-GDMA layout). The guest then polls
+    /// AES STATE == DONE (`aes_hal_wait_done`, hal/aes_hal.c) and the IN channel's raw
+    /// IN_DONE bit (`esp_crypto_shared_gdma_done`, port/crypto_shared_gdma/
+    /// esp_crypto_shared_gdma.c:250, `axi_dma_ll_rx_get_interrupt_status(..., true) & 1`),
+    /// both set here. A malformed chain ends the input where it is, with OUT_DSCR_ERR.
+    fn aes_dma_step(&mut self) {
+        self.periph.aes.dma_pending = false;
+        let (out_ch, in_ch) = { let g = &self.periph.axi_dma.gdma; (g.out_channel_for(4), g.in_channel_for(4)) };
+        if let (Some(out_ch), Some(in_ch)) = (out_ch, in_ch) {
+            let mut input = Vec::new();
+            {
+                let mut memory = AxiOut { mem: DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver }, channel: &mut self.periph.axi_dma.gdma.out[out_ch] };
+                let result = esp_periph::gdma::gather_out(&mut memory, usize::MAX, &mut input);
+                let c = &mut self.periph.axi_dma.gdma.out[out_ch];
+                c.running = false; c.buf_pos = 0;
+                match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; } Err(_) => c.int_raw |= 1 << 2 }
+            }
+            let output = self.periph.aes.transform_blocks(&input);
+            let mut channel = self.periph.axi_dma.gdma.inp[in_ch];
+            let mut irq_changed = false;
+            if channel.receive(self, &output, Some(output.len() as u32), false, Self::is_periph, &mut irq_changed) {
+                channel.running = false; channel.desc = 0;
+            }
+            self.periph.axi_dma.gdma.inp[in_ch] = channel;
+        }
+        self.periph.aes.state = 2;                                       // DONE
+        self.periph.aes.int_raw |= 1;
+        self.irq_dirty = true;
+    }
+
+    /// The EMAC DMA memory view (L2MEM direct, PSRAM through its MMU), as
+    /// `run_sdmmc`'s; a faulting range stops the walk with nothing delivered
+    /// for the incomplete frame (eth.rs). The guest driver allocates its
+    /// descriptor rings and buffers from internal RAM, which this covers.
+    pub(crate) fn eth_dma_read(&mut self, address: u32, buf: &mut [u8]) -> Result<(), Fault> {
+        let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        esp_periph::sdmmc::SdmmcMemory::read(&mut mem, address, buf)
+    }
+
+    pub(crate) fn eth_dma_write(&mut self, address: u32, data: &[u8]) -> Result<(), Fault> {
+        let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        esp_periph::sdmmc::SdmmcMemory::write(&mut mem, address, data)
+    }
+
     /// Physical routes of a GP-SPI2 transaction, decoded from the pads the way
     /// `esp_soc::pins::PinRoutes::spi_pins` does for the shared-pad chips (the P4 has no
     /// `ChipPins` entry and its matrix input select differs, so the decode runs locally over
@@ -537,6 +613,20 @@ impl SocBus {
             self.periph.spi2.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
+    }
+
+    /// Every routed pin of a completed RMT transmitter receives its frame (mirrored strips),
+    /// flipped where the pin's FUNC_OUT_SEL sets OUT_INV_SEL (gpio_reg.h bit 9).
+    #[cold]
+    #[inline(never)]
+    fn deliver_rmt_frames(&mut self) {
+        for (ch, bits) in std::mem::take(&mut self.periph.rmt.rmt.done) {
+            for (pin, invert) in self.periph.rmt_tx_pins(ch) {
+                if invert { self.board.rmt_frame(pin, &bits.iter().map(|b| !b).collect::<Vec<_>>()); }
+                else { self.board.rmt_frame(pin, &bits); }
+            }
+        }
+        self.irq_dirty = true;
     }
 
     /// Carry out the SDMMC command or IDMAC resume the last write started, on the slots'
@@ -673,12 +763,21 @@ impl SocBus {
         // board time first, its input edges after the peripherals (as the S3 bus does)
         let edges = self.board.uses_gpio_edges();
         if edges { self.board.advance_to(self.cycles); }
+        // RMT RX sampling seam (mirrors the C6/C5 buses): an enabled RX channel samples its
+        // routed matrix input (RMT_SIG_PAD_IN0 = 246, gpio_sig_map.h:461) over the ticks
+        // Dispatch::tick is about to advance. Gated on rx_active, so idle rounds pay one test.
+        if self.periph.rmt.rmt.rx_active() { let levels = self.periph.rmt_rx_levels(); self.periph.rmt.set_rx_levels(levels); }
         self.periph.tick(cycles as u64);
+        if !self.periph.rmt.rmt.done.is_empty() { self.deliver_rmt_frames(); }
         if self.uart_busy { self.pace_uart_input(cycles); }
         if self.periph.etm.any_enabled() { self.irq_dirty |= self.periph.etm_dispatch(); }
         if !self.periph.gpio.g.input_changes.is_empty() { self.pcnt_edges(); }
         if edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio.g, &mut self.gpio_events, self.cycles); }
         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
+        if self.periph.aes.dma_pending { self.aes_dma_step(); }
+        // GMAC descriptor walks (eth.rs): one flag test while idle (the DMA
+        // opmode word), the walk itself gated on the EMAC clock inside.
+        if self.periph.emac.active() { self.eth_step(); }
         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
         if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }
         if self.periph.usb_otg.pending() { self.run_usb(); }
@@ -769,7 +868,14 @@ impl Bus for SocBus {
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
         if self.uart_busy && self.ena_latency.tick(cycles as u64) { self.irq_dirty = true; }
+        // The PMU's HP_SLEEP state gates the timer groups' APB clock on silicon
+        // (guest-programmed icg_func, pmu_sleep_digital_init): the MWDT ladder —
+        // esp. the 300 ms interrupt watchdog — cannot expire mid-sleep-poll.
+        // Freeze TIMG for exactly the modelled sleep (sleep.rs; the H2 pattern).
+        if self.sleep_mode != 0 { for g in &mut self.periph.timg { g.frozen = true; } }
         self.devices(cycles);
+        if self.sleep_mode == 0 { for g in &mut self.periph.timg { g.frozen = false; } }
+        if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
         1
     }
     #[inline(always)]
@@ -820,6 +926,56 @@ mod tests {
         b.i2s1_tx(crate::periph::CPU_HZ);
         assert_eq!(b.periph.i2s1.pcm, [0x1111, 0x3333], "the first slot of each frame");
         assert!(b.periph.ahb_dma.gdma.out[0].int_raw & 1 << 3 != 0, "OUT_TOTAL_EOF");
+    }
+
+    /// The sweep-C2 crypto guest sequence (FE esp32-sweepc2.spec.js CRYPTO_CODE:
+    /// mbedtls_aes_setkey_enc(key 00..0f, 128) + mbedtls_aes_crypt_ecb(ENCRYPT) on
+    /// 00112233..ff, expecting 69c4e0d8...) through the registers IDF v5.5.4 drives on
+    /// the P4: AXI-GDMA TX/RX channels at trigger 4 started first
+    /// (`esp_crypto_shared_gdma_start_axi_ahb`, port/crypto_shared_gdma/
+    /// esp_crypto_shared_gdma.c:184), then `aes_hal_transform_dma_start`
+    /// (dma_enable, block num, block mode ECB via `aes_hal_mode_init`, trigger;
+    /// hal/aes_hal.c, hal/esp32p4/include/hal/aes_ll.h). Completion is what the guest
+    /// polls: AES STATE == DONE (0x4c) and the RX channel's raw IN_DONE bit
+    /// (`esp_crypto_shared_gdma_done`). Before the AES block was mounted at
+    /// 0x50090000 every write landed in register RAM, STATE never left idle and the
+    /// guest spun forever after its (working) SHA-256 print.
+    #[test]
+    fn aes_dma_trigger4_encrypts_the_fips197_vector() {
+        let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+        const AES: u32 = 0x5009_0000;
+        const AXI: u32 = 0x5008_A000;
+        let (desc_out, desc_in, pt, ct) = (0x4ff4_0000u32, 0x4ff4_0010, 0x4ff4_0100, 0x4ff4_0200);
+        let dw0 = |eof: u32| (1 << 31) | eof | (16 << 12) | 16;   // owner, size=length=16
+        for (a, v) in [(desc_out, dw0(1 << 30)), (desc_out + 4, pt), (desc_out + 8, 0),
+                       (desc_in, dw0(1 << 30)), (desc_in + 4, ct), (desc_in + 8, 0)] { b.write32(a, v).unwrap(); }
+        let plain: [u8; 16] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
+        for (i, x) in plain.iter().enumerate() { b.write8(pt + i as u32, *x).unwrap(); }
+        // AXI-GDMA channel 0 both directions: PERI_SEL 4 (AES0), LINK2 = chain head,
+        // LINK1 START (IN block at +0x00: LINK1 0x20 bit 2, LINK2 0x24; OUT at +0x138:
+        // LINK1 0x158 bit 1, LINK2 0x15c; PERI_SEL at +0x44 in each block).
+        for (a, v) in [(AXI + 0x44, 4), (AXI + 0x138 + 0x44, 4),
+                       (AXI + 0x24, desc_in), (AXI + 0x15c, desc_out),
+                       (AXI + 0x158, 1 << 1), (AXI + 0x20, 1 << 2)] { b.write32(a, v).unwrap(); }
+        // aes_hal_setkey(ENC, 16 bytes): mode 0, key words; mode_init ECB; dma start.
+        for i in 0..4u32 { b.write32(AES + 4 * i, u32::from_le_bytes([(4 * i) as u8, (4 * i + 1) as u8, (4 * i + 2) as u8, (4 * i + 3) as u8])).unwrap(); }
+        b.write32(AES + 0x40, 0).unwrap();        // MODE: encrypt, 128-bit
+        b.write32(AES + 0x94, 0).unwrap();        // BLOCK_MODE: ECB
+        b.write32(AES + 0x90, 1).unwrap();        // DMA_ENABLE
+        b.write32(AES + 0x98, 1).unwrap();        // BLOCK_NUM
+        b.write32(AES + 0x48, 1).unwrap();        // TRIGGER
+        assert!(b.periph.aes.dma_pending);
+        b.tick(64);
+        assert_eq!(b.read32(AES + 0x4c).unwrap(), 2, "STATE DONE, as aes_hal_wait_done polls");
+        assert_ne!(b.periph.aes.int_raw & 1, 0, "AES transform-done interrupt raw");
+        assert_ne!(b.read32(AXI).unwrap() & 1, 0, "IN INT_RAW IN_DONE, as esp_crypto_shared_gdma_done polls");
+        let got: Vec<u8> = (0..16).map(|i| b.read8(ct + i).unwrap()).collect();
+        assert_eq!(got, [0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a],
+                   "FIPS-197 AES-128 KAT (the sweep sketch's 69c4e0d8... vector)");
+        // DMA_EXIT + DMA release, as aes_hal_transform_dma_finish issues them.
+        b.write32(AES + 0xb8, 0).unwrap();
+        b.write32(AES + 0x90, 0).unwrap();
+        assert_eq!(b.read32(AES + 0x4c).unwrap(), 0, "STATE idle after DMA_EXIT");
     }
 
     #[test]
@@ -1143,7 +1299,7 @@ mod tests {
         assert_eq!(b.fetch(FLASH_LOW + 0x1_0020), Ok([0x13, 0, 0, 0]));
         assert_eq!((b.code_page(0x5000_0000), b.code_page(L2MEM_HIGH), b.code_page(PSRAM_LOW + 0x3_0000)), (u32::MAX, u32::MAX, u32::MAX), "no version outside fetchable memory");
         let n = b.page_versions().len();
-        b.resize_psram(0x1000);
+        b.resize_psram(0);   // a nonzero request now coheres up to the smallest coded chip (4 MiB)
         assert_eq!(b.page_versions().len(), n, "the versions never shrink");
         assert_eq!(b.code_page(PSRAM_LOW), u32::MAX, "nor give a version to PSRAM that is gone");
     }

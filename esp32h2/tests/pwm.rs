@@ -6,7 +6,7 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     let b = &mut m.bus;
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x6009603c, 1);
-    b.periph.write32(0x60096040, (1 << 22) | (3 << 20));
+    b.periph.write32(0x60096040, 1 << 22); // LEDC_SCLK_EN, SEL=0: XTAL (H2 ledc_ll encoding)
     b.periph.write32(0x60091024, 1 << 4);
     b.periph.write32(0x600080d0, 3);
     b.periph.write32(0x600080a0, 8 | (256 << 5) | (1 << 26));
@@ -22,15 +22,17 @@ fn ledc_matrix_clock_reset_and_block_wiring() {
     b.periph.write32(0x6009603c, 0);
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x6009603c, 1);
-    b.periph.write32(0x60096040, (1 << 22) | (3 << 20));
+    b.periph.write32(0x60096040, 1 << 22);
     assert_eq!(b.pwm_output(4), Some((125000.0, 49151)));
-    for (sel, hz) in [(1, 96_000_000.0), (2, 17_500_000.0), (3, 32_000_000.0)] { // H2 LEDC_SCLK_SEL: 1=PLL_F96M
+    // H2 LEDC_SCLK_SEL per hal/esp32h2/include/hal/ledc_ll.h:85-122 (the guest encoding):
+    // 0=XTAL, 1=RC_FAST, 2=PLL_DIV (PLL_F96M). Not the C6 table (1=PLL, 2=FOSC, 3=XTAL).
+    for (sel, hz) in [(0, 32_000_000.0), (1, 17_500_000.0), (2, 96_000_000.0)] {
         b.periph.write32(0x60096040, (1 << 22) | (sel << 20));
         assert_eq!(b.pwm_output(4), Some((hz / 256.0, 49151)));
     }
-    b.periph.write32(0x60096040, 3 << 20);
+    b.periph.write32(0x60096040, 2 << 20); // SCLK_EN clear
     assert!(b.pwm_output(4).is_none());
-    b.periph.write32(0x60096040, (1 << 22) | (3 << 20));
+    b.periph.write32(0x60096040, (1 << 22) | (3 << 20)); // SEL=3: no guest source, clock reads 0
     b.periph.write32(0x6009603c, 3);
     assert!(b.pwm_output(4).is_none());
     b.periph.write32(0x6009603c, 1);

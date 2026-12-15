@@ -27,6 +27,8 @@ pub const SLEEP_REGS_C3: SleepRegs = SleepRegs { wakeup_state: 0x3c, ena_shift: 
 /// `esp_restart()` on ESP-IDF 5.x arms this watchdog and spins until it resets the chip.
 pub struct RtcCntl { pub ram: RegRam, pub slow_ticks: u64, pub time_latch: u64, pub sw_reset: bool, pub reset_cause: u32,
                      wdt_base: u32, wdt_count: u64, wdt_stage: usize, wdt_unlocked: bool,
+                     /// S3/C3 only: leftover half of the fixed slow/2 WDT divider (see `wdt_tick`).
+                     wdt_half: u8,
                      /// S3 only: the SENS block at +0x800 converts on SAR_MEAS1_START (see `sens_meas`); the chip refreshes
                      /// `now_cycles` before each access so a waveform source is sampled at the right emulated time.
                      /// S3 only (sens_adc): host-set touch pads 1..=14 touched state, and the PAD_ACTIVE mask it last measured.
@@ -81,11 +83,24 @@ impl RtcCntl {
     /// The host temperature currently stored, if any (chip reboot carries it
     /// across, like the analog/touch host seams).
     pub fn temperature_celsius(&self) -> Option<f32> { self.temperature_celsius }
-    /// TSENS_OUT raw8 for the +0x850 read: the classic/S31 inferred transfer
-    /// (128 + 2*(T-25), clamped 0..=255) when a host value is set, else the
-    /// fixed 0x80 room-temperature boot stub this model always served.
+    /// TSENS_OUT raw8 for the +0x850 read, inverted from the IDF guest conversion:
+    /// `degree = 0.4386*raw - 27.88*offset - 20.52` (esp_hw_support
+    /// sar_periph_ctrl_common.c:97-100; factors in hal/esp32s3
+    /// temperature_sensor_ll.h:30-32), then `celsius = degree - deltaT/10` with the
+    /// eFuse deltaT (esp_driver_tsens temperature_sensor.c:293-300,302-309). This model
+    /// assumes the default attribute index 2 (offset 0, range -10..80 C;
+    /// soc/esp32s3/temperature_sensor_periph.c:12-18) — the range the Arduino default
+    /// config (10..50 C) selects — and deltaT = 0, which is what an unprogrammed
+    /// eFuse yields in-sim (esp_efuse_rtc_calib_get_tsens_val returns 0.0 when the
+    /// calib version field is not 1; components/efuse/esp32s3/esp_efuse_rtc_calib.c:101-118).
+    /// FEEDBACK GAP: the guest programs other ranges' DAC offsets through regi2c
+    /// (temperature_sensor_ll_set_range -> I2C_SARADC_TSENS_DAC; soc/esp32s3
+    /// regi2c_saradc.h:73-75) and the driver auto-ranges outside -10..80 C; this RTC
+    /// model does not consume the regi2c DAC, so out-of-range host temperatures
+    /// saturate at the raw8 clamp instead of tracking the DAC-shifted encoding.
+    /// Unset: the fixed 0x80 room-temperature boot stub this model always served.
     fn temp_raw(&self) -> u32 {
-        self.temperature_celsius.map_or(0x80, |t| (128.0 + (t - 25.0) * 2.0).round().clamp(0.0, 255.0) as u32)
+        self.temperature_celsius.map_or(0x80, |t| ((t + 20.52) / 0.4386).round().clamp(0.0, 255.0) as u32)
     }
     /// One-shot touch measurement (SENS at +0x800, gated on sens_adc): counts follow the
     /// classic model (1000 untouched, 300 touched, 0 disabled), clamped to the 22-bit
@@ -110,11 +125,28 @@ impl RtcCntl {
         self.ram.write(0x89c, (1 << 31) | u32::from(active));
     }
     fn request_reset(&mut self, cause: u32) { if !self.sw_reset { self.sw_reset = true; self.reset_cause = cause; } }
-    /// Advance the watchdog by RTC slow-clock ticks.
+    /// Advance the watchdog by RTC slow-clock ticks. On the S3/C3 layout
+    /// (wdt_base 0x98/0x90; no WDT_CLK_PRESCALE field in WDTCONFIG0,
+    /// rtc_cntl_reg.h) the watchdog counter runs at slow_clk/2: the ROM
+    /// `wdt_hal_config_stage` stores stage-0 timeouts shifted right by one
+    /// (esp32s3 ROM 0x400477fc: `srli timeout,1` on the stage-0 path), so a
+    /// HOLD register value counts half-speed slow ticks. Counting 1:1 made
+    /// the light-sleep safety net (IDF sleep_modes.c arms stage 0 at
+    /// 1000 ms of slow ticks, stored halved) fire at ~453 ms of engine time,
+    /// before the 500 ms timer wake it guards (native S3/C3 repro:
+    /// SLEEP_ENTER -> rst:0x10 loop). Classic (0x8c) keeps its 1:1 count:
+    /// its WDTCONFIG0 carries the prescale field the ROM programs, and the
+    /// classic suites pass on the current semantics.
     pub fn wdt_tick(&mut self, ticks: u64) {
         let conf0 = self.ram.read(self.wdt_base);
         if conf0 & (1 << 31) == 0 { return; }
-        self.wdt_count += ticks;
+        if self.wdt_base == 0x8c {
+            self.wdt_count += ticks;
+        } else {
+            let total = self.wdt_half as u64 + ticks;
+            self.wdt_count += total / 2;
+            self.wdt_half = (total & 1) as u8;
+        }
         while self.wdt_stage < 4 {
             let timeout = self.ram.read(self.wdt_base + 4 + 4 * self.wdt_stage as u32) as u64;
             let action = (conf0 >> (28 - 3 * self.wdt_stage as u32)) & 7;
@@ -135,7 +167,7 @@ impl RtcCntl {
     pub fn new() -> Self { let mut r = Self::with_wdt_base(0x98); r.sens_adc = true; r }
     pub fn new_c3() -> Self { Self::with_wdt_base(0x90) }
     pub fn with_wdt_base(wdt_base: u32) -> Self {
-        let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false,
+        let mut r = RtcCntl { ram: RegRam::new(), slow_ticks: 0, time_latch: 0, sw_reset: false, reset_cause: RST_POWERON, wdt_base, wdt_count: 0, wdt_stage: 0, wdt_unlocked: false, wdt_half: 0,
                               touch_touched: [false; 14], touch_active: 0, temperature_celsius: None,
                               sens_adc: false, analog: crate::analog::AnalogInputs::new(240_000_000), now_cycles: 0 };
         r.ram.write(0x38, 1 | (1 << 6));           // RESET_STATE: reset cause POWERON for both CPUs
@@ -175,8 +207,8 @@ impl RtcCntl {
             0x85c if self.sens_adc => { if v & (1 << 15) != 0 { self.touch_active = 0; self.ram.write(0x89c, self.ram.read(0x89c) & !0x7fff); } self.ram.write(off, v & !(1 << 15)); }
             0x89c if self.sens_adc => { self.touch_active &= !(((v >> 15) & 0x7fff) as u16); self.ram.write(off, (self.ram.read(off) & !0x7fff) | u32::from(self.touch_active)); }
             _ if off == wdt + 0x18 => { self.wdt_unlocked = v == 0x50D8_3AA1; self.ram.write(off, v); }
-            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } self.ram.write(off, v); } }
-            _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; } }   // WDTFEED
+            _ if (wdt..=wdt + 0x10).contains(&off) => { if self.wdt_unlocked { if off == wdt && (v ^ self.ram.read(wdt)) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_half = 0; self.wdt_stage = 0; } self.ram.write(off, v); } }
+            _ if off == wdt + 0x14 => { if self.wdt_unlocked && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_half = 0; self.wdt_stage = 0; } }   // WDTFEED
             _ => self.ram.write(off, v),
         }
     }
@@ -223,4 +255,54 @@ impl Device for RtcCntl {
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { RtcCntl::write(self, off, v); WriteEffect::NONE }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
     fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; self.wdt_tick(ticks); }
+}
+
+#[cfg(test)]
+mod wdt_tests {
+    use super::*;
+
+    fn armed(base: u32, hold: u32) -> RtcCntl {
+        let mut r = RtcCntl::with_wdt_base(base);
+        r.write(base + 0x18, 0x50d8_3aa1); // WDTWPROTECT unlock
+        r.write(base + 4, hold); // WDTCONFIG1: stage-0 hold
+        r.write(base, (1 << 31) | (3 << 28)); // WDT_EN, stage 0 = SYS reset
+        r
+    }
+
+    /// S3/C3 (base 0x98): HOLD counts slow_clk/2 ticks, so hold=10 needs
+    /// 20 slow ticks. This is the half the ROM hal pre-compensates by
+    /// storing timeout>>1; counting 1:1 fired the light-sleep safety net
+    /// before the guarded timer wake (S3/C3 rst:0x10 loop, native repro).
+    #[test]
+    fn s3_layout_wdt_counts_slow_clock_divided_by_two() {
+        let mut r = armed(0x98, 10);
+        r.wdt_tick(19);
+        assert!(!r.sw_reset, "9 wdt ticks counted after 19 slow ticks");
+        r.wdt_tick(1);
+        assert!(r.sw_reset, "10th wdt tick at 20 slow ticks fires");
+        assert_eq!(r.reset_cause, RST_RTCWDT_SYS);
+    }
+
+    /// Classic (base 0x8c) keeps the 1:1 count its suites pass on.
+    #[test]
+    fn classic_layout_wdt_counts_slow_clock_one_to_one() {
+        let mut r = armed(0x8c, 10);
+        r.wdt_tick(9);
+        assert!(!r.sw_reset);
+        r.wdt_tick(1);
+        assert!(r.sw_reset);
+        assert_eq!(r.reset_cause, RST_RTCWDT_SYS);
+    }
+
+    /// A feed restarts the count (and the divider phase) on S3/C3.
+    #[test]
+    fn s3_layout_wdt_feed_restarts_the_count() {
+        let mut r = armed(0x98, 10);
+        r.wdt_tick(15);
+        r.write(0x98 + 0x14, 1 << 31); // WDTFEED
+        r.wdt_tick(19);
+        assert!(!r.sw_reset);
+        r.wdt_tick(1);
+        assert!(r.sw_reset);
+    }
 }

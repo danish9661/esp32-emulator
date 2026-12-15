@@ -59,6 +59,10 @@ impl UartPins {
     // gpio_sig_map.h:21-22); native UART0 pins TX=GPIO24 / RX=GPIO23 at IO_MUX function 0
     // (soc/esp32h2/include/soc/uart_pins.h:15-16). UART1 has no native pins (uart_pins.h:20-21, both -1).
     pub const H2: Self = Self { chip: ChipPins::H2, signals: &[6, 9], native: &[(24, 23, 0)] };
+    // ESP32-C61 (IDF v5.5.4): matrix signals U0 6, U1 9, U2 72 (soc/esp32c61/include/soc/
+    // gpio_sig_map.h:16-17,22-23,112-113); native UART0 pins TX=GPIO11 / RX=GPIO10 at IO_MUX
+    // function 0 (soc/esp32c61/include/soc/uart_pins.h:15-16). UART1/UART2 have no native pins.
+    pub const C61: Self = Self { chip: ChipPins::C61, signals: &[6, 9, 72], native: &[(11, 10, 0)] };
 
     pub fn route(&self, port: usize, gpio: &Gpio, mux: &RegRam, baud: Option<u32>) -> UartRoute {
         let mut route = UartRoute { port, tx_pins: 0, rx_pin: None, baud };

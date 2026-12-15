@@ -81,6 +81,23 @@
 //! capture stays the named unconditional latch into TimeStampLow/High
 //! (+24/+28, emac_hal.h:180-181) on delivery, and the latch does not claim
 //! RDES0 bit7 (keeps its checksum/giant meaning, emac_hal.h:126).
+//! Re-audit 2026-12-15 (fresh eyes, IDF v5.5.4, md 449d9266): re-ran the
+//! greps above per file (`grep -ci` for timestamp/TSIPPS/TSSIP/snap/en_ts/
+//! PTP/1588): emac_dma_struct.h (154 lines) timestamp=1 (ts_tri_int :65
+//! only), emac_mac_struct.h (258) timestamp=1 (mtlrfrcs comment :124),
+//! emac_ext_struct.h (136) =0, emac_periph.c (226) =0, hal/esp32 emac_ll.h
+//! (706) timestamp=1 (EMAC_LL_DMA_TIMESTAMP_TRIGGER_INTR 0x20000000 :112,
+//! the dmastatus bit29 status define, no enable), soc_caps.h EMAC section
+//! :465-466 has no SOC_EMAC_IEEE1588V2_SUPPORTED (P4 soc_caps.h:820 has it
+//! =1, with register/hw_ver3/soc/emac_ptp_struct.h timestamp_ctrl
+//! en_timestamp/en_ts4all/en_ts_snap_event_msg :17/:24/:30 — no ESP32
+//! counterpart). `find` for *gmac* over the whole IDF tree: 0 files (no
+//! DWC gmac_reg.h is vendored; the classic MAC register struct is the
+//! Espressif emac_mac_struct.h above). Driver tree is
+//! components/esp_eth (src/mac/esp_eth_mac_esp.c:86,308,457,635,881 and
+//! esp_eth_mac_esp_dma.c:207,274,293,440 all #ifdef-gated on the macro;
+//! emac_esp_dma_ts_enable esp_eth_mac_esp_dma.c:121-128 sets only the
+//! TDES0 bit above). Verdict unchanged: BLOCKED, latch storage kept.
 //! TX snapshot keeps the DWC-generic emac_hal.h trigger TDES0
 //! TransmitTimestampEnable bit25 (:40,79; IDF esp_eth_mac_esp_dma.c
 //! emac_esp_dma_ts_enable :121-128 sets/clears exactly that bit): first

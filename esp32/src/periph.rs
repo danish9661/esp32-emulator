@@ -1310,10 +1310,18 @@ impl Device for ClassicEfuse {
 /// without consuming it (CMD53/`fifo_pull` is the consuming path). Everything else in the
 /// block is shared storage. Deferred, named: PF_EOF nibble encoding and SLC1 PF (no ll or
 /// driver use in IDF v5.5.4 sources either), RD_RETRY latch trigger, APBWIN triggered
-/// window, serving guest CIS_CONF tuples at the function-0 CIS area (the CIS_CONF
-/// storage and its reset values are sourced; the tuple byte order/length is not),
-/// function-2 FIFO data (the protocol FIFO is function 1), and infinite CMD53 block
-/// transfers (block count 0).
+/// window, the hardware-generated CIS prefix (CIS addresses 0-35; the guest CIS_CONF
+/// words serving addresses 36-67 are implemented, `cccr_read`), function-2 FIFO data
+/// (the protocol FIFO is function 1), and infinite CMD53 block transfers (block count 0).
+/// The 2026-12-15 re-hunt for the RD_RETRY/APBWIN triggers came up empty everywhere:
+/// ESP32 TRM v5.9 ch.26 (Register Summary §26.4/§26.6) catalogues neither the APBWIN
+/// registers (SLCHOST +0x100..+0x108) nor any RD_RETRY bit, C6/C61 TRMs likewise omit
+/// both, IDF v6.1's classic sdio_slc_struct.h still carries bare field names,
+/// v5.5.4's C6 struct descriptions for the retry bits (slc0_wr_retry_mask_en,
+/// slc0_host_rd_ack_int_raw, slc0_wr_retry_done_int_raw) read "reserved", and no
+/// ll/driver/host code (IDF v5.5.4 sdio_slave_ll.h/sdio_slave.c, esp-hosted) names a
+/// latch condition, threshold unit or APBWIN address base — so both stay storage-only
+/// rather than invented (see `host_word` and the pinned-deferred tests).
 /// All other SLC registers are plain storage. IDF v5.5.4 soc/esp32/register/soc/sdio_slc_reg.h:
 /// CONF0 +0x0 (SLC0 TX/RX_RST bits 0/1 :192-203, SLC1 bits 16/17 :96-107), INT_RAW/ST/ENA/CLR
 /// +0x4..+0x20 (:205,369,533,697), links +0x3c..+0x48 (:1577-1679), INTVEC_TOHOST +0x4c
@@ -1426,8 +1434,8 @@ impl ClassicSlc {
         let mut hinf_ram = RegRam::new();
         hinf_ram.write(0x1c, 1 << 17); // CFG_DATA7 SDIO_IOREADY0 resets to 1 (sdio_hinf_reg.h:124-129)
         // CIS_CONF0..7 (HINF +0x20..+0x3c) reset to all-ones (sdio_hinf_reg.h:149-155
-        // CONF0, :205-211 CONF7): sourced guest storage; serving these words as CIS
-        // tuples at the function-0 CIS area stays deferred (see `cccr_read`).
+        // CONF0, :205-211 CONF7): sourced guest storage, served to the host at CIS
+        // addresses 36-67 (see `cccr_read`).
         for off in (0x20..0x40).step_by(4) { hinf_ram.write(off, u32::MAX); }
         Self {
             ram: RegRam::new(), running: [false; 4], int_raw: [0; 2], token: [0; 4], cur: [0; 4], last: [0; 4], kick: [false; 4], len: 0,
@@ -1645,11 +1653,17 @@ impl ClassicSlc {
     /// the guest driver writes 0x232 via `sdio_slave_ll_init_version`), 0x02 IO_ENABLE,
     /// 0x03 IO_READY, 0x04 INT_ENABLE, 0x05 INT_PENDING, 0x07 bus interface, 0x08 capability,
     /// 0x09-0x0B CIS pointer, 0x10/0x11 func0 block size, 0x13 high-speed, 0x110/0x210 func1/2
-    /// block sizes. Unlisted addresses read 0 — including the CIS area at SDIO_CIS_ADDR:
-    /// serving the guest's HINF CIS_CONF words (sdio_hinf_reg.h:149-211) there stays
-    /// deferred because no ll/driver code in IDF v5.5.4 defines the tuple byte
-    /// order/length mapping (the shared core's hardcoded tuples come from a C6 capture,
-    /// not from classic guest programming), so inventing a layout would be guessing.
+    /// block sizes. CIS addresses 36-67 serve the guest's HINF CIS_CONF0..7 words
+    /// (HINF +0x20..+0x3c, sdio_hinf_reg.h:149-211) little-endian by byte lane: the
+    /// word-to-address mapping is sourced for this register family (ESP32-C61 TRM
+    /// v1.0, Register 31.4: "HINF_CIS_CONF_Wn Configures SDIO CIS address
+    /// (39+4*n) ~ (36+4*n)"; IDF esp32c6 sdio_hinf_reg.h comments "Configure cis
+    /// addr 39~36" .. "67~64" on the same-named, same-offset classic registers),
+    /// while the byte lane order follows the register file's LE convention. Unlisted
+    /// addresses read 0 — including CIS 0-35 and 68+: the hardware-generated CIS
+    /// prefix there is not documented for classic silicon (the shared core's
+    /// hardcoded tuples come from a C6 capture, not from classic guest programming),
+    /// so that slice stays deferred instead of transplanting C6 content.
     fn cccr_read(&self, addr: u32) -> u8 {
         match addr {
             0x00 => (self.cfg_data1 >> 12) as u8,
@@ -1665,6 +1679,12 @@ impl ClassicSlc {
             0x13 => (self.cfg_data1 & (1 << 2) != 0) as u8 | (self.ehs as u8) << 1,
             0x110 | 0x111 => (self.blksz[1] >> (8 * (addr - 0x110))) as u8,
             0x210 | 0x211 => (self.blksz[2] >> (8 * (addr - 0x210))) as u8,
+            // Guest CIS_CONF0..7 (HINF +0x20..+0x3c) at CIS addresses 36..67, LE byte
+            // lanes (see the doc above): CIS address 36+4n+j is byte j of CIS_CONFn.
+            a if (Self::SDIO_CIS_ADDR + 36..Self::SDIO_CIS_ADDR + 68).contains(&a) => {
+                let rel = a - Self::SDIO_CIS_ADDR - 36;
+                (self.hinf_ram.read(0x20 + 4 * (rel / 4)) >> (8 * (rel % 4))) as u8
+            }
             _ => 0,
         }
     }
@@ -1733,13 +1753,22 @@ impl ClassicSlc {
     /// SLC1 bits 31:21 :2110-2115; TX_DSCR_CONF +0xD8 WR_RETRY_THRESHOLD bits 10:0
     /// :2310-2315), and no ll/driver code in IDF v5.5.4 reads or latches on them (the
     /// shared core's stall-and-retry reading of underflow is likewise labelled guessed),
-    /// so the trigger stays deferred instead of inventing a count. APBWIN likewise:
+    /// so the trigger stays deferred instead of inventing a count. The 2026-12-15
+    /// re-hunt found no latch condition anywhere: ESP32 TRM v5.9 ch.26 and the C6/C61
+    /// TRMs omit RD_RETRY and APBWIN entirely, IDF v6.1's classic structs are still
+    /// bare field names, v5.5.4's C6 struct text for the guest-side retry bits
+    /// (CONF0 wr_retry_mask_en bits 18/19, INT_RAW host_rd_ack/wr_retry_done bits
+    /// 22/23, CONF1 rxlink/txlink_auto_ret) describes only the auto-ret jump, calling
+    /// the mask/ack/done bits "reserved", and esp-hosted's host drivers never read
+    /// RD_RETRY. APBWIN likewise:
     /// WDATA (0x100, R/W :2663-2669), CONF (0x104: addr[27:0] :2684-2689, WR bit 28
     /// :2678-2683, START bit 29 :2672-2677; struct apbwin_*, sdio_slc_host_struct.h:
     /// 711-721) and RDATA (0x108, RO :2691-2697, reads 0 here) layouts are sourced, but
     /// no APBWIN helper exists in sdio_slave_ll.h or the driver and no completion
-    /// signalling is documented, so START performs no access — WDATA/CONF are shared
-    /// storage only and the triggered window stays deferred.
+    /// signalling is documented (the 28-bit address base/width is nowhere stated,
+    /// and C5's header even marks START R/W/SC where classic's is plain R/W), so START
+    /// performs no access — WDATA/CONF are shared storage only and the triggered
+    /// window stays deferred.
     fn host_word(&self, off: u32) -> u32 {
         match off {
             0x44 => (self.token[1] & 0xfff) << 16 | (self.token[0] & 0xfff) | (self.pf_word().is_some() as u32) << 12,
@@ -2219,8 +2248,14 @@ impl DeviceSet for Peripherals {
             // matrix inputs, as the S3's `sdmmc_pre_access` does (its block arm).
             0x68 => self.sdmmc_pre_access(),
             0x48 if !write && off == 0x400 + crate::adc::RTC_GPIO_IN_OFF => {
-                let live = crate::adc::rtc_gpio_in_value(self.gpio.gpio.input, &self.adc.rtc_io);
-                self.adc.rtc_io.write(crate::adc::RTC_GPIO_IN_OFF, live);
+                // IN sync also latches STATUS edges seen since the last sync
+                // (adc.rs `rtc_gpio_sync_status`).
+                self.adc.rtc_gpio_sync_status(self.gpio.gpio.input);
+            }
+            // RTC_GPIO_STATUS read (TRM v5.9 Reg 6.41): sync first so edge
+            // latches and level-type bits reflect the pads right now.
+            0x48 if !write && off == 0x400 + crate::adc::RTC_GPIO_STATUS_OFF => {
+                self.adc.rtc_gpio_sync_status(self.gpio.gpio.input);
             }
             _ => {}
         }
@@ -2404,6 +2439,9 @@ impl Peripherals {
                 // IN compose reads (adc.rs `rtc_io_write`); the re-store of the
                 // written word is a no-op over the dispatch store above.
                 self.adc.rtc_io_write(addr - 0x3ff4_8400, v);
+                // OUT/ENABLE/PIN/STATUS writes can move IN_NEXT or the
+                // INT_TYPEs: latch/sync STATUS against the pads now.
+                self.adc.rtc_gpio_sync_status(self.gpio.gpio.input);
                 self.gpio.rtc_pads = self.adc.rtc_pad_mask();
                 self.gpio.refresh_level_status();
                 self.gpio.note_driven(old);
@@ -3602,14 +3640,15 @@ mod tests {
     }
 
     #[test]
-    fn sdio_peer_slchost_cis_conf_reset_storage_tuples_deferred() {
-        // Item 4 (BLOCKED serving): HINF CIS_CONF0..7 (+0x20..+0x3c) reset values are
-        // sourced all-ones (sdio_hinf_reg.h:149-155, :205-211) and the words are guest
-        // storage, but no ll/driver code defines how they map to CIS tuples at the
-        // function-0 CIS area, so the host still reads 0 there while the CCCR CIS
-        // pointer keeps reporting SDIO_CIS_ADDR. Function-2 FIFO data and infinite
-        // CMD53 block transfers likewise stay deferred (protocol FIFO is function 1);
-        // both are pinned below.
+    fn sdio_peer_slchost_cis_conf_served_at_cis36() {
+        // Item 4 (partially unblocked 2026-12-15): HINF CIS_CONF0..7 (+0x20..+0x3c)
+        // reset to all-ones (sdio_hinf_reg.h:149-155, :205-211) and serve CIS
+        // addresses 36-67 LE by byte lane (ESP32-C61 TRM v1.0 Register 31.4 +
+        // esp32c6 sdio_hinf_reg.h comments on the same-named classic registers;
+        // see `cccr_read`). The hardware-generated CIS prefix (0-35, 68+) is not
+        // documented for classic silicon and still reads 0. Function-2 FIFO data
+        // and infinite CMD53 block transfers likewise stay deferred (protocol
+        // FIFO is function 1; classic TRM §26.3.2); both are pinned below.
         use crate::bus::SocBus;
         use xtensa_lx7::bus::Bus as _;
         let mut b = SocBus::new(0, [0; 6]);
@@ -3618,14 +3657,30 @@ mod tests {
         for off in (0x20..0x40).step_by(4) {
             assert_eq!(b.read32(hinf + off).unwrap(), u32::MAX, "CIS_CONF at +{off:#x} resets all-ones");
         }
-        // Guest programs a tuple-shaped word; storage reads it back...
+        let cis = ClassicSlc::SDIO_CIS_ADDR;
+        // Unwritten words serve their all-ones reset at CIS 40-43 (CIS_CONF1).
+        assert_eq!(sdio_cmd52_read(&mut b, 0, cis + 40), Some(0xff), "CIS_CONF1 reset byte at CIS 40");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, cis + 67), Some(0xff), "CIS_CONF7 reset byte at CIS 67");
+        // Guest programs tuple-shaped words; storage reads them back...
         b.write32(hinf + 0x20, u32::from_le_bytes([0x01, 0x03, 0xd9, 0x01])).unwrap();
         assert_eq!(b.read32(hinf + 0x20).unwrap(), u32::from_le_bytes([0x01, 0x03, 0xd9, 0x01]));
-        // ...but the host CIS area still reads 0 (serving deferred), pointer intact.
+        b.write32(hinf + 0x24, u32::from_le_bytes([0x20, 0x04, 0x66, 0x66])).unwrap();
+        // ...and the host reads them at CIS 36-43, LE byte lanes, pointer intact.
         assert_eq!(sdio_cmd52_read(&mut b, 0, 0x09), Some(0x00), "CIS pointer byte 0");
         assert_eq!(sdio_cmd52_read(&mut b, 0, 0x0a), Some(0x10), "CIS pointer byte 1 (0x1000)");
-        assert_eq!(sdio_cmd52_read(&mut b, 0, ClassicSlc::SDIO_CIS_ADDR), Some(0), "CIS tuple byte 0 not served");
-        assert_eq!(sdio_cmd52_read(&mut b, 0, ClassicSlc::SDIO_CIS_ADDR + 1), Some(0), "CIS tuple byte 1 not served");
+        for (i, &want) in [0x01u8, 0x03, 0xd9, 0x01, 0x20, 0x04, 0x66, 0x66].iter().enumerate() {
+            assert_eq!(sdio_cmd52_read(&mut b, 0, cis + 36 + i as u32), Some(want), "CIS_CONF byte at CIS {}", 36 + i);
+        }
+        // CMD53 across the CIS area serves the same words (prefix zeros included).
+        let arg = sdio_cmd53_arg(false, 0, false, true, cis + 34, 8);
+        assert_eq!(b.periph.slc.sdio_cmd53(arg), Some(ClassicSlc::R5_TRN));
+        let mut cisb = [0xffu8; 8];
+        assert_eq!(b.periph.slc.sdio_cmd53_read(&mut cisb), 8);
+        assert_eq!(cisb, [0, 0, 0x01, 0x03, 0xd9, 0x01, 0x20, 0x04], "CMD53 CIS 34-41: prefix 0, then CIS_CONF0/1 head");
+        // The undeferred prefix (CIS 0-35) and past-67 area still read 0.
+        assert_eq!(sdio_cmd52_read(&mut b, 0, cis), Some(0), "CIS tuple byte 0 still deferred");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, cis + 35), Some(0), "CIS byte 35 still deferred");
+        assert_eq!(sdio_cmd52_read(&mut b, 0, cis + 68), Some(0), "CIS byte 68 still deferred");
         // Function 2 has no FIFO model: CMD52/CMD53 register reads return 0.
         assert_eq!(sdio_cmd52_read(&mut b, 2, 0x00), Some(0), "func2 register reads 0");
         let arg = sdio_cmd53_arg(false, 2, false, true, 0, 4);
@@ -3873,6 +3928,45 @@ mod tests {
         assert_eq!(p.read32(RTC_GPIO_IN), 0, "forged IN storage cannot fake levels");
         p.write32(ENABLE_W1TC, b14);
         assert_eq!(p.read32(RTC_GPIO_IN), b14, "ENABLE off again: seam high survives the forge");
+    }
+
+    /// RTC_GPIO_STATUS (+0x18, rtc_io_reg.h:59-65; TRM v5.9 Reg 6.41-6.45)
+    /// guest sequence on the main-CPU MMIO path: configure PIN0 (GPIO36,
+    /// chan 0 -> STATUS bit 14) INT_TYPE rising, stimulus edges latch the
+    /// bit, it holds after the edge, W1TC clears it; falling behaves
+    /// mirrored; high-level tracks the pad at read time.
+    #[test]
+    fn rtc_gpio_status_latches_edges_on_mmio_guest_sequence() {
+        const STATUS: u32 = 0x3ff4_8418;
+        const STATUS_W1TC: u32 = 0x3ff4_8420;
+        const PIN0: u32 = 0x3ff4_8428;
+        const RTC_PINS: [u8; 18] = [36, 37, 38, 39, 34, 35, 25, 26, 33, 32, 4, 0, 2, 15, 13, 12, 14, 27];
+        let b14 = 1 << 14;
+        let mut p = Peripherals::new([0; 6]);
+        for &pin in &RTC_PINS { p.gpio.set_input(pin, false); }
+        p.write32(PIN0, 1 << 7); // INT_TYPE rising edge
+        assert_eq!(p.read32(STATUS) & b14, 0, "no edge yet");
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(STATUS) & b14, b14, "rising edge latched STATUS bit 14 (GPIO36)");
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(STATUS) & b14, b14, "latched bit holds after release");
+        p.write32(STATUS_W1TC, b14);
+        assert_eq!(p.read32(STATUS) & b14, 0, "W1TC cleared the latch (TRM Reg 6.43)");
+        // Falling edge: the rise must not latch, the fall must.
+        p.write32(PIN0, 2 << 7);
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(STATUS) & b14, 0, "rise is not a falling trigger");
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(STATUS) & b14, b14, "falling edge latched");
+        p.write32(STATUS_W1TC, b14);
+        assert_eq!(p.read32(STATUS) & b14, 0, "W1TC cleared again");
+        // High level: reads set while high, clear when low (no latch).
+        p.write32(PIN0, 5 << 7);
+        assert_eq!(p.read32(STATUS) & b14, 0, "level high, pad low: clear");
+        p.gpio.set_input(36, true);
+        assert_eq!(p.read32(STATUS) & b14, b14, "level high, pad high: set");
+        p.gpio.set_input(36, false);
+        assert_eq!(p.read32(STATUS) & b14, 0, "level high tracks the pad down");
     }
 
     #[test]

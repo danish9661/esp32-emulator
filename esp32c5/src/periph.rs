@@ -1273,19 +1273,29 @@ impl Device for Pcr {
 /// xorshift32 in `esp_periph::rng`; re-exported here so `esp32c5::periph::Rng` keeps working.
 pub use esp_periph::Rng;
 
-/// Seed the efuse block as the C6 clone read back (a Waveshare ESP32-C6-LCD-1.47, MAC
-/// dc:1e:d5:6e:8c:dc, `hw/c6-efuse.txt`): wafer v0.1, package 1, block revision v0.3, embedded
-/// flash present. BLK1 word 3 (bits 96..127) holds WAFER_VERSION_MINOR (bit 114, 4 bits),
-/// WAFER_VERSION_MAJOR (118), PKG_VERSION (120), BLK_VERSION_MINOR (123), BLK_VERSION_MAJOR (126);
-/// word 4 holds FLASH_CAP (128) and FLASH_VENDOR (133). The bootloader prints the wafer and block
-/// revisions on every boot and refuses an app whose `min_chip_rev` is above the wafer version.
-/// UNVERIFIED for the C5: the word/bit layout above is cloned from the C6 seeding, not checked
-/// against esp32c5 efuse field definitions (see C5-DELTA.md); only the block base moved.
+/// Seed the efuse block: package 1, block revision v0.3, embedded flash present, in the
+/// C5-native RD_MAC_SYS2 word. Per IDF v5.5.4 `soc/esp32c5/register/soc/efuse_reg.h`,
+/// RD_MAC_SYS2 (`:836`, DR_REG_EFUSE_BASE + 0x4C) holds WAFER_VERSION_MINOR [3:0] (`_S` 0,
+/// `:843`), WAFER_VERSION_MAJOR [5:4] (`_S` 4, `:850`), BLK_VERSION_MINOR [10:8] (`_S` 8,
+/// `:871`), BLK_VERSION_MAJOR [12:11] (`_S` 11, `:878`), FLASH_CAP [15:13] (`_S` 13, `:885`),
+/// FLASH_VENDOR [18:16] (`_S` 16, `:892`) and PKG_VERSION [28:26] (`_S` 26, `:920`). The
+/// bootloader prints the wafer and block revisions on every boot and refuses an app whose
+/// `min_chip_rev` is above the wafer version, so packing this word in the C6 layout at
+/// +0x50/+0x54 (the previous seeding, which landed in RD_MAC_SYS3 trim fields and
+/// RD_REPEAT_DATA0 on this chip) left the real word at zero and stock REV_MIN_100 images
+/// read wafer v0.0 (evidence: `docs/evidence/c5h2-thread-zigbee-boot/README.md`
+/// divergence 4).
 pub fn efuse_c5(mac: [u8; 6], rev_major: u32, rev_minor: u32, pkg: u32, blk_major: u32, blk_minor: u32) -> Efuse {
     let mut e = Efuse::new(mac);
+    // C5 efuse layout (efuse_reg.h): STATUS at guest +0x1d4, CMD at +0x1d8;
+    // this mount's delta maps them to ram 0x1d4/0x1d8. Tell the shared model
+    // where CMD lives (else its S3-layout intercept at ram 0x1d4 shadows
+    // STATUS) and seed STATUS.STATE=IDLE (1) as silicon reads at rest:
+    // pmu_sleep_finish spins on it after every light sleep (pmu_sleep.c:415).
+    e.cmd_off = 0x1d8;
+    e.ram.write(0x1d4, 1);
     e.write(0x48, (mac[0] as u32) << 8 | mac[1] as u32 | 0xfffe << 16);       // BLK1 word 1: MAC high, MAC_EXT ff:fe
-    e.write(0x50, (rev_minor & 0xf) << 18 | (rev_major & 3) << 22 | (pkg & 7) << 24 | (blk_minor & 7) << 27 | (blk_major & 3) << 30);
-    e.write(0x54, 1 | 1 << 5);                                                 // FLASH_CAP = 1 (4 MB), FLASH_VENDOR = 1
+    e.write(0x4c, (rev_minor & 0xf) | (rev_major & 3) << 4 | (blk_minor & 7) << 8 | (blk_major & 3) << 11 | 1 << 13 | 1 << 16 | (pkg & 7) << 26); // RD_MAC_SYS2: FLASH_CAP = 1 (4 MB), FLASH_VENDOR = 1
     e.write(0x6c, 0);                                                          // (the S3 layout's BLK_VERSION_MAJOR lives elsewhere here)
     // EFUSE_XTAL_48M_SEL (efuse_reg.h:750-761): RD_REPEAT_DATA4 (+0x40, :740) bits [11:9]=001
     // — an odd bit count selects the 48 MHz XTAL (:750-756; field BLK0 bit 169, 3 bits,
@@ -1518,7 +1528,7 @@ impl Peripherals {
             // LEDC channel 0. 29 pins (soc_caps.h:209,228). See C5-DELTA.md.
             // One timer per group, WDT on INT bit 2 (soc_caps.h:509; timer_group_reg.h:483-489).
             timg: [TimerGroup::with_timers_per_group(2, 1), TimerGroup::with_timers_per_group(2, 1)], gpio: { let mut g = Gpio::with_layout(29, GpioLayout::C5); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), lp_i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C5), mcpwm: Mcpwm::new(80, 9), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C5),
-            efuse: efuse_c5(mac, 0, 1, 1, 0, 3),
+            efuse: efuse_c5(mac, 1, 0, 1, 0, 3),
             // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
             // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
             // PSRAM on the C5: soc_caps.h:87,473 (IDF v5.5.4); see C5-DELTA.md.
@@ -1752,6 +1762,7 @@ impl Peripherals {
             EtmTask::GptimerEnAlarm { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.config |= 1 << 10; } false }
             EtmTask::GptimerReload { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.count = t.load; } false }
             EtmTask::GptimerCapture { group, timer } => { if let Some(t) = self.gptimer_mut(group, timer) { t.latch = t.count; } false }
+            EtmTask::McpwmGenStop { .. } => { self.mcpwm.etm_gen_stop(); false }
             EtmTask::McpwmSync { timer, .. } => { self.mcpwm.etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { timer, .. } => { self.mcpwm.etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { oper, cmp, .. } => { self.mcpwm.etm_cmpr_up(oper as usize, cmp as usize); false }
@@ -1803,6 +1814,10 @@ impl Peripherals {
         // (soc_etm_source.h:33-34), counted when the cross latched (after its filter period).
         let cmpr = std::mem::take(&mut self.ana_cmpr.etm_fires);
         if on { for _ in 0..cmpr[0] { changed |= self.etm_fire(25); } for _ in 0..cmpr[1] { changed |= self.etm_fire(26); } }
+        // SARADC DIGI monitor thresholds (91..94, soc_etm_source.h:99-102;
+        // [above0, above1, below0, below1] from SarAdc::monitor_compare).
+        let th = std::mem::take(&mut self.adc.etm_thres_fires);
+        if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((91 + i) as u16); } } }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {
@@ -1819,6 +1834,22 @@ impl Peripherals {
     /// CLINT_M `mtime` advances on the same budget (the bus tick calls `clint_tick` itself;
     /// this entry point is the direct-call twin unit tests use).
     pub fn tick(&mut self, cycles: u64) { self.clint.tick(cycles); Dispatch::tick(self, cycles); self.ana_cmpr_step(cycles); }
+
+    /// Light-sleep tick (sleep.rs): silicon gates the HP/APB clocks for the
+    /// whole sleep while the LP (RTC slow) clock keeps running (IDF
+    /// re-adjusts esp_timer after wake because the APB timers stopped).
+    /// Advance the clock tree's accounting but deliver only the RTC-slow
+    /// delta, to LP system alone (the LP timer alarm and its watchdog);
+    /// every APB-domain device freezes. Called only while
+    /// `sleep_mode == SLEEP_LIGHT`, so the awake path is unchanged.
+    /// Without the freeze TG0's interrupt watchdog fires inside the
+    /// retention-masked wakeup poll (sweep-C2 browser: MCAUSE 0x18 panic
+    /// in pmu_sleep_start's INT_RAW loop before the 500 ms timer wake).
+    pub fn tick_rtc_slow(&mut self, cycles: u64) {
+        let mut slow = 0u64;
+        self.clock.advance(&Self::CLOCKS, cycles, |d, t| if d == ClockDomain::RtcSlow { slow = t; });
+        if slow != 0 { Device::tick(&mut self.lpsys, slow); }
+    }
 
     /// CPU cycles until the earliest device deadline (systimer, TIMG, the radio's air-time and
     /// timer countdowns, a running RMT channel, CLINT_M mtimecmp), conservative by one device
@@ -2190,11 +2221,11 @@ mod flash_encryption_tests {
         for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
             p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
         }
-        p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
+        p.write32(EFUSE + 0x1d8, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
         p.write32(EFUSE + 8, (1 << 16) | (4 << 22)); // CNT=001 at [18:16], KEY_PURPOSE_0=XTS_AES_128_KEY at [26:22]
         p.write32(EFUSE + 12, 1 << 25); // SECURE_BOOT_EN at RD_REPEAT_DATA2 bit25
         p.write32(EFUSE + 16, 1 << 31); // SECURE_BOOT_SHA384_EN at RD_REPEAT_DATA3 bit31
-        p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0
+        p.write32(EFUSE + 0x1d8, 2); // PGM_CMD block 0
         assert!(p.flash_encryption_enabled() && p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled() && p.secure_boot_sha384_enabled());
         assert_ne!(p.read32(EFUSE + 0x38) & (1 << 25), 0, "SECURE_BOOT_EN guest readback");
         assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
@@ -2220,9 +2251,9 @@ mod flash_encryption_tests {
         assert_eq!(cipher.to_vec(), plain, "decrypt(encrypt(x)) == x");
         assert_eq!(p.read32(XTS + 0x3fc) & 0x7ff, 0x40, "SPIMEM DATE at +0x3fc via spi0");
         // Even CNT parity refuses TRIGGER.
-        p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears PGM window
+        p.write32(EFUSE + 0x1d8, 1); // READ_CMD clears PGM window
         p.write32(EFUSE + 8, 1 << 17);
-        p.write32(EFUSE + 0x1d4, 2);
+        p.write32(EFUSE + 0x1d8, 2);
         assert!(!p.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
         p.write32(XTS + 0x354, 1); // DESTROY
         for (i, w) in plain.as_chunks::<4>().0.iter().enumerate() {
@@ -2288,9 +2319,9 @@ mod key_manager_tests {
         blob
     }
     fn enable_cnt(p: &mut Peripherals, data1: u32) {
-        p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears PGM window
+        p.write32(EFUSE + 0x1d8, 1); // READ_CMD clears PGM window
         p.write32(EFUSE + 8, data1);
-        p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0 commits RD_REPEAT_DATA1
+        p.write32(EFUSE + 0x1d8, 2); // PGM_CMD block 0 commits RD_REPEAT_DATA1
         assert!(p.flash_encryption_enabled());
     }
     fn xts_encrypt32(p: &mut Peripherals, addr: u32, plain: &[u8; 32]) -> Vec<u8> {
@@ -2352,9 +2383,9 @@ mod key_manager_tests {
         for (i, w) in hx(INIT_KEY).as_chunks::<4>().0.iter().enumerate() {
             p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
         }
-        p.write32(EFUSE + 0x1d4, (4 << 2) | 2);
+        p.write32(EFUSE + 0x1d8, (4 << 2) | 2);
         p.write32(EFUSE + 8, 12 << 22);
-        p.write32(EFUSE + 0x1d4, 2);
+        p.write32(EFUSE + 0x1d8, 2);
         assert_eq!(p.efuse_km_init_key().unwrap().to_vec(), hx(INIT_KEY));
         // STATIC bit10 = 0 (reset): KM must use the eFuse init key seeded by
         // pre_access on the KEYMNG block.
@@ -2432,7 +2463,7 @@ mod key_manager_tests {
         // Direct key: KEY0 storage reversed (0..31), purpose 4, CNT odd.
         let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
         for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() { p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w)); }
-        p.write32(EFUSE + 0x1d4, (4 << 2) | 2);
+        p.write32(EFUSE + 0x1d8, (4 << 2) | 2);
         enable_cnt(&mut p, (1 << 16) | (4 << 22));
         assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>(), "direct key before KM deploy");
         // FORCE_USE_KEY_MANAGER_KEY flash subfield (DATA1 bit11): the direct
@@ -2458,7 +2489,7 @@ mod key_manager_tests {
         // even though the KM slot is populated — and clearing it reselects KM.
         let mut p4 = Peripherals::new([0; 6]);
         for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() { p4.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w)); }
-        p4.write32(EFUSE + 0x1d4, (4 << 2) | 2);
+        p4.write32(EFUSE + 0x1d8, (4 << 2) | 2);
         enable_cnt(&mut p4, (1 << 16) | (4 << 22));
         p4.write32(KM + 0x20, 5 << 3);
         p4.write32(KM + 0x24, 1); p4.write32(KM + 0x24, 2); p4.write32(KM + 0x24, 2);
@@ -2495,5 +2526,43 @@ mod key_manager_tests {
             assert_eq!(q.keymgr.flash_key_km(), None);
         }
         assert_eq!(p.read32(KM + 0x34), 0, "HUK_VLD stays 0 (HUK generation blocked)");
+    }
+}
+
+#[cfg(test)]
+mod efuse_c5_tests {
+    use super::*;
+
+    /// RD_MAC_SYS2 (EFUSE + 0x4C) packs per IDF v5.5.4 `soc/esp32c5/register/soc/
+    /// efuse_reg.h` (`:836`): WAFER_MINOR [3:0] (`_S` 0), WAFER_MAJOR [5:4] (`_S` 4),
+    /// BLK_MINOR [10:8] (`_S` 8), BLK_MAJOR [12:11] (`_S` 11), FLASH_CAP [15:13]
+    /// (`_S` 13), FLASH_VENDOR [18:16] (`_S` 16), PKG_VERSION [28:26] (`_S` 26).
+    /// Wafer v1.0 / blk v0.3 / flash-cap 1 / vendor 1 / pkg 1 is `0x0401_2310` — the
+    /// word stock boots previously needed via `--efuse-regs`.
+    #[test]
+    fn efuse_c5_rd_mac_sys2_word_matches_header_layout() {
+        let e = efuse_c5([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc], 1, 0, 1, 0, 3);
+        let w = e.ram.read(0x4c);
+        assert_eq!(w, 0x0401_2310);
+        assert_eq!(w & 0xf, 0, "WAFER_MINOR [3:0]");
+        assert_eq!((w >> 4) & 3, 1, "WAFER_MAJOR [5:4]");
+        assert_eq!((w >> 8) & 7, 3, "BLK_MINOR [10:8]");
+        assert_eq!((w >> 11) & 3, 0, "BLK_MAJOR [12:11]");
+        assert_eq!((w >> 13) & 7, 1, "FLASH_CAP [15:13]");
+        assert_eq!((w >> 16) & 7, 1, "FLASH_VENDOR [18:16]");
+        assert_eq!((w >> 26) & 7, 1, "PKG_VERSION [28:26]");
+    }
+
+    /// The default `Peripherals` seed presents wafer v1.0 at RD_MAC_SYS2 through the
+    /// bus (EFUSE base `0x600B4800`, `reg_base.h:107`, + 0x4C), so a stock
+    /// `CONFIG_ESP32C5_REV_MIN_100` image passes the bootloader revision check with no
+    /// `--efuse-regs` seam.
+    #[test]
+    fn peripherals_seed_wafer_v10_at_rd_mac_sys2() {
+        let mut p = Peripherals::new([1, 2, 3, 4, 5, 6]);
+        let w = p.read32(0x600b_484c);
+        assert_eq!(w & 0xf, 0, "WAFER_MINOR must be 0 for v1.0");
+        assert_eq!((w >> 4) & 3, 1, "WAFER_MAJOR must be 1 for v1.0");
+        assert_eq!((w >> 8) & 7, 3, "BLK_MINOR v0.3");
     }
 }

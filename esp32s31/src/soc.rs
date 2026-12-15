@@ -38,7 +38,8 @@ const TIME_HZ: u64 = crate::periph::CPU_HZ;
 const TSF_LATCH: u32 = 0x2010_d814;
 /// `SocBus::timed`: an LEDC duty change runs (`Ledc::running`).
 const LEDC_RUNS: u8 = 1;
-/// `SocBus::timed`: a TIMG T0 or T1 counts (`TimgS31::counting`).
+/// `SocBus::timed`: a TIMG T0/T1 counts (`TimgS31::counting`) or a TIMG
+/// watchdog counts (`TimgS31::wdt_counting`, XTAL-fed in `advance_cpu`).
 const TIMG_COUNTS: u8 = 2;
 #[cfg(test)]
 use crate::ledc::BASE as LEDC_BASE;
@@ -688,7 +689,7 @@ impl SocBus {
     }
     fn renew_timed(&mut self) {
         let ledc = if self.inner.ledc.running() { LEDC_RUNS } else { 0 };
-        let timg = if self.inner.periph.timg.iter().any(crate::periph::TimgS31::counting) { TIMG_COUNTS } else { 0 };
+        let timg = if self.inner.periph.timg.iter().any(|g| g.counting() || g.wdt_counting()) { TIMG_COUNTS } else { 0 };
         self.timed = ledc | timg;
     }
     /// The LEDC duty changes, then TIMG T0/T1 (GPTimer; esp-hal's alarm timers, esp-rtos's time
@@ -717,7 +718,12 @@ impl SocBus {
         } else { None };
         let timg = if self.timed & TIMG_COUNTS != 0 {
             let rc_fast_hz = self.inner.clocks.rc_fast_hz();
-            self.inner.periph.timg.iter().filter_map(|g| g.cycles_until_alarm(TIME_HZ, rc_fast_hz)).min().map(|c| c.max(1))
+            // Each group's earlier of its armed T0/T1 alarm and its watchdog
+            // stage boundary, so an idle skip never jumps over a TWDT bite.
+            self.inner.periph.timg.iter().filter_map(|g| {
+                let (alarm, wdt) = (g.cycles_until_alarm(TIME_HZ, rc_fast_hz), g.cycles_until_wdt_stage(TIME_HZ));
+                match (alarm, wdt) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }.map(|c| c.max(1))
+            }).min()
         } else { None };
         match (ledc, timg) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
     }
@@ -1285,6 +1291,15 @@ impl esp_soc::SocBus for SocBus {
     // IDF v6.1 soc/esp32s31/include/soc/adc_channel.h ADC1_GPIO42_CHANNEL 0 .. ADC2_GPIO57_CHANNEL 7).
     fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { (42..=57).contains(&pin) && self.inner.adc.analog.set_raw(pin, raw) }
     fn temp_set(&mut self, millidegrees: i32) -> bool { self.inner.tsens.set_temperature_celsius(millidegrees as f32 / 1000.0) }
+    // Touch pads are channels 0..13 on GPIO6..19 (IDF v6.1
+    // esp_hal_touch_sens/esp32s31/include/hal/touch_sensor_channel.h:
+    // TOUCH_PAD_GPIO6_CHANNEL 0 .. TOUCH_PAD_GPIO19_CHANNEL 13, channel n =
+    // GPIO 6+n). The seam takes the GPIO number, like the S3's
+    // (`esp32s3/src/soc.rs` set_touch_input/has_touch_pad), and forwards to
+    // the TouchS31 pad index. GPIO20+ are not touch pads (GPIO20 is SDIO
+    // data), however many STATUS registers the touch model exposes.
+    fn set_touch_input(&mut self, pin: u8, touched: bool) { if (6..=19).contains(&pin) { self.inner.touch.set_touch_input(pin - 6, touched); } }
+    fn has_touch_pad(&self, pin: u8) -> bool { (6..=19).contains(&pin) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
         ((42..=57).contains(&pin)).then(|| self.inner.adc.analog.observation(pin))
     }
@@ -2174,6 +2189,38 @@ mod tests {
         assert!(esp_soc::SocBus::adc_observation(&bus, 41).is_none());
     }
 
+    /// The host touch seam (the S3 shape): GPIO6..19 are the S31 touch pads
+    /// (channel n = GPIO 6+n), a script/wasm touch on GPIO6 drives pad0's
+    /// measured count to the touched value, and non-pads are refused.
+    #[test]
+    fn touch_host_seam_drives_s31_pad_counts() {
+        use emu_core::Bus as _;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        assert!(esp_soc::SocBus::has_touch_pad(&bus, 6) && esp_soc::SocBus::has_touch_pad(&bus, 19));
+        assert!(!esp_soc::SocBus::has_touch_pad(&bus, 5) && !esp_soc::SocBus::has_touch_pad(&bus, 20) && !esp_soc::SocBus::has_touch_pad(&bus, 0));
+        let (aon, sens) = (crate::analog_sensors::TOUCH_AON_BASE, crate::analog_sensors::TOUCH_SENS_BASE);
+        let measure = |bus: &mut SocBus| {
+            bus.write32(aon + 0x44, 0b11).unwrap(); // TOUCH_START pads 0,1
+            bus.write32(aon + 0x40, (1 << 29) | (1 << 31)).unwrap(); // FSM_EN | START_FORCE
+        };
+        esp_soc::SocBus::set_touch_input(&mut bus, 6, true); // GPIO6 = pad0
+        measure(&mut bus);
+        assert_eq!(bus.read32(sens + 0x14).unwrap() & 0xffff, 300, "touched pad0 count");
+        assert_eq!(bus.read32(sens + 0x18).unwrap() & 0xffff, 1000, "untouched pad1 count");
+        assert_ne!(bus.read32(sens).unwrap() & (1 << 2), 0, "ACTIVE raw bit");
+        esp_soc::SocBus::set_touch_input(&mut bus, 6, false);
+        measure(&mut bus);
+        assert_eq!(bus.read32(sens + 0x14).unwrap() & 0xffff, 1000, "released pad0 count");
+        assert_eq!(bus.read32(sens).unwrap() & (1 << 2), 0, "ACTIVE clears");
+        // A non-pad GPIO drives nothing: pad14 (the model's last STATUS
+        // register) stays at the untouched count even though GPIO20 was
+        // "touched" through the seam.
+        esp_soc::SocBus::set_touch_input(&mut bus, 20, true);
+        bus.write32(aon + 0x44, 0).unwrap(); // all pads
+        bus.write32(aon + 0x40, (1 << 29) | (1 << 31)).unwrap();
+        assert_eq!(bus.read32(sens + 0x14 + 4 * 14).unwrap() & 0xffff, 1000, "GPIO20 is not a touch pad");
+    }
+
     /// MISO by DMA fills the AXI-GDMA IN chain of SPI2's trigger 1; only the descriptor holding the
     /// last byte comes back with SUC_EOF.
     #[test]
@@ -2265,6 +2312,33 @@ mod tests {
         bus.tick(1); assert_eq!(pending(&mut bus), 1 << 3, "TIMG1 T0 is source 28");
         assert_eq!(bus.next_deadline(), Some(TIME_HZ / 1000), "the rest of TIMG0 T0's");
         bus.tick(320_000); assert_eq!(pending(&mut bus), 1 << 3 | 1);
+    }
+
+    /// A TWDT-shaped guest program through the machine bus: MWDT0 stage0
+    /// (interrupt, 3 XTAL ticks) then stage1 (system reset, 2 more) when the
+    /// spinning task never feeds. The watchdog alone puts TIMG on the timed
+    /// set, bounds the idle skip, and latches the MWDT reset cause.
+    #[test]
+    fn mwdt_twdt_stages_fire_on_the_machine_tick() {
+        use emu_core::Bus as _;
+        use esp_soc::SocBus as _;
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        let t0 = crate::mwdt::BASES[0];
+        bus.write32(crate::mwdt::CLOCKS[0], 0x921).unwrap(); // APB + T0/T1/WDT clk_en, src sel 0
+        bus.write32(t0 + 0x64, 0x50d8_3aa1).unwrap(); // WDTWPROTECT unlock
+        bus.write32(t0 + 0x50, 3).unwrap(); // WDT0 hold
+        bus.write32(t0 + 0x54, 2).unwrap(); // WDT1 hold
+        bus.write32(t0 + 0x48, (1 << 31) | (1 << 29) | (3 << 27) | (1 << 22)).unwrap(); // EN | STG0 int | STG1 sys-reset | CONF_UPDATE
+        bus.write32(t0 + 0x70, 4).unwrap(); // INT_ENA WDT
+        bus.write32(t0 + 0x60, 0).unwrap(); // WDTFEED
+        assert_eq!(bus.timed, TIMG_COUNTS, "the watchdog alone times the rounds");
+        assert_eq!(bus.next_deadline(), Some(24), "stage0 bounds the idle skip: 3 XTAL ticks x 8 cycles");
+        bus.tick(23); assert!(!bus.inner.periph.timg[0].irq_wdt()); assert!(!bus.sw_reset);
+        bus.tick(1); assert!(bus.inner.periph.timg[0].irq_wdt(), "stage0 interrupt at the 24th cycle");
+        bus.tick(15); assert!(!bus.sw_reset);
+        bus.tick(1);
+        assert!(bus.sw_reset, "unfed stage1 resets the system");
+        assert_eq!(bus.reset_cause, 0x07, "RESET_REASON_CORE_MWDT0");
     }
 
     /// hal_get_tsf_time: setting bit n of 0x2010D814 latches emulated microseconds into

@@ -57,6 +57,11 @@ fn volts_to_raw(volts: f32) -> u32 {
 /// S3-like but not the shared SarAdc's, hence this local model over the same
 /// AnalogInputs seam the shared model uses.
 ///
+/// DAC loopback: `dac_feed` (synced by the bus from `DacS31::adc_feed_volts`
+/// on DAC writes) drives ADC2_CH0/CH1 with the powered SINTX latch voltage
+/// when the host has no source on that pad — see `DacS31` for why this is a
+/// documented model choice rather than the classic shared-pad route.
+///
 /// One-shot is the HAL path (adc_oneshot_ll_program_pattern/start): the driver
 /// programs item0 and PATT_LEN=0, sets TRIGGER_MODE=SW(2), then pulses
 /// TRIGGER_START; the conversion lands in DATA_STATUS and INT_RAW SARn_DONE.
@@ -89,6 +94,10 @@ pub struct SarAdcS31 {
     /// TRIGGER_START writes per unit since the last drain (ADC_EVT_ADC1/2_START,
     /// :260-261; wave 2). Firings are per START write, not per pattern step.
     pub etm_start_fires: [u64; 2],
+    /// DAC loopback feed per DAC pad (DAC1 -> ADC2_CH0, DAC2 -> ADC2_CH1),
+    /// synced from `DacS31::adc_feed_volts` by the bus on DAC writes;
+    /// `None` = that pad's latch is not driving the converter.
+    dac_feed: [Option<f32>; 2],
 }
 impl Default for SarAdcS31 {
     fn default() -> Self { Self::new() }
@@ -104,7 +113,7 @@ impl SarAdcS31 {
         ram.write(0x1c, 0x00f0_0000);
         ram.write(0x2c, 0x00f0_0000);
         ram.write(DMA_CONF, 0xff);
-        Self { analog: AnalogInputs::new(crate::periph::CPU_HZ), now_cycles: 0, ram, raw_int: 0, patt_idx: [0; 2], meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, etm_fires: [0; 2], etm_start_fires: [0; 2] }
+        Self { analog: AnalogInputs::new(crate::periph::CPU_HZ), now_cycles: 0, ram, raw_int: 0, patt_idx: [0; 2], meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, etm_fires: [0; 2], etm_start_fires: [0; 2], dac_feed: [None; 2] }
     }
     fn ctrl(&self, unit: u32) -> u32 { self.ram.read(if unit == 0 { CTRL_SAR1 } else { CTRL_SAR2 }) }
     fn data_off(unit: u32) -> u32 { if unit == 0 { 0x40 } else { 0x44 } }
@@ -112,6 +121,8 @@ impl SarAdcS31 {
     /// Next DIGI FIFO word (the queue APB_ADC_TRANS feeds; the bus drains it into
     /// the LP-AHB-GDMA IN channel on trigger 0 -- see `S31Bus::adc_dma_step`), or
     /// None when empty.
+    /// Update the DAC loopback feed (per DAC pad, in volts; see `DacS31`).
+    pub fn set_dac_feed(&mut self, feed: [Option<f32>; 2]) { self.dac_feed = feed; }
     pub fn digi_next(&mut self) -> Option<u32> {
         if self.fifo_len == 0 { return None; }
         let v = self.fifo[self.fifo_head];
@@ -137,7 +148,16 @@ impl SarAdcS31 {
         let tab = self.ram.read(Self::patt_tab_off(unit, idx));
         let item = (tab >> (18 - 6 * (idx & 3))) & 0x3f;
         let ch = (item >> 2) & 0xf;
-        let raw = adc_pin(unit, ch).map_or(0, |pin| self.analog.convert(pin, self.now_cycles, volts_to_raw)) & 0xfff;
+        let raw = adc_pin(unit, ch).map_or(0, |pin| {
+            // DAC loopback wire: ADC2_CH0/CH1 sample the DAC1/DAC2 latch
+            // voltage unless the host drives the pad (the classic seam rule:
+            // an explicit host source wins over an on-chip drive).
+            let dac_volts = if unit == 1 && ch < 2 { self.dac_feed[ch as usize] } else { None };
+            match dac_volts {
+                Some(v) if !self.analog.has_input(pin) => self.analog.convert(pin, self.now_cycles, |_| volts_to_raw(v)),
+                _ => self.analog.convert(pin, self.now_cycles, volts_to_raw),
+            }
+        }) & 0xfff;
         let packed = (ch << 17) | raw;
         self.ram.write(Self::data_off(unit), packed);
         self.raw_int |= if unit == 0 { SAR1_DONE } else { SAR2_DONE };
@@ -217,7 +237,9 @@ impl SarAdcS31 {
 /// same block as DR_REG_DAC_BASE (no such alias in reg_base.h this revision).
 pub const DAC_BASE: u32 = 0x2081_a000;
 
+const DAC_PAD_CFG: u32 = 0x00;
 const DAC_PDMA_CFG: u32 = 0x08;
+const DAC_DATA_OUTPUT_CFG: u32 = 0x10;
 const DAC_SINTX_DATA: u32 = 0x1c;
 const DAC_INT_RAW: u32 = 0x30;
 const DAC_INT_ST: u32 = 0x34;
@@ -232,7 +254,23 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// revision there is no dac_ll bound output register for the S31
 /// (dac_oneshot.c calls dac_ll_update_output_value, undefined for this chip
 /// in esp_hal_ana_conv), so the model is the sourced register latch: writes
-/// stick, WT bits read 0, `sintx_dc` exposes the latched codes. (Post-pin
+/// stick, WT bits read 0, `sintx_dc` exposes the latched codes.
+///
+/// DAC-to-SARADC loopback (model choice pinned by the s31-fixtures#2 lane):
+/// the S31 DAC pads are GPIO4/GPIO5 (esp_hal_ana_conv esp32s31 dac_periph.c
+/// `dac_channel_io_num[0] = 4, [1] = 5`; datasheet analog pin table) and the
+/// SARADC pads are GPIO42..57 (adc_channel.h), so unlike the classic ESP32
+/// (GPIO25/26 are DAC1/2 and ADC2 ch8/9) no pad is shared. Silicon's internal
+/// route is PAD_CFG EN_ADC_MUX_PADn (dac_struct.h bits 2/9; post-pin
+/// dac_ll_enable_adc_mux, "for internal testing only") whose ADC channel no
+/// sourced header names — the TRM DAC chapter is still "[to be added later]"
+/// (see BLOCKED below). The model therefore wires a powered (XPD_PADn),
+/// SINTX-selected (DATA_OUTPUT_CFG bit clear) latch to ADC2_CH0/CH1 at
+/// code*3.3/4095 V (`adc_feed_volts`, synced into the SARADC by the bus on
+/// DAC writes; an explicit host source on the ADC pad wins, the classic seam
+/// rule), so a guest raw readback reflects the latched code through the
+/// SARADC's linear transfer. Re-pin the channel when a TRM DAC chapter
+/// sources the mux. (Post-pin
 /// IDF has since added an S31 dac_ll.h — see BLOCKED below — but streaming
 /// stays unimplemented there too, for the two facts still unsourced.)
 ///
@@ -300,6 +338,32 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// only dac_ll_dma_reset_fifo for the FIFO (its last helper, :567-573), no
 /// depth/empty helper; soc_caps.h FIFO lengths are UART/LP-UART only
 /// (:512-513); dac_reg.h PDMA_EMPTY is still "need_des" (:396-406).
+///
+/// Rechecked 2026-12-15, still blocked, no new source (fresh sparse
+/// fetches this date): IDF release/v6.1 `f055aa2808c74600d73215977dc53365f2b4010d`
+/// (2026-12-09) and master `5b795ce66ff460733a2b44a0c0dae1172a8222a3`
+/// (2026-12-14, superseding the 12-14 master rev above) — dac_ll.h (579
+/// lines) and dac_reg.h are byte-identical between the two revs; soc_caps.h
+/// differs between them (EMAC-retention/cache/RISCV_TRACE caps) but its DAC
+/// caps are untouched (`SOC_DAC_SUPPORTED 1` :28, `SOC_DAC_CHAN_NUM 2` /
+/// `SOC_DAC_HS_RESOLUTION 10` / `SOC_DAC_RESOLUTION 12` :175-177 in v6.1) and
+/// the only FIFO-length caps remain UART/LP-UART (v6.1 :506-507);
+/// dac_struct.h:321-333 still types `pdma_empty_int_raw` R/WTC/SS with the
+/// description literally "need_des" — the access type is sourced, the
+/// trigger condition (empty vs watermark, level vs latched) is not. The
+/// S31 TRM was re-fetched from documentation.espressif.com on 2026-12-15
+/// and is bit-identical to the audits above (sha256
+/// 87cc211d102691e054ceb091b06d437e4d09b913b83761402992deafcaf016a9):
+/// ch.58 DAC still "[to be added later]", `PDMA_EMPTY` 0 hits in the
+/// extracted text, the only LP-DAC mention is the base-map row
+/// 0x2081_A000. The sibling sbc-emu S31 implementation (HEAD 932065b) has
+/// no DAC model to cite-diff either: its `analog.rs` is the analog-I2C
+/// master (0x2010_F800), and `2081a000`/`LP_DAC` score 0 hits across its
+/// esp32s31 sources. Depth and EMPTY semantics remain unsourced, so the
+/// sourced-format-only slice is not implemented either: accepting GDMA
+/// bytes into an unbounded staging queue would fabricate the FIFO-full
+/// backpressure/completion timing, and pacing pops needs the dac_hs_clk
+/// domain this tick does not model. TRANS stays accepted-but-inert.
 pub struct DacS31 {
     ram: RegRam,
     raw_int: u32,
@@ -312,6 +376,22 @@ impl DacS31 {
         let mut ram = RegRam::new();
         ram.write(0x3fc, 2_426_393); // DAC_DATE default (dac_reg.h)
         Self { ram, raw_int: 0 }
+    }
+    /// Voltages the powered, SINTX-selected latches present to the SARADC
+    /// loopback wire, per DAC pad: `Some(code * 3.3 / 4095)` while XPD_PADn
+    /// (PAD_CFG bits 1/8) is set and PADn_DATA_SEL (DATA_OUTPUT_CFG bits 0/1)
+    /// selects the SINTX path, else `None` (the PDMA path is modelled
+    /// nowhere, so a PDMA-selected pad drives nothing here).
+    pub fn adc_feed_volts(&self) -> [Option<f32>; 2] {
+        let pad_cfg = self.ram.read(DAC_PAD_CFG);
+        let sel = self.ram.read(DAC_DATA_OUTPUT_CFG);
+        let (dc1, dc2) = self.sintx_dc();
+        let feed = |pad: u32, code: u32| -> Option<f32> {
+            let powered = pad_cfg >> (1 + 7 * pad) & 1 != 0;
+            let sintx = sel >> pad & 1 == 0;
+            (powered && sintx).then(|| code as f32 * 3.3 / 4095.0)
+        };
+        [feed(0, dc1), feed(1, dc2)]
     }
     /// Latched DC_1/DC_2 output codes (SINTX_DATA fields, 12-bit each).
     pub fn sintx_dc(&self) -> (u32, u32) {
@@ -454,11 +534,18 @@ const TSENS_WAKEUP_CTRL: u32 = 0x24;
 /// IN_INV bit13 inverts the output. INT_RAW/ST/ENA/CLR bit0 wake block at
 /// +0x8..0x14; WAKEUP_CTRL +0x24 thresholds with RO OVER_UPPER bit29 computed
 /// against TH_HIGH [21:14]. Host seam mirrors classic
-/// `set_temperature_celsius` exactly (non-finite refused, clamp -40..125 C,
-/// raw8 = 128 + 2*(T-25) clamped 0..255 — the classic inferred transfer,
-/// documented there and reused here). READY asserts when POWER_UP is set and
-/// a seam value exists; a POWER_UP rising edge with INT_EN set raises the
-/// wake INT_RAW bit.
+/// `set_temperature_celsius` exactly (non-finite refused, clamp -40..125 C).
+/// Transfer: the IDF esp_driver_tsens encoding inverted at attribute offset 0 —
+/// raw8 = round((T + 20.52) / 0.4386) clamped 0..255 (guest: degree =
+/// 0.4386*raw - 27.88*offset - 20.52, sar_periph_ctrl_common.c:97-100). Every
+/// TSENS LL header in IDF v5.5.4 (esp32s2/s3, esp32c2/c3/c5/c6/c61, esp32h2,
+/// esp32p4) carries the identical factor triple 0.4386/27.88/20.52
+/// (hal/<chip>/temperature_sensor_ll.h:30-32 class), and P4's LP-domain sensor
+/// uses the same attribute table (soc/esp32p4/temperature_sensor_periph.c);
+/// S31 postdates IDF v5.5.4 (no esp32s31 soc/hal in that tree), so this assumes
+/// S31's driver is the same esp_driver_tsens class — re-verify against S31 IDF
+/// headers when available. READY asserts when POWER_UP is set and a seam value
+/// exists; a POWER_UP rising edge with INT_EN set raises the wake INT_RAW bit.
 pub struct TsensS31 {
     ram: RegRam,
     raw_int: u32,
@@ -485,7 +572,8 @@ impl TsensS31 {
     /// across, like the analog host seams).
     pub fn temperature_celsius(&self) -> Option<f32> { self.temperature_celsius }
     fn temp_raw(&self) -> Option<u32> {
-        self.temperature_celsius.map(|t| (128.0 + (t - 25.0) * 2.0).round().clamp(0.0, 255.0) as u32)
+        // Inverse of the IDF guest conversion at DAC offset 0; see struct doc.
+        self.temperature_celsius.map(|t| ((t + 20.52) / 0.4386).round().clamp(0.0, 255.0) as u32)
     }
     pub fn irq(&self) -> bool { self.raw_int & self.ram.read(TSENS_INT_ENA) != 0 }
     pub fn read(&mut self, off: u32) -> u32 {
@@ -690,6 +778,39 @@ mod tests {
         assert!(!bus.dac.irq(), "BLOCKED PDMA engine (see DacS31): EMPTY never raises");
     }
 
+    /// The DAC loopback wire (model choice, `DacS31` doc): the fixture's
+    /// latch shape (XPD pads on, SINTX selected, DC_1=0x800/DC_2=0x123)
+    /// reads back through ADC2 oneshot as the latched codes, a host source
+    /// on the ADC pad wins, and unpowering a pad (or selecting its PDMA
+    /// path) disconnects its feed.
+    #[test]
+    fn dac_sintx_latch_feeds_adc2_oneshot() {
+        use emu_core::Bus;
+        let mut bus = crate::bus::S31Bus::new();
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap(); // XPD_PAD0 | XPD_PAD1
+        bus.write32(DAC_BASE + 0x10, 0).unwrap(); // DATA_OUTPUT_CFG: SINTX
+        bus.write32(DAC_BASE + 0x1c, 0x800 | (0x123 << 12)).unwrap();
+        assert_eq!(bus.dac.adc_feed_volts(), [Some(0x800 as f32 * 3.3 / 4095.0), Some(0x123 as f32 * 3.3 / 4095.0)]);
+        oneshot(&mut bus.adc, 1, 0);
+        assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0x800, "ADC2_CH0 reflects DC_1");
+        oneshot(&mut bus.adc, 1, 1);
+        assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0x123, "ADC2_CH1 reflects DC_2");
+        // An explicit host source on GPIO50 wins over the DAC drive.
+        bus.adc.analog.set(50, AnalogSource::Const(0.0));
+        oneshot(&mut bus.adc, 1, 0);
+        assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0, "host pad source wins");
+        // Unpowered pad0 feeds nothing; PDMA-select on pad1 disconnects it too.
+        let mut bus = crate::bus::S31Bus::new();
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap();
+        bus.write32(DAC_BASE + 0x1c, 0x800 | (0x123 << 12)).unwrap();
+        bus.write32(DAC_BASE, 1 << 8).unwrap(); // XPD_PAD0 clear
+        oneshot(&mut bus.adc, 1, 0);
+        assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0, "unpowered DAC1 feeds nothing");
+        bus.write32(DAC_BASE + 0x10, 0b10).unwrap(); // PAD1_DATA_SEL: PDMA
+        oneshot(&mut bus.adc, 1, 1);
+        assert_eq!(bus.adc.read(0x44) & 0x1_ffff, 0, "PDMA-selected DAC2 feeds nothing");
+    }
+
     #[test]
     fn touch_measurement_counts_and_done_via_bus() {
         use emu_core::Bus;
@@ -732,9 +853,11 @@ mod tests {
         assert_eq!(ctrl & (1 << 8), 0, "READY clear without seam");
         assert!(bus.tsens.set_temperature_celsius(75.0));
         assert!(!bus.tsens.set_temperature_celsius(f32::NAN), "non-finite refused");
-        // classic transfer: 128 + 2*(75-25) = 228
+        // IDF transfer at offset 0: round((75 + 20.52) / 0.4386) = 218; guest replay
+        // degree = (0.4386*218 - 20.52) as int = 75.
         let ctrl = bus.read32(TSENS_BASE).unwrap();
-        assert_eq!(ctrl & 0xff, 228);
+        assert_eq!(ctrl & 0xff, 218);
+        assert_eq!((0.4386 * 218.0 - 20.52) as i32, 75, "guest conversion replays 75 C");
         assert_ne!(ctrl & (1 << 8), 0, "READY set once powered with seam");
         // POWER_UP rising with INT_EN (default 1) raised the wake raw bit.
         assert_eq!(bus.read32(TSENS_BASE + 0x08).unwrap(), 0, "first power-up predated seam: no int");
@@ -749,10 +872,10 @@ mod tests {
         assert_eq!(bus.read32(TSENS_BASE + 0x08).unwrap(), 0);
         // IN_INV (bit13) flips the output; clamp range edges via the seam.
         bus.write32(TSENS_BASE, (1 << 22) | (1 << 12) | (1 << 13)).unwrap();
-        assert_eq!(bus.read32(TSENS_BASE).unwrap() & 0xff, 255 - 228);
+        assert_eq!(bus.read32(TSENS_BASE).unwrap() & 0xff, 255 - 218);
         assert!(bus.tsens.set_temperature_celsius(1000.0));
         bus.write32(TSENS_BASE, (1 << 22) | (1 << 12)).unwrap();
-        assert_eq!(bus.read32(TSENS_BASE).unwrap() & 0xff, 255, "clamped at 125 C -> 328 -> 255");
+        assert_eq!(bus.read32(TSENS_BASE).unwrap() & 0xff, 255, "clamped at 125 C -> 332 -> 255");
     }
 
     #[test]

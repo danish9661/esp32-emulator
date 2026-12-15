@@ -509,6 +509,11 @@ impl SocBus {
             self.irq_dirty = true;
             if let Some(events) = &mut self.gpio_events { events.push((edge.cycle, edge.pin, edge.level)); }
         }
+        // Board edges latch RTC_GPIO_STATUS per PINn INT_TYPE (TRM v5.9
+        // Reg 6.41/6.45; adc.rs `rtc_gpio_sync_status`). One sync per
+        // delivery batch: edges that reverse inside the batch coalesce,
+        // the same sampling step the live IN compose already takes.
+        self.periph.adc.rtc_gpio_sync_status(self.periph.gpio.gpio.input);
         for pin in self.board.released_inputs() { esp_soc::SocBus::gpio_release_input(self, pin); }
     }
     #[inline]

@@ -220,6 +220,7 @@ pub(super) enum MachineKind {
     C6(Box<esp32c6::Machine>),
     C5(Box<esp32c5::Machine>),
     H2(Box<esp32h2::Machine>),
+    C61(Box<esp32c61::Machine>),
     Esp32(Box<esp32::Machine>),
     P4(Box<esp32p4::Machine>),
     P4Rev3(Box<esp_soc::Machine<esp32p4::P4Rev3>>),
@@ -245,6 +246,7 @@ impl MachineKind {
             Self::C6(m) => m.bus.attach_board_devices(),
             Self::C5(m) => m.bus.attach_board_devices(),
             Self::H2(m) => m.bus.attach_board_devices(),
+            Self::C61(m) => m.bus.attach_board_devices(),
             Self::Esp32(m) => m.bus.attach_board_devices(),
             Self::P4(m) => m.bus.attach_board_devices(),
             Self::P4Rev3(m) => m.bus.attach_board_devices(),
@@ -266,6 +268,7 @@ impl MachineKind {
             Self::C6(m) => sum(m),
             Self::C5(m) => sum(m),
             Self::H2(m) => sum(m),
+            Self::C61(m) => sum(m),
             Self::Esp32(m) => sum(m),
             Self::P4(m) => sum(m),
             Self::P4Rev3(m) => sum(m),
@@ -288,14 +291,14 @@ impl MachineKind {
 impl std::ops::Deref for MachineKind {
     type Target = dyn MachineApi;
     fn deref(&self) -> &Self::Target {
-        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::H2(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
+        match self { Self::S3(m) => m.as_ref(), Self::C3(m) => m.as_ref(), Self::C6(m) => m.as_ref(), Self::C5(m) => m.as_ref(), Self::H2(m) => m.as_ref(), Self::C61(m) => m.as_ref(), Self::Esp32(m) => m.as_ref(), Self::P4(m) => m.as_ref(),
             Self::P4Rev3(m) => m.as_ref(), Self::P4C6(m) => m.as_ref(), Self::P4Rev3C6(m) => m.as_ref(), Self::S31(m) => m.as_ref() }
     }
 }
 
 impl std::ops::DerefMut for MachineKind {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::H2(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
+        match self { Self::S3(m) => m.as_mut(), Self::C3(m) => m.as_mut(), Self::C6(m) => m.as_mut(), Self::C5(m) => m.as_mut(), Self::H2(m) => m.as_mut(), Self::C61(m) => m.as_mut(), Self::Esp32(m) => m.as_mut(), Self::P4(m) => m.as_mut(),
             Self::P4Rev3(m) => m.as_mut(), Self::P4C6(m) => m.as_mut(), Self::P4Rev3C6(m) => m.as_mut(), Self::S31(m) => m.as_mut() }
     }
 }
@@ -342,6 +345,21 @@ mod tests {
         m.bus.write32(0x2034_2000 + 0x2c, 1 << 31 | 1 << 6 | 8).unwrap();
         assert_eq!(m.bus.read32(0x2034_2000 + 0x44).unwrap(), 1 << 2, "CMD8 CMD_DONE within the write");
         assert_eq!(m.bus.read32(0x2034_2000 + 0x30).unwrap(), 0x1aa, "R7 echo");
+    }
+
+    /// The C61 factory arm: a bare C61 machine-kind attaches its board devices and
+    /// round-trips GPIO through the C61 register map (ENABLE_W1TS +0x38, OUT_W1TS +0x08,
+    /// IN +0x64 — IDF v5.5.4 soc/esp32c61/register/soc/gpio_reg.h:41,113,173).
+    #[test]
+    fn c61_kind_attaches_and_round_trips_gpio() {
+        let mut kind = MachineKind::C61(Box::new(esp32c61::machine([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf], 4 << 20)));
+        kind.attach_devices();
+        let MachineKind::C61(m) = &mut kind else { panic!("c61 machine") };
+        m.bus.write32(0x6009_1038, 1 << 4).unwrap(); // GPIO4 output enable
+        m.bus.write32(0x6009_1008, 1 << 4).unwrap(); // GPIO4 out high
+        assert_eq!(m.bus.read32(0x6009_1064).unwrap() & (1 << 4), 1 << 4, "GPIO4 reads back high");
+        m.bus.write32(0x6009_100c, 1 << 4).unwrap(); // GPIO4 out low
+        assert_eq!(m.bus.read32(0x6009_1064).unwrap() & (1 << 4), 0, "GPIO4 reads back low");
     }
 }
 

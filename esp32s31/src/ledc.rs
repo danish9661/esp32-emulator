@@ -186,16 +186,34 @@ impl Group {
         if t < 4 { let v = self.timer_counter(t); self.regs[((0x150 + 4 * t as u32) as usize >> 2) & 0x3ff] = v; }
     }
 
-    /// ETM task GAMMA_RESTART_CHn: rewind a running duty change to its first
-    /// range at the DUTY register value (a finished or absent change has
-    /// nothing to restart; a gamma pause is kept until GAMMA_RESUME).
-    pub fn etm_gamma_restart(&mut self, ch: usize) {
-        if ch >= 8 || self.fade[ch].is_none() { return; }
+    /// (Re)start generation of channel `ch`'s fading from the DUTY register
+    /// value, reading the gamma ranges (direction/cycle/SCALE/steps) live
+    /// from GAMMA_RAM — the words the guest last programmed.
+    fn restart_fade(&mut self, ch: usize) {
         let base = ch as u32 * 0x14;
         self.duty_r[ch] = self.reg(base + 8) & DUTY_MASK;
         let ranges = (self.reg(GAMMA_CONF + ch as u32 * 4) & 0x1f).max(1);
         self.fade[ch] = Some(Fade { range: 0, ranges, steps: self.range(ch, 0).3, elapsed: 0 });
         self.finish_empty_ranges(ch);
+    }
+
+    /// ETM task GAMMA_RESTART_CHn: rewind a running duty change to its first
+    /// range at the DUTY register value (a finished or absent change has
+    /// nothing to restart; a gamma pause is kept until GAMMA_RESUME).
+    pub fn etm_gamma_restart(&mut self, ch: usize) {
+        if ch >= 8 || self.fade[ch].is_none() { return; }
+        self.restart_fade(ch);
+    }
+
+    /// ETM task DUTY_SCALE_UPDATE_CHn (S31 TRM §30.5): restart generation of
+    /// the fading PWM according to the newly configured GAMMA_SCALE. Unlike
+    /// GAMMA_RESTART this starts a fade even when none is running (the
+    /// intended sequence is: fade ends, guest reprograms the GAMMA_RAM
+    /// scale, task restarts generation with it). There is no shadow duty/
+    /// scale register to latch (ledc_reg.h EVT_TASK_EN0 bit 24+n is the
+    /// receive enable only); the ranges are read live, as in `start`.
+    pub fn etm_duty_scale_update(&mut self, ch: usize) {
+        if ch < 8 { self.restart_fade(ch); }
     }
 
     /// Advances every timer counter by `cycles` CPU cycles, countering TIME_OVF wraps,
@@ -479,5 +497,31 @@ mod tests {
         assert_eq!(g.read(0x14 + 0x10), 0, "restart rewinds to DUTY");
         assert!(g.advance(4 * 3200, 80_000_000, CPU));
         assert_eq!(g.read(0x14 + 0x10), 4 << FRACTION, "restarted fade runs to its end");
+    }
+
+    /// DUTY_SCALE_UPDATE (S31 TRM §30.5): after a fade ends, the guest
+    /// reprograms the GAMMA_RAM scale; the task restarts generation from
+    /// DUTY with the new scale (no shadow register — ranges read live).
+    #[test]
+    fn duty_scale_update_restarts_fade_with_new_scale() {
+        let mut g = ramp_group();
+        let period = g.period_cycles(1, 80_000_000, CPU).unwrap();
+        g.write(0x14 + 8, 0);
+        g.write(GAMMA_CONF + 4, 1);
+        g.write(GAMMA_RAM + 0x40, 1 | (1 << 1) | (1 << 11) | (4 << 21));
+        g.write(0x14 + 0xc, 1 << 31);
+        assert!(g.advance(4 * period, 80_000_000, CPU));
+        assert_eq!(g.read(0x14 + 0x10), 4 << FRACTION, "first fade ended at scale 1 x4");
+        assert!(!g.running());
+        g.write(INT_CLR, 1 << 5);
+        // Reprogram scale 10, two steps; no DUTY_START — the ETM task starts it.
+        g.write(GAMMA_RAM + 0x40, 1 | (1 << 1) | (10 << 11) | (2 << 21));
+        g.etm_duty_scale_update(1);
+        assert!(g.running());
+        assert_eq!(g.read(0x14 + 0x10), 0, "generation restarts from DUTY");
+        assert!(!g.advance(period, 80_000_000, CPU));
+        assert_eq!(g.read(0x14 + 0x10), 10 << FRACTION, "one step of the new scale");
+        assert!(g.advance(period, 80_000_000, CPU));
+        assert_eq!(g.read(0x14 + 0x10), 20 << FRACTION, "second step ends the fade");
     }
 }

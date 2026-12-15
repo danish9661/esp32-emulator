@@ -103,6 +103,9 @@ pub struct SarAdc {
     /// ESP32-H2 channel table (5 channels: ADC1 ch0..4 = GPIO1..5); layout/calibration
     /// stay the C6 ones (`c6` is also set), only `adc_pin` differs.
     h2: bool,
+    /// ESP32-C61 channel table (4 channels: ADC1 ch0..3 = GPIO1/3/4/5); layout/calibration
+    /// stay the C6 ones (`c6` is also set), only `adc_pin` differs.
+    c61: bool,
     ram: RegRam,
     raw: u32,
     // DIGI continuous state; zero work while idle (tick is clock-gated by `digi_on`).
@@ -126,11 +129,21 @@ pub struct SarAdc {
     /// cost more than the compare itself. Only the generic write arm reaches
     /// INT_ENA (0x40, or 0x5c on the S3); refreshed there.
     int_ena_cached: u32,
+    /// DIGI monitor threshold crossings since the bus ETM dispatch last drained
+    /// them: [above0, above1, below0, below1] (ADC_EVT_EQ_ABOVE/BELOW_THRESHn;
+    /// C6 soc_etm_source.h:96-99, C5 :99-102). Counted in `monitor_compare`
+    /// alongside the THRESn HIGH/LOW INT_RAW bits; stays 0 on the S3 layout
+    /// (its THRES registers live at other offsets and it has no ETM).
+    pub etm_thres_fires: [u64; 4],
+    /// Host temperature seam (`set_temperature_celsius`, C3/C6/C5/H2 only — the
+    /// S3 instance refuses, its TSENS lives in SENS/RTC_CNTL): None preserves the
+    /// APB_TSENS_CTRL (+0x58) register-RAM readback exactly.
+    temperature_celsius: Option<f32>,
 }
 impl SarAdc {
     pub fn new(c6: bool, cpu_hz: u64) -> Self {
-        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, h2: false, ram: RegRam::new(), raw: 0,
-               patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, digi_on_cached: false, int_ena_cached: 0 }
+        Self { analog: AnalogInputs::new(cpu_hz), now_cycles: 0, c6, s3: false, h2: false, c61: false, ram: RegRam::new(), raw: 0,
+               patt_idx: 0, patt_idx2: 0, alter_unit: 0, meas: 0, eof_count: 0, acc: 0, fifo: [0; 16], fifo_head: 0, fifo_len: 0, digi_done: false, digi_overflow: false, digi_on_cached: false, int_ena_cached: 0, etm_thres_fires: [0; 4], temperature_celsius: None }
     }
     /// The S3 APB SARADC: separate pattern tables and data-status registers per unit and
     /// no ONETIME_SAMPLE register (one-shot runs through RTC SENS on that chip).
@@ -139,6 +152,38 @@ impl SarAdc {
     /// channel table (IDF v5.5.4 soc/esp32h2/include/soc/adc_channel.h:8-19: one unit,
     /// channels 0..4 on GPIO1..5; `SOC_ADC_CHANNEL_NUM (5)`, soc_caps.h:120).
     pub fn new_h2(cpu_hz: u64) -> Self { Self { c6: true, h2: true, ..Self::new(true, cpu_hz) } }
+    /// The ESP32-C61 APB SARADC: the C6 register layout and calibration with the C61
+    /// channel table (IDF v5.5.4 soc/esp32c61/include/soc/adc_channel.h:8-19: one unit,
+    /// channels 0..3 on GPIO1/3/4/5; `SOC_ADC_MAX_CHANNEL_NUM (4)`, soc_caps.h:81).
+    pub fn new_c61(cpu_hz: u64) -> Self { Self { c6: true, c61: true, ..Self::new(true, cpu_hz) } }
+    /// Host temperature input in C (APB_SARADC TSENS seam, C3/C6/C5/H2): non-finite
+    /// refused, finite clamps to -40..=125 C, mirroring classic/S3/S31. The S3
+    /// instance refuses (its TSENS is the SENS block in RTC_CNTL, +0x850 there).
+    pub fn set_temperature_celsius(&mut self, celsius: f32) -> bool {
+        if self.s3 || !celsius.is_finite() { return false; }
+        self.temperature_celsius = Some(celsius.clamp(-40.0, 125.0));
+        true
+    }
+    /// The host temperature currently stored, if any (chip reboot carries it
+    /// across, like the analog host seam).
+    pub fn temperature_celsius(&self) -> Option<f32> { self.temperature_celsius }
+    /// TSENS_OUT raw8 for the APB_TSENS_CTRL (+0x58) read, inverted from the IDF
+    /// guest conversion `degree = 0.4386*raw - 27.88*offset - 20.52`
+    /// (esp_hw_support sar_periph_ctrl_common.c:97-100; the factor triple is
+    /// identical in hal/esp32c3 temperature_sensor_ll.h:33-35, esp32c6 :37-39,
+    /// esp32c5 :37-39 and esp32h2 :36-38), then `celsius = degree -
+    /// deltaT/10` (esp_driver_tsens temperature_sensor.c parse_temp_sensor_raw_value).
+    /// Assumes attribute index 2 (offset 0, -10..80 C; soc/<chip>
+    /// temperature_sensor_periph.c:9-16 class in all four) and deltaT = 0, which
+    /// an unprogrammed eFuse yields in-sim (each chip's esp_efuse_rtc_calib.c
+    /// `esp_efuse_rtc_calib_get_tsens_val` returns 0.0 when the calib version is
+    /// not 1). Known gap, as on S3: guest DAC offsets live in regi2c
+    /// (I2C_SARADC_TSENS_DAC) and the driver auto-ranges outside -10..80 C; this
+    /// model does not consume the regi2c DAC, so out-of-range host temperatures
+    /// saturate at the raw8 clamp instead of tracking the DAC-shifted encoding.
+    fn temp_raw(&self) -> Option<u32> {
+        self.temperature_celsius.map(|t| ((t + 20.52) / 0.4386).round().clamp(0.0, 255.0) as u32)
+    }
     // Layout offsets (see the module doc for the header lines). The S3 differs from C3/C6 in
     // the pattern tables (per unit), the data-status registers (not contiguous), the
     // interrupt block and DMA_CONF; CTRL/CTRL2 fields and the INT/DMA_CONF bit layouts match.
@@ -164,6 +209,10 @@ impl SarAdc {
         if self.h2 {
             // H2: ADC1 ch0..4 = GPIO1..5 (adc_channel.h:8-19); unit 1 and ch5+ do not exist.
             return match (unit, ch) { (0, 0..=4) => Some((ch + 1) as u8), _ => None };
+        }
+        if self.c61 {
+            // C61: ADC1 ch0..3 = GPIO1/3/4/5 (adc_channel.h:8-19); unit 1 and ch4+ do not exist.
+            return match (unit, ch) { (0, 0) => Some(1), (0, 1) => Some(3), (0, 2) => Some(4), (0, 3) => Some(5), _ => None };
         }
         if self.s3 {
             return match (unit, ch) { (0, 0..=9) => Some((ch + 1) as u8), (1, 0..=9) => Some((ch + 11) as u8), _ => None };
@@ -244,16 +293,56 @@ impl SarAdc {
         let item = (tab >> (18 - 6 * (idx & 3))) & 0x3f;
         self.digi_emit(unit, item & 3, (item >> 2) & 0xf);
     }
+    /// DIGI monitor compare for one conversion (unit, ch, raw12): for each
+    /// monitor n whose THRES_CTRL enable is set (THRES0_EN bit31 / THRES1_EN
+    /// bit30, apb_saradc_reg.h:425-449 — offsets 0x34/0x38/0x3c shared by
+    /// C3/C5/C6/H2) and whose THRESn_CTRL channel field matches
+    /// `(unit << 3) | channel` (hal/esp32c6 adc_ll.h
+    /// `adc_ll_digi_monitor_set_thres`:445), a result above HIGH [17:5]
+    /// raises THRESn_HIGH_INT (bit 29-n) and counts the above-thresh ETM
+    /// event; below LOW [30:18] raises THRESn_LOW_INT (bit 27-n) likewise
+    /// (TRM: "Generated when the ADC data is above/below the threshold" —
+    /// strict, equality at a threshold does not fire). The S3 layout keeps
+    /// storage only: its THRES registers sit at 0x44+ and it has no ETM.
+    fn monitor_compare(&mut self, unit: u32, ch: u32, raw: u32) {
+        if self.s3 { return; }
+        let ctrl = self.ram.read(0x3c);
+        for mon in 0..2u32 {
+            if ctrl & (1 << (31 - mon)) == 0 { continue; }
+            let c = self.ram.read(0x34 + 4 * mon);
+            if c & 0xf != ((unit << 3) | ch) & 0xf { continue; }
+            if raw > (c >> 5) & 0x1fff {
+                self.raw |= 1 << (29 - mon);
+                self.etm_thres_fires[mon as usize] = self.etm_thres_fires[mon as usize].saturating_add(1);
+            }
+            if raw < (c >> 18) & 0x1fff {
+                self.raw |= 1 << (27 - mon);
+                self.etm_thres_fires[(2 + mon) as usize] = self.etm_thres_fires[(2 + mon) as usize].saturating_add(1);
+            }
+        }
+    }
     /// One conversion of (unit, atten, ch): convert through the same analog seam as
-    /// one-shot, pack type2 (data12 | ch<<13 | unit<<16 on every layout -- the S3 type2
-    /// channel field is 4 bits wide, hal adc_types.h esp32s3 branch) into the unit's
-    /// data-status register and the FIFO, then the EOF_NUM / MAX_MEAS_NUM bookkeeping.
+    /// one-shot, pack type2 into the unit's data-status register and the FIFO, then
+    /// the EOF_NUM / MAX_MEAS_NUM bookkeeping. The type2 channel field position is
+    /// per-layout (IDF v5.5.4 hal adc_types.h adc_digi_output_data_t): C3/C2 put a
+    /// 3-bit channel at [15:13] (reserved bit 12) plus unit at bit 16; S3/P4 put a
+    /// 4-bit channel at [15:12] plus unit at bit 16; C6/H2/C5 put a 4-bit channel
+    /// at [15:12] with NO unit field (single ADC). Packing ch<<13 everywhere made
+    /// IDF's parser read channel 2*ch on S3 (ch2 -> 4, and with the pattern's
+    /// unit2 offset, garbage) while the data bits stayed right.
     fn digi_emit(&mut self, unit: u32, atten: u32, ch: u32) {
         let cal = self.calibration(unit);
         let raw = self.adc_pin(unit, ch).map_or(0, |pin| {
             self.analog.convert(pin, self.now_cycles, |v| voltage_code(v, atten, cal))
         }) & 0xfff;
-        let packed = raw | (ch << 13) | (unit << 16);
+        let packed = if self.s3 {
+            raw | (ch << 12) | (unit << 16)
+        } else if self.c6 {
+            raw | (ch << 12)
+        } else {
+            raw | (ch << 13) | (unit << 16)
+        };
+        self.monitor_compare(unit, ch, raw);
         self.ram.write(self.data_off(unit), packed);
         self.raw |= 1 << (31 - unit); // ADCn_DONE raw (esp32c3 reg.h:384-386 esp. bit31)
         if self.fifo_len < 16 {
@@ -300,6 +389,19 @@ impl Device for SarAdc {
         if off == self.int_raw_off() { self.raw }
         else if off == self.int_st_off() { self.raw & self.ram.read(self.int_ena_off()) }
         else if off == self.int_clr_off() { 0 }
+        // APB_TSENS_CTRL (esp32c3 apb_saradc_reg.h:549 +0x58: TSENS_OUT [7:0] RO,
+        // TSENS_IN_INV bit13, TSENS_CLK_DIV [21:14], TSENS_PU bit22; C6/C5/H2 same
+        // offsets, esp32c6 apb_saradc_reg.h:736-764): with a host value set, the
+        // out byte is the inverted-IDF-conversion raw (inverted again under
+        // IN_INV, as the S31 TSENS model does); unset, the register RAM reads
+        // back verbatim, exactly as before this seam existed.
+        else if off == 0x58 && !self.s3 {
+            let stored = self.ram.read(off);
+            match self.temp_raw() {
+                None => stored,
+                Some(raw) => (stored & !0xff) | (if stored & (1 << 13) != 0 { raw ^ 0xff } else { raw }),
+            }
+        }
         else { self.ram.read(off) }
     }
     fn write(&mut self, off: u32, value: u32) -> WriteEffect {
@@ -315,6 +417,7 @@ impl Device for SarAdc {
                     let raw = self.analog.convert(pin, self.now_cycles, |v| {
                         voltage_code(v, (value >> 23) & 3, calibration)
                     });
+                    self.monitor_compare(unit, channel & 7, raw & 0xfff);
                     self.ram.write(self.data_off(unit), raw);
                     self.raw |= 1 << (31 - unit);
                 }
@@ -394,6 +497,31 @@ mod digi_tests {
         assert!(!a.digi_conv_done());
         assert_eq!(a.read(0x44), 0);
     }
+    /// DIGI monitor (apb_saradc_reg.h THRES0/1_CTRL 0x34/0x38, THRES_CTRL 0x3c;
+    /// channel = (unit<<3)|ch per adc_ll_digi_monitor_set_thres): ch0 raw
+    /// 0x800 over mon0 HIGH 0x700 fires above0; ch1 raw 0x400 under mon1 LOW
+    /// 0x500 fires below1; INT_RAW bits 29/26 latch and INT_CLR clears them.
+    #[test]
+    fn digi_monitor_thresholds_fire_counters_and_int_bits() {
+        let mut a = digi();
+        a.write(0x34, (0x700 << 5) | (0x100 << 18)); // mon0: ch0, high 0x700, low 0x100
+        a.write(0x38, 1 | (0x700 << 5) | (0x500 << 18)); // mon1: ch1, high 0x700, low 0x500
+        a.write(0x3c, (1 << 31) | (1 << 30)); // THRES0_EN | THRES1_EN
+        a.tick(2); // ch0 = 0x800 > high
+        assert_eq!(a.etm_thres_fires, [1, 0, 0, 0]);
+        assert_ne!(a.read(0x44) & (1 << 29), 0, "THRES0_HIGH_INT_RAW");
+        a.tick(2); // ch1 = 0x400 < low (and channel mismatch for mon0)
+        assert_eq!(a.etm_thres_fires, [1, 0, 0, 1]);
+        assert_ne!(a.read(0x44) & (1 << 26), 0, "THRES1_LOW_INT_RAW");
+        a.write(0x4c, (1 << 29) | (1 << 26)); // INT_CLR
+        assert_eq!(a.read(0x44) & ((1 << 29) | (1 << 26)), 0);
+        // Disabled monitor (THRES_EN clear) compares nothing.
+        let mut b = digi();
+        b.write(0x34, (0x700 << 5) | (0x100 << 18));
+        b.tick(4);
+        assert_eq!(b.etm_thres_fires, [0; 4]);
+        assert_eq!(b.read(0x44) & (0xf << 26), 0);
+    }
     #[test]
     fn overflow_stop_and_meas_limit_clear_and_halt() {
         let mut a = digi();
@@ -453,13 +581,13 @@ mod digi_tests {
         assert_eq!(a.read(0x40), 0x800, "ADC1_DATA_STATUS at S3 0x40");
         assert!(!a.digi_conv_done());
         a.tick(2);
-        assert_eq!(a.read(0x40), 0x400 | (1 << 13), "ch1 packs into the 4-bit type2 channel field");
+        assert_eq!(a.read(0x40), 0x400 | (1 << 12), "ch1 packs into the 4-bit type2 channel field at [15:12]");
         assert!(a.digi_conv_done(), "EOF_NUM=2 reached");
         assert_ne!(a.read(0x60) & (1 << 31), 0, "INT_RAW at S3 0x60");
         assert_ne!(a.read(0x64) & (1 << 31), 0, "INT_ST at S3 0x64 masked by INT_ENA 0x5c");
         assert_eq!(a.irq_sources(), 1, "the mounted source asserts");
         assert_eq!(a.digi_next(), Some(0x800));
-        assert_eq!(a.digi_next(), Some(0x400 | (1 << 13)));
+        assert_eq!(a.digi_next(), Some(0x400 | (1 << 12)));
         assert_eq!(a.digi_next(), None);
         a.write(0x68, 1 << 31); // INT_CLR at S3 0x68
         assert!(!a.digi_conv_done());
@@ -487,6 +615,70 @@ mod digi_tests {
         assert_eq!(a.digi_next(), Some(0x800));
         assert_eq!(a.digi_next(), Some(0x600 | (1 << 16)));
         assert_eq!(a.digi_next(), Some(0x800), "the turn comes back to ADC1");
+    }
+    /// Guest-sequence produce->parse per IDF adc_continuous_parse_data
+    /// (adc_types.h type2): pattern ch2 with ~2048 counts must parse back
+    /// as channel 2 / raw 2048 on S3 (4-bit channel [15:12], unit bit16)
+    /// and C6 (4-bit channel, no unit field). The browser diag read
+    /// S3 ch=10 raw=0 through the old ch<<13 packing.
+    #[test]
+    fn digi_words_parse_back_as_channel2_raw2048_on_s3_and_c6() {
+        // S3: ADC1 ch2 = GPIO3; item = atten3 | ch2<<2 = 0xB at bits [23:18].
+        let mut s = SarAdc::new_s3(240_000_000);
+        s.analog.set_raw(3, 0x800);
+        s.write(0x18, 0xB << 18);
+        s.write(0x00, 0); // SAR1_PATT_LEN=0 (1 item), WORK_MODE=0, SAR_SEL=0
+        s.write(0x6c, (1 << 31) | 1); // DMA_CONF TRANS | EOF_NUM=1
+        s.write(0x04, (1 << 24) | (1 << 12)); // TIMER_EN | TARGET=1
+        s.tick(1);
+        let w = s.digi_next().expect("one S3 conversion");
+        assert_eq!(w & 0xfff, 0x800, "S3 raw2048");
+        assert_eq!((w >> 12) & 0xf, 2, "S3 channel field [15:12] parses as 2");
+        assert_eq!((w >> 16) & 1, 0, "S3 unit ADC1");
+        // C6: single ADC, ch2 = GPIO2; item = atten3 | ch2<<2 | unit0<<5 = 0xB.
+        let mut c = SarAdc::new(true, 160_000_000);
+        c.analog.set_raw(2, 0x800);
+        c.write(0x18, 0xB << 18);
+        c.write(0x00, 0); // SAR_PATT_LEN=0 (1 item)
+        c.write(0x50, (1 << 31) | 1); // DMA_CONF TRANS | EOF_NUM=1
+        c.write(0x04, (1 << 24) | (1 << 12));
+        c.tick(1);
+        let w = c.digi_next().expect("one C6 conversion");
+        assert_eq!(w & 0xfff, 0x800, "C6 raw2048");
+        assert_eq!((w >> 12) & 0xf, 2, "C6 channel field [15:12] parses as 2");
+        assert_eq!((w >> 16) & 1, 0, "C6 has no unit field (bit16 stays 0)");
+    }
+    /// APB_TSENS_CTRL (+0x58) host seam: unset reads register RAM verbatim; set,
+    /// TSENS_OUT [7:0] is the IDF conversion inverted at DAC offset 0
+    /// (expected raw computed here from the sourced 0.4386/20.52 factors), other
+    /// bits (PU, CLK_DIV) preserved, IN_INV flips the byte.
+    #[test]
+    fn tsens_host_seam_drives_apb_tsens_ctrl_out() {
+        let mut a = SarAdc::new(false, 160_000_000);
+        let ctrl = (1 << 22) | (6 << 14) | 0x5a; // TSENS_PU | CLK_DIV=6 | guest-written out stub
+        a.write(0x58, ctrl);
+        assert_eq!(a.read(0x58), ctrl, "unset: stub readback unchanged");
+        let expected = ((37.5f32 + 20.52) / 0.4386).round() as u32;
+        assert_eq!(expected, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386)");
+        assert!(a.set_temperature_celsius(37.5));
+        let v = a.read(0x58);
+        assert_eq!(v & 0xff, expected, "TSENS_OUT carries the inverted-IDF raw");
+        assert_eq!(v & !0xff, ctrl & !0xff, "PU/CLK_DIV bits preserved");
+        // Guest replay (sar_periph_ctrl_common.c:100 at offset 0, deltaT 0):
+        // degree = 0.4386*raw - 20.52 truncated, within 1 C of the host value.
+        let degree = (0.4386 * expected as f32 - 20.52) as i32;
+        assert!((degree as f32 - 37.5).abs() <= 1.0, "guest reads {degree} C for a 37.5 C host");
+        assert!(!a.set_temperature_celsius(f32::NAN), "non-finite refused");
+        assert_eq!(a.read(0x58) & 0xff, expected, "refusal keeps the previous value");
+        a.write(0x58, ctrl | (1 << 13)); // TSENS_IN_INV
+        assert_eq!(a.read(0x58) & 0xff, expected ^ 0xff, "IN_INV flips the output byte");
+        assert!(a.set_temperature_celsius(1000.0), "finite clamps to 125 C");
+        a.write(0x58, ctrl);
+        assert_eq!(a.read(0x58) & 0xff, 255, "125 C -> raw8 332 clamps to 255");
+        // The S3-layout instance has no APB TSENS (+0x58 is not TSENS_CTRL there).
+        let mut s = SarAdc::new_s3(240_000_000);
+        assert!(!s.set_temperature_celsius(37.5), "S3 SarAdc instance refuses");
+        assert_eq!(s.temperature_celsius(), None);
     }
 }
 

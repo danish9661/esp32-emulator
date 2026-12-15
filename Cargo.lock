@@ -62,6 +62,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32c61"
+version = "0.4.0"
+dependencies = [
+ "emu-core",
+ "esp-periph",
+ "esp-soc",
+ "riscv-rv32",
+]
+
+[[package]]
 name = "esp32h2"
 version = "0.4.0"
 dependencies = [
@@ -114,6 +124,7 @@ dependencies = [
  "esp32c3",
  "esp32c5",
  "esp32c6",
+ "esp32c61",
  "esp32h2",
  "esp32p4",
  "esp32s3",
@@ -131,6 +142,7 @@ dependencies = [
  "esp32c3",
  "esp32c5",
  "esp32c6",
+ "esp32c61",
  "esp32h2",
  "esp32p4",
  "esp32s3",

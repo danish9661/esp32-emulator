@@ -1,0 +1,61 @@
+#!/bin/sh
+# Build the ESP32-S31 FIXEDBIN stimulus apps #2 (touch / DAC latch / LEDC /
+# timers+WDT / PSRAM / camera-probe) from source with ESP-IDF v6.1, pin
+# fff9895c82d744c7237be8847347bdd1b07c6643 (same pin as
+# tools/build-s31-fixtures.sh), and place app + merged images in
+# esp32s31/firmware/. Merged images use each fixture build's own bootloader
+# and partition table (the s31-psram bootloader differs: SPIRAM boot init;
+# the others are expected byte-identical to the s31-hello set) — every
+# build's bootloader/ptable SHA-256 is printed so a divergence is loud.
+#   . $IDF_PATH/export.sh
+#   tools/build-s31-fixtures2.sh [DIR]      default esp32s31/firmware
+# Builds run under .tmp-vitest/projects/ with ninja -j2.
+set -eu
+cd "$(dirname "$0")/.."
+DIR=${1:-esp32s31/firmware}
+IDF_COMMIT=fff9895c82d744c7237be8847347bdd1b07c6643
+
+: "${IDF_PATH:?source ESP-IDF v6.1 export.sh first}"
+got=$(git -C "$IDF_PATH" rev-parse HEAD)
+[ "$got" = "$IDF_COMMIT" ] || { echo "IDF_PATH is at $got, need $IDF_COMMIT (v6.1)" >&2; exit 1; }
+mkdir -p "$DIR" .tmp-vitest/projects .tmp-vitest/logs
+
+# Disk gate: refuse to start under 8G free (other lanes share this volume).
+free_g=$(df -P . | awk 'NR==2 {print int($4/1048576)}')
+echo "disk avail GiB: $free_g"
+[ "$free_g" -ge 8 ] || { echo "BLOCKED-env: disk avail ${free_g}G < 8G" >&2; exit 1; }
+
+# RAM gate: wait (bounded 20 min) until >=5120 MiB available, logging each check.
+waited=0
+while :; do
+  avail=$(free -m | awk 'NR==2 {print $7}')
+  echo "ram avail MiB: $avail"
+  [ "$avail" -ge 5120 ] && break
+  [ "$waited" -ge 1200 ] && { echo "BLOCKED-env: RAM avail ${avail} MiB < 5120 after 20 min wait" >&2; exit 1; }
+  sleep 10; waited=$((waited + 10))
+done
+
+FIXTURES="s31-touch s31-dac s31-ledc s31-timers s31-psram s31-cam"
+[ -n "${ONLY:-}" ] && FIXTURES=$ONLY
+
+for fix in $FIXTURES; do
+  B=.tmp-vitest/projects/$fix
+  rm -rf "$B"; mkdir -p .tmp-vitest/projects
+  cp -R "tools/$fix" "$B"
+  rm -rf "$B/build" "$B/sdkconfig" "$B/sdkconfig.old" "$B/managed_components"
+  log="$PWD/.tmp-vitest/logs/$fix-build.log"
+  (cd "$B" && idf.py --preview set-target esp32s31 >/dev/null && ninja -j2 -C build >"$log" 2>&1)
+  app=$(printf '%s' "$fix" | tr - _).bin
+  mkdir -p "$DIR"
+  cp "$B/build/$app" "$DIR/$fix.bin"
+  echo "built $DIR/$fix.bin"
+  sha256sum "$B/build/$app" "$DIR/$fix.bin" "$B/build/bootloader/bootloader.bin" "$B/build/partition_table/partition-table.bin"
+  esptool.py --chip esp32s31 merge-bin --flash-mode dio --flash-freq 80m --flash-size 2MB \
+    --output "$DIR/$fix-merged.bin.fix" \
+    0x2000 "$B/build/bootloader/bootloader.bin" \
+    0x8000 "$B/build/partition_table/partition-table.bin" \
+    0x10000 "$B/build/$app" >/dev/null
+  mv "$DIR/$fix-merged.bin.fix" "$DIR/$fix-merged.bin"
+  echo "merged $DIR/$fix-merged.bin"
+  sha256sum "$DIR/$fix-merged.bin"
+done

@@ -171,6 +171,8 @@ impl McpwmS31 {
             }
         }
     }
+    /// ETM task GEN_STOP: freeze the shared model's timers (outputs unchanged).
+    pub fn etm_gen_stop(&mut self) { self.inner.etm_gen_stop(); }
     pub fn etm_period_up(&mut self, timer: usize) { self.inner.etm_period_up(timer); }
     pub fn etm_cmpr_up(&mut self, oper: usize, cmp: usize) { self.inner.etm_cmpr_up(oper, cmp); }
     /// ETM task TIMER{t}_{A,B}_UP: latch the shadow timestamp into the active register.

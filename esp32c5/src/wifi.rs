@@ -17,6 +17,15 @@ use esp_periph::{Device, RegRam, WriteEffect};
 ///   number it selects, and its band and centre frequency are stored alongside it
 ///   (`chan_band`/`chan_freq_mhz`, `esp_soc::wifi::channel_band`/`channel_freq_mhz`; an index
 ///   outside both bands stores the 2.4 GHz default band and 0 MHz).
+/// - **Wi-Fi PHY channel switch (the pair the stock Wi-Fi library actually polls).**
+///   `phy_freq_chan_en_sw` (C5 ROM `0x4000386a`; Arduino-ESP32 3.3.10 / IDF v5.5.4 libphy
+///   `0x40803626`) clears `+0x1C` bits 6:0, writes the frequency index there (`phy_write_chan_freq`
+///   passes `(chan_to_freq(ch) - 96) & 0xff`), pulses bit 17, and the caller spins in
+///   `phy_wait_freq_set_busy` (ROM `0x40003c5c`, libphy `0x40803a62`) on `+0x28` bit 8. The raw
+///   index is kept in `freq_index` (it is a frequency, not an 802.11 channel number, so
+///   `chan_band`/`chan_freq_mhz` are left to the `+0xC0` path above); done follows the start
+///   pulse and stays done, as on the `+0xCC` pair. Without this pair a stock `WiFi.mode()` /
+///   `esp_now_init()` guest spins forever in `phy_wakeup_init` -> `phy_wait_freq_set_busy`.
 /// - **PWDET tone readback.** `+0x814` (WiFi phy) and `+0x80c` (802.15.4 phy
 ///   `phy_pwdet_tone_start`, esp_ot_cli.elf 0x420c635c) both read back `7 << 14` while
 ///   PWDET_CONF (`+0x810`) bit 0 is set, the tone-started state both libraries spin on.
@@ -28,8 +37,11 @@ use esp_periph::{Device, RegRam, WriteEffect};
 pub struct ModemBb {
     ram: RegRam,
     chan_done: bool,
+    freq_done: bool,
     /// the channel index of the last switch, and how many there were (for `--debug` and tests)
     pub chan_index: u32,
+    /// the raw frequency index (`+0x1C` bits 6:0) of the last `phy_freq_chan_en_sw` switch
+    pub freq_index: u32,
     pub chan_switches: u32,
     /// the band and centre frequency (MHz) the last switched-to index selects, derived at
     /// the switch pulse (see the module doc); the closed PHY's own frequency programming
@@ -39,13 +51,19 @@ pub struct ModemBb {
 }
 impl Default for ModemBb { fn default() -> Self { Self::new() } }
 impl ModemBb {
-    pub fn new() -> Self { ModemBb { ram: RegRam::new(), chan_done: false, chan_index: 0, chan_switches: 0, chan_band: Default::default(), chan_freq_mhz: 0 } }
+    pub fn new() -> Self { ModemBb { ram: RegRam::new(), chan_done: false, freq_done: false, chan_index: 0, freq_index: 0, chan_switches: 0, chan_band: Default::default(), chan_freq_mhz: 0 } }
 }
 
 const FREQ_CHAN: u32 = 0xc0;
 const FREQ_CHAN_START: u32 = 1 << 14;
 const FREQ_STATUS: u32 = 0xcc;
 const FREQ_STATUS_DONE: u32 = 1 << 8;
+/// `phy_freq_chan_en_sw`: frequency index in `+0x1C` bits 6:0, start pulse bit 17;
+/// `phy_wait_freq_set_busy` spins on `+0x28` bit 8.
+const FREQ_SW_CHAN: u32 = 0x1c;
+const FREQ_SW_START: u32 = 1 << 17;
+const FREQ_SW_STATUS: u32 = 0x28;
+const FREQ_SW_DONE: u32 = 1 << 8;
 const IQ_EST: u32 = 0x474;
 const IQ_EST_START: u32 = 1 << 1;
 const IQ_EST_STATUS: u32 = 0x4a0;
@@ -60,6 +78,7 @@ impl Device for ModemBb {
             0x418 => self.ram.read(off) & 0x003f_ffff | (u32::from(self.ram.read(off) & 1 != 0) << 22),
             0x80c | 0x814 => if self.ram.read(0x810) & 1 != 0 { 7 << 14 } else { 0 },
             FREQ_STATUS => self.ram.read(off) & !FREQ_STATUS_DONE | if self.chan_done { FREQ_STATUS_DONE } else { 0 },
+            FREQ_SW_STATUS => self.ram.read(off) & !FREQ_SW_DONE | if self.freq_done { FREQ_SW_DONE } else { 0 },
             IQ_EST_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
             IQ_EST_NEW_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST_NEW) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
             _ => self.ram.read(off),
@@ -73,6 +92,11 @@ impl Device for ModemBb {
             let channel = u8::try_from(self.chan_index).ok();
             self.chan_band = channel.and_then(esp_soc::wifi::channel_band).unwrap_or_default();
             self.chan_freq_mhz = channel.and_then(esp_soc::wifi::channel_freq_mhz).unwrap_or(0);
+        }
+        if off == FREQ_SW_CHAN && v & FREQ_SW_START != 0 && self.ram.read(off) & FREQ_SW_START == 0 {
+            self.freq_index = v & 0x7f;
+            self.chan_switches += 1;
+            self.freq_done = true;
         }
         self.ram.write(off, v);
         WriteEffect::NONE

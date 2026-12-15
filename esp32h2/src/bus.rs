@@ -1002,7 +1002,13 @@ impl Bus for SocBus {
     fn tick(&mut self, cycles: u32) -> u32 {
         self.cycles += cycles as u64;
         if self.uart_busy && self.ena_latency.tick(cycles as u64) { self.irq_dirty = true; }
+        // The PMU's HP_SLEEP state gates the timer groups' APB clock on silicon
+        // (guest-programmed icg_func, pmu_sleep_digital_init): the MWDT ladder —
+        // and esp. the 300 ms interrupt watchdog — cannot expire mid-sleep.
+        // Freeze TIMG for exactly the modelled sleep (sleep.rs).
+        if self.sleep_mode != 0 { for g in &mut self.periph.timg { g.frozen = true; } }
         self.devices(cycles);
+        if self.sleep_mode == 0 { for g in &mut self.periph.timg { g.frozen = false; } }
         if self.sleep_mode != 0 { self.timer_wake(); } // sleep.rs: no work while awake
         // No LP core on the H2 (see `pump_lp`); the call stays as the cloned tick shape.
         self.pump_lp(cycles as u64);
@@ -1089,7 +1095,7 @@ mod parlio_dma_tests {
         bus.write32(ADC + 0x04, (1 << 24) | (2 << 12)).unwrap(); // TIMER_EN | target 2 APB ticks
         arm(&mut bus, desc, buf);
         bus.tick(24); // 8 APB ticks (32 MHz APB, /3) -> 4 conversions in order
-        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // H2 type2: 4-bit channel [15:12]
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
         }

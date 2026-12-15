@@ -65,7 +65,7 @@ fn gdma_adc_trigger_drains_digi_words_in_order_and_eofs() {
     bus.tick(24); // 8 APB ticks at CPU/3 -> 4 conversions
     bus.flush_ticks();
     assert_eq!(bus.periph.adc.digi_fifo_len(), 0, "the FIFO drained in the tick round");
-    let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+    let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)];
     for (i, w) in want.iter().enumerate() {
         assert_eq!(bus.read32(BUF + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
     }
@@ -97,7 +97,7 @@ fn guest_shaped_ring_eofs_on_eof_num_without_suc_eof_bits() {
     arm_in_ch0(bus);
     bus.tick(24);
     bus.flush_ticks();
-    let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+    let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)];
     for (i, w) in want.iter().enumerate() {
         assert_eq!(bus.read32(BUF + 4 * i as u32).unwrap(), *w, "frame word {i}");
     }
@@ -139,7 +139,7 @@ fn bridge_adc_set_raw_reaches_digi_fifo_on_s3() {
     assert!(esp_soc::SocBus::adc_set_raw(bus, 2, 0x400), "ADC1 ch1 = GPIO2");
     bus.tick(24);
     bus.flush_ticks();
-    let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+    let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)];
     for (i, w) in want.iter().enumerate() {
         assert_eq!(bus.read32(BUF + 4 * i as u32).unwrap(), *w, "DIGI word {i} carries the bridged stimulus");
     }
@@ -182,8 +182,8 @@ fn guest_ring_5x256_eofs_each_frame_without_owner_fault() {
     let c = &bus.periph.gdma.inp[0];
     assert_eq!(c.int_raw & 0b1011, 0b11, "DONE|SUC_EOF, no DSCR_ERR/EMPTY fault: ir={:#x}", c.int_raw);
     assert_eq!(c.eof_desc, DESC);
-    assert_eq!(bus.read32(BUF).unwrap(), 0x800 | (1 << 13), "first frame word: ch1 stimulus");
-    assert_eq!(bus.read32(BUF + 252).unwrap(), 0x800 | (1 << 13), "last frame word");
+    assert_eq!(bus.read32(BUF).unwrap(), 0x800 | (1 << 12), "first frame word: ch1 stimulus");
+    assert_eq!(bus.read32(BUF + 252).unwrap(), 0x800 | (1 << 12), "last frame word");
     // ISR re-owns the completed descriptor; the next frame EOFs on desc 2.
     let dw0 = bus.read32(DESC).unwrap();
     bus.write32(DESC, dw0 | (1 << 31)).unwrap();
@@ -192,7 +192,7 @@ fn guest_ring_5x256_eofs_each_frame_without_owner_fault() {
     let c = &bus.periph.gdma.inp[0];
     assert_eq!(c.int_raw & 0b1011, 0b11, "still no descriptor fault on frame 2: ir={:#x}", c.int_raw);
     assert_eq!(c.eof_desc, DESC + 12);
-    assert_eq!(bus.read32(BUF + 256).unwrap(), 0x800 | (1 << 13), "second frame word in desc 2 buffer");
+    assert_eq!(bus.read32(BUF + 256).unwrap(), 0x800 | (1 << 12), "second frame word in desc 2 buffer");
 }
 
 /// The second C3 call moment: conversions queued before any trigger-8 channel
@@ -213,7 +213,7 @@ fn gdma_block_write_drains_words_queued_before_the_arm() {
     bus.write32(GDMA + 0x48, esp_periph::gdma::GDMA_TRIG_PERIPH_ADC0).unwrap(); // IN_PERI_SEL
     bus.write32(GDMA + 0x20, ((DESC - 0x3fc0_0000) & 0xf_ffff) | (1 << 23)).unwrap(); // IN_LINK START
     assert_eq!(bus.periph.adc.digi_fifo_len(), 0, "drained by the GDMA write");
-    let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+    let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)];
     for (i, w) in want.iter().enumerate() {
         assert_eq!(bus.read32(BUF + 4 * i as u32).unwrap(), *w, "word {i} in conversion order");
     }

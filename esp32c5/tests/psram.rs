@@ -200,6 +200,65 @@ fn gdma_round_trips_through_the_psram_window() {
     assert_eq!((out.int_raw & 0x1f, out.running), (0b1011, false), "OUT_DONE, OUT_EOF, OUT_TOTAL_EOF");
 }
 
+/// One SPI1 CS1 sync read of one word at `at` (the shared engine's PSRAM read).
+fn cs1_read(m: &mut esp32c5::Machine, cmd: u32, at: u32, miso_bits: u32) -> u32 {
+    for (off, val) in [
+        (0x34, 1),                        // MISC: CS0 disabled, CS1 (PSRAM) enabled
+        (0x18, (1 << 31) | (1 << 30) | (1 << 28)),   // USER: command + address + MISO phases
+        (0x1c, 23 << 26),                 // USER1: 24-bit address
+        (0x20, (7 << 28) | cmd),          // USER2: sync read command
+        (0x04, at),                       // ADDR
+        (0x28, miso_bits - 1),            // MISO_DLEN
+    ] {
+        m.bus.write32(SPI1 + off, val).unwrap();
+    }
+    m.bus.write32(SPI1, 1 << 18).unwrap();
+    m.bus.read32(SPI1 + 0x58).unwrap()
+}
+
+/// The quad connected-check with nothing fitted (the browser case: the WASM C5
+/// factory never sized PSRAM, so `has_psram` stayed false over an empty array):
+/// CS1 writes must not AND-program flash page 0 and CS1 reads must not answer
+/// with the flash JEDEC, or IDF's check passes spuriously, DEVICE_ID reads the
+/// flash density code 0, the guest maps a phantom 2 MiB PSRAM and faults on
+/// its first store (s_test_psram at the mapped base, MTVAL = vaddr base).
+#[test]
+fn unfitted_cs1_quad_check_fails_cleanly_without_touching_flash() {
+    let mut m = esp32c5::machine([0; 6], 4 << 20);
+    assert!(m.bus.psram.is_empty() && !m.bus.periph.spi1.0.has_psram, "none fitted at power-on");
+    cs1_write(&mut m, 0, 0x5a6b_7c8d);
+    assert_eq!(&m.bus.flash[0..4], &[0xff; 4], "the CS1 write did not program flash physical page 0");
+    assert_eq!(cs1_read(&mut m, 0x03, 0, 32), u32::MAX, "absent PSRAM reads 0xff, not the reference word");
+    assert_eq!(cs1_read(&mut m, 0x9f, 0, 24) & 0xffffff, 0xffffff, "no flash JEDEC answer on CS1");
+}
+
+/// The quad init sequence against a fitted 8 MiB array, register-level as
+/// `esp_psram_impl_ap_quad.c` drives it (IDF v5.5.4): DEVICE_ID 0x9F reports
+/// MFID 0x0d / KGD 0x5d / density byte 0x42 (64 Mbit: `(0x42 >> 5) & 7 == 2`,
+/// esp_quad_psram_defs_ap.h:47-61), the connected-check write/read round-trips
+/// at address 0 and at the MSPI timing-tuning test address 0x100000
+/// (mspi_timing_tuning_configs.h), and the mapped window round-trips a word
+/// at an offset pattern in every 64 KiB page of the 8 MiB.
+#[test]
+fn quad_init_sequence_completes_and_window_round_trips_every_page() {
+    let mut m = esp32c5::machine([0; 6], 4 << 20);
+    m.bus.set_psram_size(8 << 20).unwrap();
+    assert_eq!(cs1_read(&mut m, 0x9f, 0, 24) & 0xffffff, 0x425d0d, "DEVICE_ID for 64 Mbit quad PSRAM");
+    for at in [0u32, 0x10_0000] {
+        cs1_write(&mut m, at, 0x5a6b_7c8d);
+        assert_eq!(cs1_read(&mut m, 0x03, at, 32), 0x5a6b_7c8d, "connected-check round-trip at {at:#x}");
+    }
+    // Entries 5..133 -> PSRAM pages 0..128 (the firmware's mapping shape).
+    for page in 0..128u32 {
+        map(&mut m, 5 + page, MMU_VALID | MMU_PSRAM | page);
+        let addr = FLASH_LOW + (5 + page) * 0x1_0000 + 0x40;
+        let word = 0x5a6b_0000 | page;
+        m.bus.write32(addr, word).unwrap();
+        assert_eq!(m.bus.read32(addr).unwrap(), word, "window word in page {page}");
+    }
+    assert_eq!(&m.bus.psram[0x7f_0040..0x7f_0044], &(0x5a6b_007fu32).to_le_bytes(), "last page landed in the backing");
+}
+
 #[test]
 fn gdma_out_to_an_unfitted_psram_window_faults_instead_of_aliasing_flash() {
     let mut m = esp32c5::machine([0; 6], 4 << 20);

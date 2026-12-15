@@ -94,13 +94,21 @@ impl Clocks {
     pub fn rc_fast_hz(&self) -> u64 { if self.fosc { 17_500_000 } else { 0 } }
     pub fn rtc_fast_hz(&self) -> u64 { if self.lp_root & (1 << 26) != 0 { 40_000_000 } else if self.fosc { 17_500_000 } else { 0 } }
     pub fn rtc_slow_hz(&self) -> u64 { 136_000 }
-    /// Fixed clk_tree_ll frequency-calculation mux. Returns absent clocks as zero;
-    /// unconnected mux inputs remain unavailable at the register write boundary.
+    /// Fixed clk_tree_ll frequency-calculation mux (the `tgrt_clk_src_sel`
+    /// register values `clk_ll_freq_calulation_set_target` programs:
+    /// CLK_CAL_MPLL=0, CPLL=2, AHB=4, APB=5, ROM=6, RC_FAST=7, RC_SLOW=8,
+    /// XTAL=12; esp_hal_clock/esp32s31 clk_tree_ll.h). Returns absent clocks
+    /// as zero; unconnected mux inputs remain unavailable at the register
+    /// write boundary. Source 7 is the path `esp_clk_tree_lp_fast_get_freq_hz`
+    /// calibrates when RTC_FAST is RC_FAST-sourced (the touch driver's
+    /// `SOC_MOD_CLK_RTC_FAST` query; esp_clk_tree_common.c), at the nominal
+    /// `SOC_CLK_RC_FAST_FREQ_APPROX` 17.5 MHz of clk_tree_defs.h.
     pub fn calibration_hz(&self, source: u32) -> u64 {
         let rates = self.rates();
         match source { 0 => self.mpll.output_hz().unwrap_or(0),
             2 if self.cpll_powered && self.locked => self.cpll_hz().unwrap_or(0),
             4 => rates.sys_hz, 5 => rates.apb_hz, 6 => rates.mem_hz,
+            7 => self.rc_fast_hz(),
             8 => self.rtc_slow_hz(), 12 => 40_000_000, _ => 0 }
     }
     pub fn using_cpll(&self) -> bool { self.active[0] == 1 }
@@ -259,6 +267,24 @@ mod tests {
         assert_eq!(c.lp_write(LP_BASE, 2 << 26), Err(Fault::Prohibited));
         assert_eq!(c.lp_write(LP_BASE, 1 << 30), Err(Fault::Prohibited)); // force-on/sleep not modeled
         c.lp_write(LP_BASE + 0x48, 32).unwrap(); assert_eq!(c.lp_read(LP_BASE + 0x48), Ok(40));
+    }
+    /// The `esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_RTC_FAST)` query path:
+    /// RTC_FAST sourced from XTAL (the clk_tree_defs.h default, `lp_root`
+    /// bit26 set) is 40 MHz; sourced from RC_FAST it is the calibrated
+    /// RC_FAST nominal, and the calibration mux (register selector 7,
+    /// CLK_CAL_RC_FAST in clk_tree_ll.h) reports that same nominal — 0 only
+    /// while the FOSC oscillator is powered down.
+    #[test]
+    fn rtc_fast_calibration_source_reports_the_selected_nominal() {
+        let mut c = Clocks::default();
+        assert_eq!(c.rtc_fast_hz(), 40_000_000, "reset selection is XTAL");
+        assert_eq!(c.calibration_hz(7), 17_500_000, "CLK_CAL_RC_FAST nominal");
+        c.lp_write(LP_BASE, 0).unwrap(); // fast_clk_sel 0 = RC_FAST
+        assert_eq!(c.rtc_fast_hz(), 17_500_000);
+        assert_eq!(c.calibration_hz(7), c.rtc_fast_hz());
+        c.set_fosc_power(false);
+        assert_eq!(c.calibration_hz(7), 0, "powered-down RC_FAST calibrates to nothing");
+        assert_eq!(c.rtc_fast_hz(), 0);
     }
     #[test]
     fn xtal_dividers_latch_only_on_update_and_derive_all_domains() {

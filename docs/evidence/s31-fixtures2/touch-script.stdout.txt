@@ -1,0 +1,2 @@
+[emu] ROM loaded from /home/danish1075/Documents/simulator/sperte/esp32sim/.tmp-vitest/esp-roms/esp32s31_rev0_rom.elf
+script: line 1: GPIO 6 has no capacitive touch pad on this chip

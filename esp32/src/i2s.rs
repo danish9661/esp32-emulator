@@ -345,6 +345,32 @@ impl SocBus {
         }
     }
 
+    /// Classic DIGI continuous is feeding I2S0 RX: SYSCON SARADC_CTRL
+    /// DATA_TO_I2S (bit 26) and START (bit 1) set (syscon_reg.h:66-142).
+    fn adc_digi_active(&self) -> bool {
+        let ctrl = self.periph.syscon.read(0x10);
+        ctrl & (1 << 26) != 0 && ctrl & 2 != 0
+    }
+
+    /// DIGI type1 words at the I2S RX frame pace: the shared receiver packs
+    /// one frame per slot pair from the closure, which walks the SYSCON
+    /// pattern tables (SAR1_TAB 0x1c.., SAR2_TAB 0x2c..) through ClassicAdc.
+    fn adc_digi_rx_data(&mut self, cycles: u64) -> Vec<u8> {
+        let ctrl = self.periph.syscon.read(0x10);
+        let ctrl2 = self.periph.syscon.read(0x14);
+        let tabs: [[u32; 4]; 2] = [
+            [0x1c, 0x20, 0x24, 0x28].map(|o| self.periph.syscon.read(o)),
+            [0x2c, 0x30, 0x34, 0x38].map(|o| self.periph.syscon.read(o)),
+        ];
+        self.periph.adc.now_cycles = self.cycles;
+        let adc = &mut self.periph.adc;
+        let inner = &mut self.periph.i2s[0].inner;
+        inner.rx_data(cycles, false, |_| {
+            let w = adc.digi_frame(ctrl, ctrl2, &tabs);
+            [w[0] as i16, w[1] as i16]
+        })
+    }
+
     #[inline]
     pub(crate) fn i2s_step(&mut self, cycles: u64) {
         for port in 0..2 {
@@ -358,6 +384,26 @@ impl SocBus {
             }
             if !self.periph.i2s[port].dma.running { continue; }
             #[cfg(test)] { self.periph.i2s[port].step_calls += 1; }
+            // Classic ADC DIGI continuous: SYSCON saradc DATA_TO_I2S routes
+            // pattern conversions (type1 u16 words) into the I2S0 RX stream
+            // instead of pin/PCM samples (IDF esp32 adc_dma.c: I2S0 is the
+            // DMA peripheral; adc_ll_digi_output_to_i2s). One conversion per
+            // I2S frame slot pair, pacing from the shared RX clock.
+            if port == 0 && !self.periph.i2s[port].camera_mode && self.adc_digi_active() {
+                let data = self.adc_digi_rx_data(cycles);
+                let mut dma = self.periph.i2s[port].dma;
+                let mut irq = false;
+                if let Some(eof_bytes) = self.periph.i2s[port].ram.read(0x24).checked_mul(4) {
+                    dma.receive(&mut DramDma(self), &data, Some(eof_bytes), false, |a| !DramDma::reaches(a, 1), &mut irq);
+                } else {
+                    dma.fail_receive(&mut irq);
+                }
+                self.periph.i2s[port].raise(dma.int_raw, dma.eof_desc);
+                dma.int_raw = 0;
+                self.periph.i2s[port].dma = dma;
+                self.irq_dirty |= irq;
+                continue;
+            }
             // Pin-routed sources live on controller 0, as on the other chips.
             let mut bank = self.periph.i2s[0].inner.take_pcm_bank();
             let data = if self.periph.i2s[port].camera_mode {
@@ -639,6 +685,39 @@ mod tests {
         assert_eq!(b.read32(base + 0x40).unwrap(), d0, "OUT_EOF_BFR_DES_ADDR = previous desc");
         assert_eq!(b.read32(d0).unwrap() >> 31, 0, "auto-wrback clears owner d0");
         assert_eq!(b.read32(d1).unwrap() >> 31, 0, "auto-wrback clears owner d1");
+    }
+
+    /// Classic ADC DIGI continuous (IDF adc_continuous, ESP32 type1):
+    /// SYSCON saradc pattern ch2/atten3/width12 + DATA_TO_I2S|START feeds
+    /// type1 words (data12 | channel<<12) into the I2S0 RX DMA buffer.
+    /// The browser diag read ch=0/raw=0 because no DIGI source fed the
+    /// stream at all (zero-filled slots); 1.65V on GPIO38 (ADC1 ch2) at
+    /// attenuation 3 is the classic transfer's 1872 counts.
+    #[test]
+    fn classic_adc_digi_words_reach_i2s_rx_dma_buffer() {
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        let base = 0x3ff4_f000;
+        b.write32(0x3ff0_00c0, 1 << 4).unwrap(); // DPORT I2S0 clock gate
+        b.write32(0x3ff0_00c4, 0).unwrap();
+        b.write32(base + 0xac, 25 | (1 << 8) | (2 << 14)).unwrap();
+        b.write32(base + 0xb0, (25 << 6) | (16 << 18)).unwrap();
+        b.periph.adc.analog.set(38, esp_periph::AnalogSource::Const(1.65)); // ADC1 ch2
+        let sys = 0x3ff6_6000;
+        b.write32(sys + 0x1c, 0x2f << 24).unwrap(); // SAR1_PATT_TAB1 item0: atten3|width3<<2|ch2<<4
+        b.write32(sys + 0x14, 0).unwrap(); // SARADC_CTRL2: no invert, no meas limit
+        b.write32(sys + 0x10, (1 << 26) | 2).unwrap(); // DATA_TO_I2S | START, len0/work0/sel0
+        // One RX descriptor: 64 bytes, suc_eof, owner=DMA.
+        let (desc, buf) = (0x3ffb_0000u32, 0x3ffb_1000u32);
+        b.write32(desc, (1 << 31) | (1 << 30) | (64 << 12) | 64).unwrap();
+        b.write32(desc + 4, buf).unwrap();
+        b.write32(desc + 8, 0).unwrap();
+        rmw(&mut b, base, 8, 0, 1 << 5); // CONF RX_START
+        b.write32(base + 0x34, 0xb0000 | (1 << 29)).unwrap(); // INLINK START + addr
+        assert!(b.periph.i2s[0].dma.running);
+        b.i2s_step(80_000); // a few frames at 7843 Hz
+        let w0 = b.read32(buf).unwrap() & 0xffff;
+        assert_eq!((w0 >> 12) & 0xf, 2, "type1 channel parses as 2");
+        assert_eq!(w0 & 0xfff, 1872, "type1 data for 1.65V at attenuation 3");
     }
 
     #[test]

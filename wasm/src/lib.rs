@@ -134,11 +134,13 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> &'a str {
 /// `board` is a CLI board name (atech14, waveshare-cam, waveshare-lcd4b,
 /// waveshare-amoled18-v2, none) for the ESP32-S3, `esp32` (the bare esp32dev module) or a classic
 /// board such as `ttgo-tdisplay` for the classic ESP32, `esp32c6`, `waveshare-c6-lcd147` or
-/// `xiao-esp32c6` for the C6, `esp32h2` for the H2, `esp32c3` for the C3, or `esp32p4` (rev < 3) or `esp32p4-rev3` for the
+/// `xiao-esp32c6` for the C6, `esp32h2` for the H2, `esp32c61` for the C61, `esp32c3` for the C3, or `esp32p4` (rev < 3) or `esp32p4-rev3` for the
 /// P4, with `+c6` for its C6 co-processor, which are console-only and take no board, or
 /// `waveshare-p4-lcd35` for that P4 rev >= 3 board (its panel, touch and codec), or `esp32s31`
-/// (a bare module) or `mosaico` (the ESP-Mosaico: its flash, PSRAM and eFuse as the CLI's
-/// `--board mosaico` sets them, its panel, touch, keys, motor and sensors) for the ESP32-S31.
+/// (a bare module), `mosaico` (the ESP-Mosaico: its flash, PSRAM and eFuse as the CLI's
+/// `--board mosaico` sets them, its panel, touch, keys, motor and sensors) or `coreboard1`
+/// (ESP32-S31-Function-CoreBoard-1: the CLI's `--board coreboard1` preset, 16 MiB NOR and
+/// 16 MiB MR2-mode-density-5 PSRAM) for the ESP32-S31.
 /// Null on failure.
 /// Flash and PSRAM are each limited to 32 MiB, matching the browser configuration form.
 /// Classic ESP32 enables PSRAM only at 4 MiB; other sizes within the cap start without
@@ -156,7 +158,7 @@ pub unsafe extern "C" fn esp32sim_new(board: *const u8, board_len: usize, flash_
 }
 
 /// Same as `esp32sim_new`, but installs the optional host device bridge on an
-/// S3, C3, C6, C5, H2, S31, P4 or classic ESP32 machine (see `host_bridge.rs`).
+/// S3, C3, C6, C5, H2, C61, S31, P4 or classic ESP32 machine (see `host_bridge.rs`).
 ///
 /// # Safety
 /// The caller must supply a readable board-name buffer for `board_len` bytes
@@ -179,7 +181,8 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
                   "xiao-esp32c6", "xiao-c6", "xiao"];
         let c5 = ["esp32c5", "c5", "waveshare-c5-lcd147", "c5-lcd147", "xiao-esp32c5", "xiao-c5"];
         let h2 = ["esp32h2", "h2", "waveshare-h2-lcd147", "h2-lcd147", "xiao-esp32h2", "xiao-h2"];
-        let s31b = ["esp32s31", "s31", "mosaico"];
+        let c61 = ["esp32c61", "c61", "waveshare-c61-lcd147", "c61-lcd147", "xiao-esp32c61", "xiao-c61"];
+        let s31b = ["esp32s31", "s31", "mosaico", "coreboard1"];
         // P4 names the plain factory below constructs: bare rev < 3 (`esp32p4`/`p4`) and
         // rev >= 3 (`esp32p4-rev3`/`p4-rev3`), the waveshare-p4-lcd35 board and its
         // `p4-lcd35`/`lcd35` aliases (esp32p4::board::make_board), each also with `+c6`
@@ -190,9 +193,9 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
                    "waveshare-p4-lcd35+c6", "p4-lcd35+c6", "lcd35+c6"];
         let classic = ["esp32", "esp32dev", "ttgo-tdisplay", "tdisplay", "ai-thinker-cam", "esp32cam",
                        "cyd", "esp32-2432s028", "ulanzi-tc001", "tc001"];
-        if board != "esp32c3" && board != "c3" && !s3.contains(&board.as_str()) && !c6.contains(&board.as_str()) && !c5.contains(&board.as_str()) && !h2.contains(&board.as_str()) && !s31b.contains(&board.as_str())
+        if board != "esp32c3" && board != "c3" && !s3.contains(&board.as_str()) && !c6.contains(&board.as_str()) && !c5.contains(&board.as_str()) && !h2.contains(&board.as_str()) && !c61.contains(&board.as_str()) && !s31b.contains(&board.as_str())
             && !p4b.contains(&board.as_str()) && !classic.contains(&board.as_str()) {
-            log("[emu] the host bridge supports only S3, C3, C6, C5, H2, S31, P4 and classic ESP32 boards");
+            log("[emu] the host bridge supports only S3, C3, C6, C5, H2, C61, S31, P4 and classic ESP32 boards");
             return std::ptr::null_mut();
         }
     }
@@ -215,6 +218,11 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
     } else if matches!(board.as_str(), "waveshare-h2-lcd147" | "h2-lcd147" | "xiao-esp32h2" | "xiao-h2") {
         esp32h2::board::make_board(&board)
     } else { None };
+    let c61_board = if matches!(board.as_str(), "esp32c61" | "c61") {
+        esp32c61::board::make_board("none")
+    } else if matches!(board.as_str(), "waveshare-c61-lcd147" | "c61-lcd147" | "xiao-esp32c61" | "xiao-c61") {
+        esp32c61::board::make_board(&board)
+    } else { None };
     // The classic ESP32: `esp32` is the bare module (esp32dev); its boards are named like the CLI's
     // `--board` (ttgo-tdisplay). `none`/`bare` stay the S3's, so the classic factory is not asked.
     // `esp32p4` is rev < 3, `esp32p4-rev3` rev >= 3; `+c6` adds the ESP32-C6 co-processor on SDIO
@@ -223,12 +231,14 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
     let p4_board = esp32p4::board::make_board(p4_name).filter(|_| !matches!(p4_name, "none" | "bare"));
     let p4_rev3 = p4_board.is_some() || matches!(p4_name, "esp32p4-rev3" | "p4-rev3");   // the board has a v3.2 chip
     let p4 = p4_rev3 || matches!(p4_name, "esp32p4" | "p4");
-    // The ESP32-S31: `esp32s31` is the bare module, `mosaico` the ESP-Mosaico (the CLI's names).
+    // The ESP32-S31: `esp32s31` is the bare module, `mosaico` the ESP-Mosaico and
+    // `coreboard1` the Function-CoreBoard-1 (the CLI's names; the latter has no
+    // peripheral board model, like the bare module, only its BoardInputs preset).
     let s31_board = esp32s31::board::make_board(&board).filter(|_| !matches!(board.as_str(), "none" | "bare"));
-    let s31 = s31_board.is_some() || matches!(board.as_str(), "esp32s31" | "s31");
+    let s31 = s31_board.is_some() || matches!(board.as_str(), "esp32s31" | "s31" | "coreboard1");
     let classic_board = if board == "esp32" {
         esp32::board::make_board("esp32dev")
-    } else if p4 || s31 || c6_board.is_some() || c5_board.is_some() || h2_board.is_some() || matches!(board.as_str(), "none" | "bare") {
+    } else if p4 || s31 || c6_board.is_some() || c5_board.is_some() || h2_board.is_some() || c61_board.is_some() || matches!(board.as_str(), "none" | "bare") {
         None
     } else {
         esp32::board::make_board(&board)
@@ -287,12 +297,14 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
             (true, true) => MachineKind::P4Rev3C6(Box::new(esp32p4::coproc::CoSim::new(p4_machine(flash_bytes, psram_bytes, p4_board, &bridge_state), coproc_c6(), coproc_config()))),
         }
     } else if s31 {
-        // As the CLI's setup_s31: the board's NOR identity, PSRAM and eFuse (the Mosaico's, or a
-        // devkit W25Q of the flash size on a bare module), SPI_FAST_FLASH_BOOT. The PSRAM is the
-        // board's: the Mosaico's 16 MiB in package, none on a bare module.
+        // As the CLI's setup_s31: the board's NOR identity, PSRAM and eFuse (the Mosaico's, the
+        // Function-CoreBoard-1's, or a devkit W25Q of the flash size on a bare module),
+        // SPI_FAST_FLASH_BOOT. The PSRAM is the board's: 16 MiB in package on both named
+        // boards (the coreboard1's with its MR2 mode attached), none on a bare module.
         let mut m = esp32s31::machine([0x10, 0x20, 0x30, 0x40, 0x50, 0x60], flash_bytes);
         m.bus.set_flash_size(flash_bytes);
-        let inputs = if s31_board.is_some() { Some(esp32s31::soc::BoardInputs::mosaico_gd25q128()) }
+        let inputs = if board == "coreboard1" { Some(esp32s31::soc::BoardInputs::function_coreboard_1()) }
+            else if s31_board.is_some() { Some(esp32s31::soc::BoardInputs::mosaico_gd25q128()) }
             else { esp32s31::soc::BoardInputs::devkit_sized(flash_bytes) };
         let Some(inputs) = inputs else { log(&format!("[emu] S31 flash of {} bytes: 1, 2, 4, 8 or 16 MiB", flash_bytes)); return std::ptr::null_mut(); };
         if let Err(reason) = m.bus.set_board_inputs(inputs) { log(&format!("[emu] {}", reason)); return std::ptr::null_mut(); }
@@ -319,6 +331,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         m.bus.board = b;
         m.bus.attach_board_devices();
         m.bus.set_flash_size(flash_bytes);
+        let _ = m.bus.set_psram_size(psram_bytes);
         m.console.mask = 2;
         prepare(&mut m);
         MachineKind::C5(Box::new(m))
@@ -330,7 +343,15 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         m.bus.set_flash_size(flash_bytes);
         m.console.mask = 2;
         prepare(&mut m);
-        MachineKind::H2(Box::new(m))
+        MachineKind::H2(Box::new(m))    } else if let Some(b) = c61_board {
+        let mut m = esp32c61::machine([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf], flash_bytes);
+        let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
+        m.bus.board = b;
+        m.bus.attach_board_devices();
+        m.bus.set_flash_size(flash_bytes);
+        m.console.mask = 2;
+        prepare(&mut m);
+        MachineKind::C61(Box::new(m))
     } else {
         let mut m = esp32s3::machine([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]);
         let Some(b) = esp32s3::board::make_board(&board) else { log(&format!("[emu] unknown board '{}'", board)); return std::ptr::null_mut() };

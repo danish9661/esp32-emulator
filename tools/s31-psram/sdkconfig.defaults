@@ -1,0 +1,11 @@
+# Pinned config for the ESP32-S31 s31-psram fixture (ESP-IDF v6.1, --preview esp32s31).
+# Same reproducible-build settings as tools/s31-hello/sdkconfig.defaults.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="s31-psram-1"
+# Octal PSRAM over MSPI (esp32s31/Kconfig.spiram: SPIRAM_MODE_OCT is the only
+# choice; 200 MHz default speed). Boot-init defaults on (SPIRAM_BOOT_INIT=y
+# via SPIRAM_BOOT_HW_INIT), so the bootloader probes/inits the die first.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y

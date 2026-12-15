@@ -421,10 +421,20 @@ const S3_BLOCKS: [(u32, usize, u32); 11] = [
 /// RD_DIS bits in RD_REPEAT_DATA0 [6:0] protect BLK4..BLK10 read-out.
 const S3_RD_DIS_BIT0: u32 = 0x30;
 
-pub struct Efuse { pub ram: RegRam, cmd: u32 }
+pub struct Efuse {
+    pub ram: RegRam,
+    cmd: u32,
+    /// Ram offset of this chip's CMD register (PGM_CMD): 0x1d4 on the S3
+    /// layout (STATUS at 0x1d0), 0x1d8 on C5 (STATUS at 0x1d4, efuse_reg.h:
+    /// EFUSE_STATUS_REG +0x1d4, EFUSE_CMD_REG +0x1d8). The mounts map guest
+    /// offsets onto this ram, so the busy-once CMD intercept must follow
+    /// the layout or it shadows STATUS on C5 (pmu_sleep_finish spins on
+    /// STATUS.STATE==IDLE there).
+    pub cmd_off: u32,
+}
 impl Efuse {
     pub fn new(mac: [u8; 6]) -> Self {
-        let mut e = Efuse { ram: RegRam::new(), cmd: 0 };
+        let mut e = Efuse { ram: RegRam::new(), cmd: 0, cmd_off: 0x1d4 };
         e.ram.write(0x44, u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]));
         e.ram.write(0x48, ((mac[0] as u32) << 8 | mac[1] as u32) | (2 << 18));   // wafer_version_minor_lo = 2 (rev v0.2)
         e.ram.write(0x6c, 1);                                                    // blk_version_major = 1
@@ -437,7 +447,7 @@ impl Efuse {
     /// protection). Host-side `ram.read` bypasses this, as the raw dump
     /// load path requires.
     pub fn read(&self, off: u32) -> u32 {
-        if off == 0x1d4 {
+        if off == self.cmd_off {
             return self.cmd; // host peek; Device::read takes it (busy-once)
         }
         let rd_dis = self.ram.read(S3_RD_DIS_BIT0) & 0x7f;
@@ -465,7 +475,7 @@ impl Efuse {
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x1d4 => {
+            x if x == self.cmd_off => {
                 self.cmd = v;
                 // CMD: PGM_CMD burns synchronously; READ_CMD clears the
                 // programming window (espefuse emulate controller).
@@ -485,7 +495,7 @@ impl Efuse {
 
 impl Device for Efuse {
     fn read(&mut self, off: u32) -> u32 {
-        if off == 0x1d4 {
+        if off == self.cmd_off {
             return std::mem::take(&mut self.cmd);
         }
         Efuse::read(self, off)

@@ -28,10 +28,14 @@ impl Calibration {
     }
     pub fn write(&mut self, address: u32, value: u32, group_clock: u32) -> Result<(), Fault> {
         if address == CLOCK {
-            // Bounded sources connected to existing real clock/power models.
-            // APLL, BBPLL, RC_FAST digital routing, external32K/pad and core
-            // clock-gate paths are not fabricated.
-            if !matches!((value >> 1) & 15, 0 | 2 | 4..=6 | 8 | 12) { return Err(Fault::Prohibited); }
+            // Bounded sources connected to existing real clock/power models:
+            // the clk_tree_ll.h `tgrt_clk_src_sel` values 0 (MPLL), 2 (CPLL),
+            // 4 (AHB), 5 (APB), 6 (ROM), 7 (RC_FAST), 8 (RC_SLOW) and 12 (XTAL).
+            // Source 7 is what esp_clk_tree_lp_fast_get_freq_hz calibrates for
+            // an RC_FAST-sourced RTC_FAST clock (esp_clk_tree_common.c).
+            // APLL, BBPLL, external32K/pad and core clock-gate paths are not
+            // fabricated.
+            if !matches!((value >> 1) & 15, 0 | 2 | 4..=8 | 12) { return Err(Fault::Prohibited); }
             self.clock = value & 0x1fffff; return Ok(());
         }
         if group_clock & 3 != 1 { return Err(Fault::Prohibited); }
@@ -118,6 +122,22 @@ mod tests {
         assert_eq!(a.read(BASE + 0x68, 0x921), Ok(CYCLING | 1 << 16));
     }
 
+    /// CLK_CAL_RC_FAST (tgrt selector 7): the target the touch driver's
+    /// RTC_FAST frequency query calibrates. Three RC_FAST cycles at the
+    /// 17.5 MHz nominal span seven XTAL ticks (3 x 40/17.5, rounded up by
+    /// the counter), and the measurement completes rather than timing out.
+    #[test]
+    fn rc_fast_calibration_target_is_accepted_and_measures_rc_fast() {
+        let mut c = Calibration::default();
+        c.write(CLOCK, 1 | 7 << 1, 0).unwrap(); assert_eq!(c.source(), 7);
+        c.write(BASE + 0x68, START | 3 << 16, 0x921).unwrap();
+        c.advance_xtal(6, 17_500_000, 0x921);
+        assert_eq!(c.read(BASE + 0x68, 0x921).unwrap() & 0x8000, 0, "not yet three RC_FAST cycles");
+        c.advance_xtal(1, 17_500_000, 0x921);
+        assert_ne!(c.read(BASE + 0x68, 0x921).unwrap() & 0x8000, 0, "RDY after the third cycle");
+        assert_eq!(c.read(BASE + 0x6c, 0x921), Ok(7 << 7), "seven XTAL ticks counted");
+        assert_eq!(c.measurements, 1);
+    }
     #[test]
     fn periodic_and_fractional_clock_advance_have_real_counter_boundaries() {
         let mut c = Calibration::default(); c.write(CLOCK, 1 | 12 << 1, 0).unwrap();

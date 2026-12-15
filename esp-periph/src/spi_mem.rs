@@ -245,6 +245,17 @@ impl SpiMem {
             }
             return;
         }
+        // CS1 selected alone (CS0 disabled, CS1 enabled) with no PSRAM fitted on this
+        // engine: the absent chip's reads float to 0xff and its writes go nowhere.
+        // Never fall through into the CS0 flash model below, or a CS1 quad PSRAM
+        // connected-check (write 0x02 / read 0x03 at address 0) would AND-program
+        // flash physical page 0 and read the reference word back, passing spuriously
+        // (found on the C5 with no PSRAM sized: the guest then maps a phantom 2 MiB
+        // from the flash JEDEC density code and faults storing to its first page).
+        if cmd != 0 && misc & 1 != 0 && misc & 2 == 0 {
+            if user & (1 << 28) != 0 || cmd & (1 << 31) != 0 { self.set_w_bytes(&vec![0xff; miso_bytes]); }
+            return;
+        }
         if cmd & (1 << 18) != 0 {   // USR: command from USER2
             let c = if user & (1 << 31) != 0 { (user2 & 0xff) as u8 } else { 0 };
             let has_addr = user & (1 << 30) != 0;
@@ -512,6 +523,35 @@ mod tests {
             spi.execute(&mut [], &mut psram);
             assert_eq!(spi.w[0] & 0xffffff, 0x174020);
         }
+    }
+
+    /// CS1 selected alone with no PSRAM fitted (`has_psram` false): the quad
+    /// connected-check's write/read pair must not reach the flash array. Before
+    /// the guard, the write AND-programmed flash[0..4] from 0xff (so the read
+    /// returned the reference word and the check passed spuriously), and the
+    /// DEVICE_ID read answered with the flash JEDEC.
+    #[test]
+    fn cs1_without_psram_never_reaches_flash() {
+        let mut spi = SpiMem::new(true);
+        spi.has_psram = false;
+        let mut flash = vec![0xffu8; 0x10];
+        fn cs1(spi: &mut SpiMem, flash: &mut [u8], cmd: u32, miso: bool, mosi: bool) -> u32 {
+            spi.write(0x34, 1);                                   // MISC: CS1 alone
+            spi.write(0x18, (1 << 31) | (1 << 30) | if miso { 1 << 28 } else { 0 } | if mosi { 1 << 27 } else { 0 });
+            spi.write(0x1c, 23 << 26);
+            spi.write(0x20, cmd);
+            spi.write(0x04, 0);
+            spi.write(0x24, 31);
+            spi.write(0x28, 31);
+            spi.write(0x58, 0x5a6b_7c8d);
+            spi.write(0, 1 << 18);
+            spi.execute(flash, &mut []);
+            spi.w[0]
+        }
+        let _ = cs1(&mut spi, &mut flash, 0x02, false, true);   // the write goes nowhere
+        assert_eq!(flash, vec![0xffu8; 0x10], "flash physical page 0 untouched");
+        assert_eq!(cs1(&mut spi, &mut flash, 0x03, true, false), u32::MAX, "absent chip reads 0xff, not the reference word");
+        assert_eq!(cs1(&mut spi, &mut flash, 0x9f, true, false), u32::MAX, "no JEDEC answer on CS1 either");
     }
 
     /// MR`ma` and MR`ma+1` the way ESP-IDF reads them: 16-bit command 0x4040, 32 address bits,

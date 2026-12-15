@@ -166,6 +166,17 @@ mod tests {
         assert!(fired, "TG0 INT_WDT still fires after wake (not permanently disabled)");
     }
 
+    /// `pmu_sleep_finish` (pmu_sleep.c) returns only once
+    /// `efuse_ll_get_controller_state() == IDLE` (EFUSE_STATUS.STATE == 1).
+    /// The seeded C6 efuse read STATE=0 (reset), so a compiled
+    /// `esp_light_sleep_start` spun there after the timer wake until the
+    /// interrupt watchdog panicked (native repro: MEPC in pmu_sleep_finish).
+    #[test]
+    fn efuse_status_reports_controller_idle_for_pmu_sleep_finish() {
+        let e = crate::periph::efuse_c6([0; 6], 0, 1, 1, 0, 3);
+        assert_eq!(e.read(0x1d0) & 0xf, 1, "EFUSE_STATUS.STATE == IDLE");
+    }
+
     #[test]
     fn an_awake_chip_has_no_sleep_wake_pending() {
         let mut b = SocBus::new(1024, [0; 6]);

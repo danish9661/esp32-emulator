@@ -123,7 +123,17 @@ impl<R: Revision> Soc for Esp32p4<R> {
     /// Both cores reset into the mask ROM, which sends core 1 to the boot address in LP_SYSTEM.
     fn reset_core(c: &mut Cpu, _i: usize) { Cpu::reset(c); c.pc = RESET_VECTOR; }
     /// A reset core has no interrupt input until the lines are presented again.
-    fn reset_core_with_bus(c: &mut Cpu, bus: &mut SocBus, i: usize) { Self::reset_core(c, i); bus.irq_dirty = true; }
+    fn reset_core_with_bus(c: &mut Cpu, bus: &mut SocBus, i: usize) {
+        Self::reset_core(c, i);
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP { c.waiting = true; c.irq = None; }
+        bus.irq_dirty = true;
+    }
+    fn peripheral_event(bus: &SocBus, cores: &mut [Cpu]) {
+        // Deep sleep only (sleep.rs, as S3/H2): park both cores on the existing idle path.
+        if bus.sleep_mode == crate::sleep::SLEEP_DEEP {
+            for core in cores { core.waiting = true; core.irq = None; }
+        }
+    }
     fn boot_core(c: &mut Cpu, entry: u32) {
         Self::reset_core(c, 0);
         c.pc = entry;
@@ -200,6 +210,7 @@ impl esp_soc::SocBus for SocBus {
     /// Digital peripherals re-created; L2MEM, TCM, the LP domain, the efuses and the analog
     /// registers behind regi2c kept.
     fn reboot(&mut self, mac: [u8; 6]) -> u32 {
+        self.sleep_mode = 0;
         let cause = self.periph.lp.reset_cause;
         let mut old = std::mem::replace(&mut self.periph, periph::Peripherals::new(mac, self.wafer));
         let p = &mut self.periph;
@@ -207,14 +218,22 @@ impl esp_soc::SocBus for SocBus {
         // through a digital reset: IDF's esp_restart leaves the CPLL on (esp_system/port/soc/esp32p4/
         // system_internal.c), and a bootloader that finds HP_ROOT on the CPLL reads its dividers.
         p.ana_mst.ana = std::mem::take(&mut old.ana_mst.ana);
+        // The host ambient temperature is host-side too: it survives the reset.
+        if let Some(t) = old.tsens.temperature_celsius() { p.tsens.set_temperature_celsius(t); }
         p.cycle_base = self.cycles;
         p.efuse = old.efuse;
         p.misc.log_unknown = old.misc.log_unknown;
         p.usb.connected = old.usb.connected;
         p.usb.rx_dropped = old.usb.rx_dropped;
+        // The Ethernet relay selection is host-side too (classic/S31 EMAC reset keeps it).
+        p.emac.relay = old.emac.relay;
         p.lp = old.lp;
         p.lp.sw_reset = false;
         p.lp.reset_cause = cause;
+        // A deep-sleep wake (cause 5) leaves its latch in the always-on PMU:
+        // carry STATUS0 across so `esp_sleep_get_wakeup_cause` reads it after
+        // the reboot (sleep_modes.c reads it gated on CORE_DEEP_SLEEP).
+        if cause == 5 { p.pmu.write(0x144, old.pmu.read(0x144)); }
         // ASSIST_DEBUG's PDEBUGPC: the requesting core at its reset store, the other where it was;
         // core 1 still held in reset records nothing (silicon prints no `Core1 Saved PC` then)
         let request = self.reset_request.take();
@@ -275,6 +294,7 @@ impl esp_soc::SocBus for SocBus {
     fn analog_set(&mut self, pin: u8, src: esp_periph::AnalogSource) { self.periph.adc.analog.set(pin, src); }
     // ADC1 ch0..7 = GPIO16..23, ADC2 ch0..5 = GPIO49..54 (soc/esp32p4/include/soc/adc_channel.h).
     fn adc_set_raw(&mut self, pin: u8, raw: u16) -> bool { ((16..=23).contains(&pin) || (49..=54).contains(&pin)) && self.periph.adc.analog.set_raw(pin, raw) }
+    fn temp_set(&mut self, millidegrees: i32) -> bool { self.periph.tsens.set_temperature_celsius(millidegrees as f32 / 1000.0) }
     fn adc_observation(&self, pin: u8) -> Option<esp_periph::AdcObservation> {
         ((16..=23).contains(&pin) || (49..=54).contains(&pin)).then(|| self.periph.adc.analog.observation(pin))
     }
@@ -345,6 +365,7 @@ impl esp_soc::SocBus for SocBus {
                              d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors));
         }
         if self.periph.spi2.transfers > 0 { out.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }
+        if self.periph.rmt.rmt.tx_count > 0 { out.push(format!("[emu] rmt: {} transmissions", self.periph.rmt.rmt.tx_count)); }
         out.extend(self.periph.usb.report());
         let b = self.board.report(); if !b.is_empty() { out.push(b); }
         out.join("\n")
@@ -360,6 +381,27 @@ impl esp_soc::SocBus for SocBus {
         Ok(())
     }
     fn usb_link(&mut self) -> Option<&mut esp_periph::usb_otg::UsbLink> { self.periph.usb_otg.link.as_deref_mut() }
+    // Ethernet relay + PHY link seams (eth.rs): the P4's GMAC is the host's
+    // Ethernet transport, as on classic/S31. The wasm bridge exports
+    // (`esp32sim_ethernet_relay`, `esp32sim_set_phy_link` in wasm/src/ethernet.rs)
+    // dispatch through this trait, so overriding here wires them with no
+    // bridge change.
+    fn set_ethernet_relay(&mut self, enabled: bool) -> Result<(), String> {
+        self.periph.emac.relay = enabled;
+        Ok(())
+    }
+    fn take_ethernet_frames(&mut self) -> Vec<Vec<u8>> { self.periph.emac.take_tx() }
+    fn receive_ethernet_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+        if self.periph.emac.rx_armed_pub() {
+            if self.periph.emac.push_rx(frame) { return Ok(()); }
+            return Err("Ethernet receive queue full or frame outside 14..=1518 bytes".into());
+        }
+        Err("Ethernet RX DMA not running".into())
+    }
+    fn set_phy_link(&mut self, up: bool) -> Result<(), String> {
+        self.periph.emac.set_phy_link(up);
+        Ok(())
+    }
     /// The downstream device function on the DWC2 host port: delegates to the inherent
     /// `SocBus::set_usb_host_peer` on the mounted HS DWC2 (`Dwc2Config::esp32p4_hs`).
     /// Both `Speed` variants install: the enum has no third speed to refuse, and a
@@ -433,6 +475,42 @@ mod tests {
         assert_ne!(bus.read32(0x500d_e054).unwrap() & (1 << 31), 0, "SAR1_DONE in INT_RAW");
         assert_eq!(esp_soc::SocBus::adc_observation(&bus, 17).unwrap().raw, 2345);
         assert!(esp_soc::SocBus::adc_observation(&bus, 24).is_none());
+    }
+
+    /// LP_TSENS at 0x5012F000 (IDF v5.5.4 register/hw_ver1/soc/reg_base.h:12,162):
+    /// TSENS_CTRL +0x0 TSENS_OUT [7:0] + TSENS_READY bit8 (tsens_reg.h:17-31),
+    /// what the LL reads as `LP_TSENS.ctrl.out` (hal/esp32p4
+    /// temperature_sensor_ll.h:122-126). Unset, the stored word reads back verbatim
+    /// (the pre-mount misc-RAM stub); the host seam inverts the IDF guest conversion
+    /// (factor triple hal/esp32p4 temperature_sensor_ll.h:38-40) at DAC offset 0.
+    #[test]
+    fn tsens_host_seam_drives_lp_tsens_ctrl_and_survives_reboot() {
+        const CTRL: u32 = 0x5012_f000;
+        let mut bus = crate::bus::SocBus::new(16 << 20, [0; 6], (0, 3));
+        let ctrl = (1 << 22) | (1 << 12) | (6 << 14) | 0x5a; // POWER_UP | INT_EN | CLK_DIV=6 | stub out
+        bus.periph.write32(CTRL, ctrl);
+        assert_eq!(bus.periph.read32(CTRL), ctrl, "unset: stub readback unchanged");
+        assert!(!bus.periph.tsens.set_temperature_celsius(f32::NAN), "non-finite refused at the model");
+        assert_eq!(bus.periph.read32(CTRL), ctrl, "refusal keeps the stub");
+        let expected = ((37.5f32 + 20.52) / 0.4386).round() as u32;
+        assert_eq!(expected, 132, "37.5 C -> raw8 round((37.5+20.52)/0.4386)");
+        assert!(esp_soc::SocBus::temp_set(&mut bus, 37_500), "P4 accepts the host temperature seam");
+        let v = bus.periph.read32(CTRL);
+        assert_eq!(v & 0xff, expected, "TSENS_OUT carries the inverted-IDF raw");
+        assert_ne!(v & (1 << 8), 0, "TSENS_READY asserts with POWER_UP set");
+        assert_eq!(v & !0x1ff, ctrl & !0x1ff, "control bits preserved");
+        let degree = (0.4386 * expected as f32 - 20.52) as i32;
+        assert!((degree as f32 - 37.5).abs() <= 1.0, "guest reads {degree} C for a 37.5 C host");
+        // A POWER_UP rising edge after the seam is set raises the wake INT_RAW bit.
+        bus.periph.write32(CTRL, (1 << 12) | (6 << 14));
+        assert_eq!(bus.periph.read32(CTRL + 0x08), 0, "no wake while powered down");
+        bus.periph.write32(CTRL, ctrl);
+        assert_eq!(bus.periph.read32(CTRL + 0x08), 1, "POWER_UP rising with INT_EN raises the wake raw bit");
+        esp_soc::SocBus::reboot(&mut bus, [0; 6]);
+        bus.periph.write32(CTRL, ctrl);
+        let v = bus.periph.read32(CTRL);
+        assert_eq!(v & 0xff, expected, "host ambient survives a chip reset");
+        assert_ne!(v & (1 << 8), 0, "READY reasserts after the reboot");
     }
 
     struct TwoBus;

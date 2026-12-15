@@ -20,6 +20,12 @@ pub struct Mcpwm {
     /// up-counting model reaches the peak and zero at the same wrap), [6 + oper*2 + cmp]
     /// comparator TEA/TEB. Counts every crossing a long tick spans; `raw` is unchanged.
     pub etm_fires: [u64; 12],
+    /// ETM GEN_STOP latch (C6 TRM Table 36.3-8: all timers stop counting, PWM
+    /// outputs remain unchanged): `tick` is frozen while set. Cleared by a
+    /// guest TIMERn_CFG1 start transition (start field >= 2 from < 2), the
+    /// model's timer-start path. No GEN_STOP register bit exists to latch
+    /// (mcpwm_reg.h TASK_GEN_STOP_EN is the receive enable only).
+    gen_stopped: bool,
 }
 impl Mcpwm {
     pub fn new(signal_base: u32, matrix_bits: u32) -> Self {
@@ -31,7 +37,7 @@ impl Mcpwm {
             regs.write(0x58 + i * 0x38, 3 << 15);
         }
         Self { regs, timers: [255 << 8; 3], compare: [[0; 2]; 3], pending: [[false; 2]; 3],
-            phase: [0; 3], clock_remainder: [0; 3], raw: 0, clock_enabled: false, source_hz: 160_000_000, tick_hz: APB_HZ, signal_base, matrix_bits, etm_fires: [0; 12] }
+            phase: [0; 3], clock_remainder: [0; 3], raw: 0, clock_enabled: false, source_hz: 160_000_000, tick_hz: APB_HZ, signal_base, matrix_bits, etm_fires: [0; 12], gen_stopped: false }
     }
     fn timer_for(&self, operator: usize) -> usize { ((self.regs.read(0x38) >> (operator * 2)) & 3) as usize }
     fn settings(&self, timer: usize) -> Option<(u64, u64)> {
@@ -53,6 +59,11 @@ impl Mcpwm {
             }
         }
     }
+    /// ETM task MCPWM_TASK_GEN_STOP: all timers stop counting; generator
+    /// outputs remain unchanged (`generator_output` is not gated — the TRM
+    /// response, C6 Table 36.3-8 / S31 Table 31.3-8). As with the sibling
+    /// tasks here, the TASK_EN receive enable bit is not consulted.
+    pub fn etm_gen_stop(&mut self) { self.gen_stopped = true; }
     /// ETM task MCPWM_TASK_TIMER{t}_SYN: restart the timer counter at zero.
     pub fn etm_sync(&mut self, timer: usize) {
         if timer < 3 { self.phase[timer] = 0; self.clock_remainder[timer] = 0; }
@@ -159,7 +170,7 @@ impl Device for Mcpwm {
                 self.regs.write(off, value);
                 for timer in 0..3 {
                     if off == 4 + timer as u32 * 16 && value & (3 << 24) == 0 { self.timers[timer] = value; }
-                    if off == 8 + timer as u32 * 16 && value & 7 >= 2 && old & 7 < 2 { self.phase[timer] = 0; }
+                    if off == 8 + timer as u32 * 16 && value & 7 >= 2 && old & 7 < 2 { self.phase[timer] = 0; self.gen_stopped = false; }
                 }
                 for operator in 0..3 {
                     let base = 0x3c + operator as u32 * 0x38;
@@ -175,6 +186,7 @@ impl Device for Mcpwm {
     fn clock(&self) -> Option<ClockDomain> { if (0..3).any(|timer| self.settings(timer).is_some()) { Some(ClockDomain::Apb) } else { None } }
     fn irq_sources(&self) -> u64 { u64::from(self.raw & self.regs.read(0x110) != 0) }
     fn tick(&mut self, ticks: u64) {
+        if self.gen_stopped { return; } // GEN_STOP: timers stop counting (outputs unchanged)
         for timer in 0..3 {
             let Some((divider, period)) = self.settings(timer) else { continue; };
             let scaled = self.clock_remainder[timer] as u128 + ticks as u128 * self.source_hz as u128;
@@ -333,6 +345,36 @@ mod tests {
             pwm.write(off, action);
             assert_eq!(pwm.output(&gpio, 0), expected);
         }
+    }
+    /// GEN_STOP (C6 TRM Table 36.3-8): timers stop counting and outputs remain
+    /// unchanged; a guest TIMER_CFG1 start transition restarts counting.
+    #[test]
+    fn gen_stop_freezes_counters_but_not_outputs_until_timer_restart() {
+        let mut pwm = Mcpwm::new(160, 9);
+        pwm.clock_enabled = true;
+        pwm.write(0, 15);
+        pwm.write(4, (19999 << 8) | 9);
+        pwm.write(0x3c, 1);
+        pwm.write(0x40, 1500);
+        pwm.write(0x50, 2 | (1 << 4));
+        pwm.write(8, 2 | (1 << 3));
+        let mut gpio = Gpio::new();
+        gpio.enable = 1 << 4;
+        gpio.func_out_sel[4] = 160;
+        pwm.tick(1_600_000);
+        let out = pwm.output(&gpio, 4);
+        assert_eq!(out, Some((50.0, 4915)));
+        let (count, fires) = (pwm.read(0x10), pwm.etm_fires);
+        pwm.etm_gen_stop();
+        pwm.tick(3_200_000);
+        assert_eq!(pwm.read(0x10), count, "GEN_STOP: timers stop counting");
+        assert_eq!(pwm.etm_fires, fires, "no TEZ/TEP/compare crossings while stopped");
+        assert_eq!(pwm.output(&gpio, 4), out, "PWM signals remain unchanged");
+        // Restart path: TIMER0_CFG1 start field 0 -> 2 (the model's start edge).
+        pwm.write(8, 1 << 3);
+        pwm.write(8, 2 | (1 << 3));
+        pwm.tick(160_000); // 160k APB ticks = 320k source ticks / divider 160
+        assert_eq!(pwm.read(0x10), 2000, "counting again after the start write");
     }
     #[test]
     fn source_clock_scales_frequency_and_counter() {

@@ -554,6 +554,12 @@ pub use esp_periph::Rng;
 /// revisions on every boot and refuses an app whose `min_chip_rev` is above the wafer version.
 pub fn efuse_c6(mac: [u8; 6], rev_major: u32, rev_minor: u32, pkg: u32, blk_major: u32, blk_minor: u32) -> Efuse {
     let mut e = Efuse::new(mac);
+    // EFUSE_STATUS.STATE (0x1d0 bits [3:0]): the controller FSM sits in IDLE
+    // (1, efuse_ll.h EFUSE_CONTROLLER_STATE_IDLE) at rest on silicon.
+    // `pmu_sleep_finish` (pmu_sleep.c) spins on this state after every light
+    // sleep; reading the reset value (0) hung the guest there until the
+    // interrupt watchdog panicked (native C6 repro, MEPC in pmu_sleep_finish).
+    e.ram.write(0x1d0, 1);
     e.write(0x48, (mac[0] as u32) << 8 | mac[1] as u32 | 0xfffe << 16);       // BLK1 word 1: MAC high, MAC_EXT ff:fe
     e.write(0x50, (rev_minor & 0xf) << 18 | (rev_major & 3) << 22 | (pkg & 7) << 24 | (blk_minor & 7) << 27 | (blk_major & 3) << 30);
     e.write(0x54, 1 | 1 << 5);                                                 // FLASH_CAP = 1 (4 MB), FLASH_VENDOR = 1
@@ -883,6 +889,7 @@ impl Peripherals {
             EtmTask::GptimerEnAlarm { group, timer } => { self.timg[group as usize].t[timer as usize].config |= 1 << 10; false }
             EtmTask::GptimerReload { group, timer } => { let t = &mut self.timg[group as usize].t[timer as usize]; t.count = t.load; false }
             EtmTask::GptimerCapture { group, timer } => { let t = &mut self.timg[group as usize].t[timer as usize]; t.latch = t.count; false }
+            EtmTask::McpwmGenStop { .. } => { self.mcpwm.etm_gen_stop(); false }
             EtmTask::McpwmSync { timer, .. } => { self.mcpwm.etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { timer, .. } => { self.mcpwm.etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { oper, cmp, .. } => { self.mcpwm.etm_cmpr_up(oper as usize, cmp as usize); false }
@@ -924,6 +931,10 @@ impl Peripherals {
                 for oper in 0..3 { for cmp in 0..2 { for _ in 0..mp[6 + oper * 2 + cmp] { changed |= self.etm_fire((67 + oper + 3 * cmp) as u16); } } }
             }
         }
+        // SARADC DIGI monitor thresholds (89..92, soc_etm_source.h:96-99;
+        // [above0, above1, below0, below1] from SarAdc::monitor_compare).
+        let th = std::mem::take(&mut self.adc.etm_thres_fires);
+        if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((89 + i) as u16); } } }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {
@@ -1154,6 +1165,24 @@ mod etm_tests {
         assert_ne!(p.timg[0].t[0].config & (1 << 31), 0, "still running before dispatch");
         p.etm_dispatch();
         assert_eq!(p.timg[0].t[0].config & (1 << 31), 0, "TEZ stopped the timer at its tick");
+    }
+
+    #[test]
+    fn adc_monitor_above_thresh_sets_gpio() {
+        // ADC_EVT_EQ_ABOVE_THRESH0 (89) -> GPIO0 set: mon0 watches unit0 ch0
+        // (channel field (0<<3)|0), HIGH 0x700; DIGI item0 converts ch0=0x800.
+        let mut p = Peripherals::new([0; 6]);
+        bind_gpio_task(&mut p, 0);
+        wire(&mut p, 0, 89, 1, true);
+        Device::write(&mut p.adc, 0x18, 3 << 18); // item0: atten3 ch0 unit0
+        p.adc.analog.set_raw(0, 0x800);
+        Device::write(&mut p.adc, 0x34, (0x700 << 5) | (0x100 << 18)); // THRES0_CTRL
+        Device::write(&mut p.adc, 0x3c, 1 << 31); // THRES0_EN
+        Device::write(&mut p.adc, 0x04, (1 << 24) | (2 << 12)); // TIMER_EN, target 2
+        Device::tick(&mut p.adc, 2);
+        assert!(p.etm_dispatch());
+        assert_eq!(p.read32(GPIO + 0x04) & 1, 1, "above-thresh event set GPIO0");
+        assert_eq!(p.adc.etm_thres_fires, [0; 4], "counters drained by dispatch");
     }
 
     #[test]

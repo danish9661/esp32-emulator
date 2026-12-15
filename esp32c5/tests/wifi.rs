@@ -40,6 +40,33 @@ fn channel_switch_is_done_at_the_start_pulse() {
     assert_eq!(Device::read(&mut bb, 0xc0), v | 1 << 14, "the rest of the block is plain register RAM");
 }
 
+/// The stock Wi-Fi PHY switch as the closed library performs it: `phy_freq_chan_en_sw`
+/// (C5 ROM `0x4000386a`, Arduino-ESP32 3.3.10 libphy `0x40803626`) writes the frequency index
+/// (`(2437 - 96) & 0xff & 0x7f = 37` for channel 6) into `+0x1C` bits 6:0 and pulses bit 17,
+/// then `phy_wait_freq_set_busy` (ROM `0x40003c5c`) spins on `+0x28` bit 8. This was the
+/// 99%-of-7.2G-insns spin a stock `WiFi.mode(WIFI_STA)` guest never escaped.
+#[test]
+fn phy_freq_chan_en_sw_satisfies_phy_wait_freq_set_busy() {
+    let mut bb = ModemBb::new();
+    assert_eq!(Device::read(&mut bb, 0x28) & (1 << 8), 0, "no switch was asked for yet");
+
+    let index = 37u32; // channel 6: (chan_to_freq(6) - 96) & 0x7f
+    let v = Device::read(&mut bb, 0x1c) & !0x7f | index;
+    Device::write(&mut bb, 0x1c, v);
+    assert_eq!(Device::read(&mut bb, 0x28) & (1 << 8), 0, "the index alone starts nothing");
+    Device::write(&mut bb, 0x28, 1 << 8);
+    assert_eq!(Device::read(&mut bb, 0x28) & (1 << 8), 0, "software cannot set DONE");
+    Device::write(&mut bb, 0x1c, v | 1 << 17);
+    assert_ne!(Device::read(&mut bb, 0x28) & (1 << 8), 0, "done: phy_wait_freq_set_busy exits");
+    assert_eq!((bb.freq_index, bb.chan_switches), (37, 1));
+    Device::write(&mut bb, 0x1c, v);
+    assert_ne!(Device::read(&mut bb, 0x28) & (1 << 8), 0, "still done after the pulse ends");
+    Device::write(&mut bb, 0x1c, v | 1 << 17);
+    Device::write(&mut bb, 0x1c, v | 1 << 17); // held high: one pulse, one switch
+    assert_eq!(bb.chan_switches, 2);
+    assert_eq!(Device::read(&mut bb, 0xcc) & (1 << 8), 0, "the +0xC0/+0xCC pair is untouched");
+}
+
 /// `hal_init`: set +0xDDC bit 1, wait for bit 0.
 #[test]
 fn mac_core_reports_ready_to_hal_init() {
@@ -61,10 +88,11 @@ fn iq_estimate_is_done_while_started() {
     assert_eq!(Device::read(&mut bb, 0x4a0) & (1 << 16), 0, "the next estimate waits for its own start");
 }
 
-/// A beacon from the access point lands in the ring the way `wDev_ProcessRxSucData` reads it:
-/// 14-bit size and length fields, the 92-byte control header with the frame's length at byte 84,
-/// the frame and its FCS, the receive event, and the last-descriptor address split over +0x08C
-/// and +0xC70.
+/// A beacon from the access point lands in the ring the way the C5's `wDev_ProcessRxSucData`
+/// reads it: 14-bit size and length fields, the 64-byte control header with the frame's length
+/// at byte 56 (`get_sublen_offset` = 56 with no channel-estimate dump; not the C6's 92-byte
+/// header), the frame and its FCS, the receive event, and the last-descriptor address split
+/// over +0x08C and +0xC70.
 #[test]
 fn a_beacon_fills_the_next_rx_descriptor() {
     let mut m = machine_with_ap();
@@ -82,14 +110,14 @@ fn a_beacon_fills_the_next_rx_descriptor() {
     let total = (dw0 >> 14) & 0x3fff;
     assert_eq!(dw0 & 0x3fff, 1700, "the size field is untouched");
     assert_eq!(dw0 >> 30, 3, "has_data, and the owner bit stays");
-    let sig_len = m.bus.read32(b0 + 84).unwrap() & 0x3fff;
-    assert_eq!(total, 92 + sig_len, "header + frame + FCS");
-    assert_eq!(m.bus.read8(b0 + 88).unwrap(), 0, "receive state: good");
+    let sig_len = m.bus.read32(b0 + 56).unwrap() & 0x3fff;
+    assert_eq!(total, 64 + sig_len, "header + frame + FCS");
+    assert_eq!(m.bus.read8(b0 + 60).unwrap(), 0, "receive state: good");
     assert_eq!(m.bus.read32(b0).unwrap() >> 28 & 3, 1, "a group frame matches filter 0 only");
-    assert_eq!(m.bus.read16(b0 + 92).unwrap(), 0x0080, "frame control: a beacon");
-    let frame: Vec<u8> = (0..sig_len - 4).map(|i| m.bus.read8(b0 + 92 + i).unwrap()).collect();
+    assert_eq!(m.bus.read16(b0 + 64).unwrap(), 0x0080, "frame control: a beacon");
+    let frame: Vec<u8> = (0..sig_len - 4).map(|i| m.bus.read8(b0 + 64 + i).unwrap()).collect();
     assert!(frame.windows(8).any(|w| w == b"esp32sim"), "with the SSID in it");
-    assert_eq!(m.bus.read32(b0 + 92 + sig_len - 4).unwrap(), esp_soc::wifi::fcs(&frame), "the FCS follows");
+    assert_eq!(m.bus.read32(b0 + 64 + sig_len - 4).unwrap(), esp_soc::wifi::fcs(&frame), "the FCS follows");
 
     assert_eq!(m.bus.read32(MAC + 0xc48).unwrap(), EVENT_RX);
     assert_eq!(Device::irq_sources(&m.bus.periph.wifi_mac), 1, "the MAC's interrupt source is up");

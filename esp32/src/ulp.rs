@@ -324,7 +324,17 @@ impl SocBus {
         match sel {
             0 => Some(esp_periph::Device::read(&mut self.periph.rtc, off)),
             // RTC_GPIO_IN (+0x24) is RO live pad state, not storage (see doc).
-            1 if off == crate::adc::RTC_GPIO_IN_OFF => Some(self.ulp_rtc_gpio_in()),
+            1 if off == crate::adc::RTC_GPIO_IN_OFF => {
+                // Reading IN also latches STATUS edges (adc.rs sync doc).
+                self.periph.adc.rtc_gpio_sync_status(self.periph.gpio.gpio.input);
+                Some(self.ulp_rtc_gpio_in())
+            }
+            // RTC_GPIO_STATUS (+0x18, TRM v5.9 Reg 6.41): sync the latch
+            // against the pads before reading storage, as on MMIO.
+            1 if off == crate::adc::RTC_GPIO_STATUS_OFF => {
+                self.periph.adc.rtc_gpio_sync_status(self.periph.gpio.gpio.input);
+                Some(self.periph.adc.rtc_io.read(off))
+            }
             1 => Some(self.periph.adc.rtc_io.read(off)),
             2 => Some(self.periph.adc.read_sens(off)),
             3 => Some(self.periph.rtc_i2c.read(off)),
@@ -1454,8 +1464,8 @@ mod tests {
 
     #[test]
     fn tsens_opcode_uses_temperature_seam() {
-        // 25 C anchors the adc.rs seam at raw8 = 128. wait_delay 4 suspends
-        // the slice (see the timed test below), so tick until it lands.
+        // 25 C anchors the adc.rs seam at raw8 = 77 = round(32 + 1.8*25).
+        // wait_delay 4 suspends the slice (see the timed test below), so tick until it lands.
         let prog = [tsens(0, 4), movi(3, MARKER_WORD), st(0, 3, 0), halt()];
         let mut b = SocBus::new(0, [0; 6]);
         assert!(b.periph.adc.set_temperature_celsius(25.0));
@@ -1467,7 +1477,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(marker(&mut b), 128);
+        assert_eq!(marker(&mut b), 77);
     }
 
     fn adc_cycles(d: u32, sar: u32, mux: u32, cycles: u32) -> u32 {
@@ -1477,7 +1487,7 @@ mod tests {
     #[test]
     fn tsens_wait_and_adc_cycles_land_after_slow_ticks() {
         // TSENS wait_delay 5: marker absent before 5 slow ticks from the
-        // suspending tick, then the seam value (128 at 25 C) lands.
+        // suspending tick, then the seam value (77 at 25 C) lands.
         let prog = [tsens(0, 5), movi(3, MARKER_WORD), st(0, 3, 0), halt()];
         let mut b = SocBus::new(0, [0; 6]);
         assert!(b.periph.adc.set_temperature_celsius(25.0));
@@ -1497,7 +1507,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(marker(&mut b), 128);
+        assert_eq!(marker(&mut b), 77);
         assert!(elapsed >= 5);
 
         // ADC cycles 5 (I_ADC encodes 0; hand-encoded here): same suspension,

@@ -33,6 +33,24 @@ impl Mwdt {
     }
     fn bus_on(&self) -> bool { self.clock & 3 == 1 }
     pub fn irq(&self) -> bool { self.raw & self.ena & 4 != 0 }
+    /// Whether the SoC tick path should advance this watchdog: its XTAL clock
+    /// is running (TIMERGRP_CTRL0 WDT clk_en bit11 set, RST_EN bit1 clear —
+    /// the `advance_xtal` gate; hp_sys_clkrst_struct.h timergrp_ctrl0, and
+    /// mwdt_ll.h always selects XTAL on this chip), WDT_EN is set, no reset
+    /// is pending, and flashboot mode is clear (that mode's automatic timing
+    /// is not modelled, so a flashboot-armed watchdog does not count here,
+    /// exactly as `advance_xtal` refuses it).
+    pub fn enabled(&self) -> bool {
+        self.reset.is_none() && self.clock & 0x802 == 0x800 && self.active.control & EN != 0 && self.active.control & (1 << 14) == 0
+    }
+    /// Source (XTAL) ticks to the current stage boundary: prescaled steps
+    /// remaining times the prescaler, less the fraction already counted
+    /// toward the next prescaled step.
+    pub fn xtal_ticks_until_stage(&self) -> Option<u64> {
+        if !self.enabled() || self.stage >= 4 { return None; }
+        let remain = u64::from(self.active.hold[self.stage]).saturating_sub(self.elapsed);
+        Some(remain.saturating_mul(u64::from(self.active.divisor)).saturating_sub(self.fraction))
+    }
     fn feed(&mut self) { self.stage = 0; self.elapsed = 0; self.fraction = 0; }
     pub fn read(&self, off: u32) -> Result<u32, Fault> {
         if !self.bus_on() { return Err(Fault::Prohibited); }

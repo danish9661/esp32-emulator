@@ -128,6 +128,59 @@ mod tests {
         assert_eq!(b.read32(PMU + 0x410).unwrap() & 0x1f, 5, "LP_CLKRST_RESET_CAUSE (+0x10, lp_clkrst_reg.h:218)");
     }
 
+    /// `pmu_sleep_finish` (esp32c5 pmu_sleep.c:415) spins until
+    /// `efuse_ll_get_controller_state() == IDLE` (EFUSE_STATUS.STATE == 1)
+    /// after every light sleep. The seeded C5 efuse read STATE=0, hanging
+    /// the compiled `esp_light_sleep_start` there (sweep-C2 browser:
+    /// MCAUSE 0x18 INT_WDT panic + LIGHT_ENTER stall). Mirror of the C6 pin.
+    #[test]
+    fn efuse_status_reports_controller_idle_for_pmu_sleep_finish() {
+        // C5 STATUS is ram 0x1d4 (guest EFUSE+0x1d4 through this mount's
+        // delta); CMD sits at ram 0x1d8 so the busy-once intercept must not
+        // shadow STATUS.
+        let e = crate::periph::efuse_c5([0; 6], 0, 1, 1, 0, 3);
+        assert_eq!(e.read(0x1d4) & 0xf, 1, "EFUSE_STATUS.STATE == IDLE");
+        assert_eq!(e.cmd_off, 0x1d8, "C5 CMD register offset (efuse_reg.h EFUSE_CMD_REG)");
+    }
+
+    /// Guest-sequence light sleep (IDF v5.5.4 sleep_modes.c esp_light_sleep_start
+    /// -> esp32c5/pmu_sleep.c pmu_sleep_start): LP-timer alarm armed, wakeup
+    /// enable written, SLEEP_REQ set, guest polls PMU INT_RAW SOC_WAKEUP
+    /// (PMU+0x160 bit 31). The APB domain must freeze for the whole sleep
+    /// (silicon gates HP clocks; esp_timer is re-adjusted after wake), so
+    /// TG0's interrupt watchdog must not fire inside the masked poll —
+    /// without the freeze the compiled sketch panics MCAUSE 0x18 in the
+    /// poll loop before the 500 ms timer wake (sweep-C2 browser, native
+    /// repro MEPC in pmu_sleep_start's INT_RAW loop).
+    #[test]
+    fn guest_sequence_light_sleep_wakes_poll_and_freezes_timg_wdt() {
+        let mut b = SocBus::new(1024, [0; 6]);
+        let timg0 = 0x6000_8000u32; // C5 TIMG0 block 0x08 (periph.rs device table)
+        b.write32(timg0 + 0x4c, 2 << 16).unwrap(); // WDT prescaler 2
+        b.write32(timg0 + 0x50, 5).unwrap(); // stage-0 hold 5 steps (10 APB ticks)
+        b.write32(timg0 + 0x48, (1 << 31) | (1 << 29)).unwrap(); // WDT_EN, stage 0 interrupt
+        b.write32(timg0 + 0x60, 1).unwrap(); // feed
+        b.write32(timg0 + 0x70, 4).unwrap(); // INT_ENA watchdog bit 2 (C5: one timer per group)
+        b.periph.lpsys.slow_ticks = 99;
+        asleep(&mut b, false, 100);
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT);
+        let mut woke = false;
+        for _ in 0..400 {
+            b.tick(100_000);
+            assert_eq!(b.read32(timg0 + 0x74).unwrap() & 4, 0, "TG0 INT_WDT fired during light sleep: the APB domain must freeze while asleep");
+            assert!(!b.periph.lpsys.sw_reset, "no watchdog reset during light sleep");
+            if b.sleep_mode == 0 { woke = true; break; }
+        }
+        assert!(woke, "LP timer woke light sleep within budget");
+        assert_ne!(b.read32(PMU + 0x160).unwrap() & (1 << 31), 0, "SOC_WAKEUP raw latched for the guest poll");
+        let mut fired = false;
+        for _ in 0..10 {
+            b.tick(1_000);
+            if b.read32(timg0 + 0x74).unwrap() & 4 != 0 { fired = true; break; }
+        }
+        assert!(fired, "TG0 INT_WDT still fires after wake (not permanently disabled)");
+    }
+
     #[test]
     fn an_awake_chip_has_no_sleep_wake_pending() {
         let mut b = SocBus::new(1024, [0; 6]);

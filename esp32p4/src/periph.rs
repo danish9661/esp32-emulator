@@ -8,7 +8,7 @@
 
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
-use esp_periph::{Efuse, Etm, EtmLayout, EtmTask, FlashEncrypt, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
+use esp_periph::{Aes, Efuse, Etm, EtmLayout, EtmTask, FlashEncrypt, Gdma, GpSpi, Gpio, Ledc, LedcLayout, Rng, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
 use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_4BIT, XTS_LAYOUT_SPI_MEM};
 use esp_periph::sdmmc::{Sdmmc, SdmmcLayout, SLOTS};
 use esp_periph::usb_otg::{Dwc2, Dwc2Config};
@@ -23,6 +23,9 @@ pub const CPU_HZ: u64 = 360_000_000;
 /// (register/hw_ver1/soc/interrupt_core0_reg.h). rev < 3 has 128 sources.
 pub mod src {
     pub const USB_SERIAL_JTAG: usize = 22;
+    /// ETS_PMU_0_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h, counted from
+    /// ETS_LP_RTC_INTR_SOURCE = 0: LP_WDT 1, LP_TIMER_REG0/1 2/3, MB_HP/LP 4/5, PMU_0 6).
+    pub const PMU0: usize = 6;
     /// ETS_SPI2_INTR_SOURCE: GPSPI2
     pub const GPSPI2: usize = 25;
     pub const I2C1: usize = 45;
@@ -36,6 +39,8 @@ pub mod src {
     /// INTERRUPT_CORE0_CAN0/1/2_INT_MAP_REG (IDF v5.5.4
     /// soc/esp32p4/register/hw_ver1/soc/interrupt_core0_reg.h; ETS_TWAI0/1/2_INTR_SOURCE 40-42).
     pub const TWAI0: usize = 40; pub const TWAI1: usize = 41; pub const TWAI2: usize = 42;
+    /// ETS_RMT_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h:35,62, counted from ETS_LP_UART_INTR_SOURCE = 16).
+    pub const RMT: usize = 43;
     /// ETS_PWM0_INTR_SOURCE, ETS_PWM1_INTR_SOURCE (same header).
     pub const PWM0: usize = 38;
     pub const I2S1: usize = 28;
@@ -51,6 +56,9 @@ pub mod src {
     pub const TG0_T0: usize = 46; pub const TG0_T1: usize = 47; pub const TG0_WDT: usize = 48;
     pub const TG1_T0: usize = 49; pub const TG1_T1: usize = 50; pub const TG1_WDT: usize = 51;
     pub const SYSTIMER_TARGET0: usize = 53;
+    /// ETS_AES_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h; counted: RSA 68, AES 69, SHA 70,
+    /// ECC 71, ECDSA 72, KM 73).
+    pub const AES: usize = 69;
     /// ETS_KM_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h:93; after ETS_ECDSA, before ETS_GPIO_INTR0 74)
     pub const KM: usize = 73;
     pub const GPIO_INTR0: usize = 74;
@@ -58,6 +66,10 @@ pub mod src {
     pub const FROM_CPU0: usize = 79;
     /// ETS_USB_OTG_INTR_SOURCE: the high-speed USB-OTG core
     pub const USB_OTG: usize = 93;
+    /// ETS_ETH_MAC_INTR_SOURCE (soc/esp32p4/include/soc/interrupts.h:114, counted
+    /// from ETS_LP_RTC_INTR_SOURCE = 0 at :18; ETS_GMII_PHY 89, ETS_LPI 90,
+    /// ETS_PMT 91 precede it, ETS_USB_OTG 93 follows).
+    pub const ETH_MAC: usize = 92;
     pub const COUNT: usize = 128;
     /// The name IDF gives a source, for diagnostics.
     pub fn name(s: usize) -> &'static str {
@@ -66,7 +78,7 @@ pub mod src {
             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1", TG0_WDT => "TG0_WDT",
             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", TG1_WDT => "TG1_WDT", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
-            USB_OTG => "USB_OTG", KM => "KM", _ => "?",
+            USB_OTG => "USB_OTG", ETH_MAC => "ETH_MAC", KM => "KM", RMT => "RMT", _ => "?",
         }
     }
 }
@@ -248,6 +260,15 @@ pub struct LpAon {
     /// RTC slow-clock ticks since power-on and the value latched by an UPDATE
     pub slow_ticks: u64,
     pub time_latch: u64,
+    /// LP_TIMER alarm targets (48-bit: TARn_HI carries 16 bits) and their enables
+    /// (TARn_HI bit 31), IDF v5.5.4 register/hw_ver1/soc/lp_timer_reg.h:17,29,48,60
+    /// (`lp_timer_ll_set_alarm_target`, hal/esp32p4/include/hal/lp_timer_ll.h:25-38).
+    pub tar: [u64; 2],
+    pub tar_en: [bool; 2],
+    /// LP_TIMER HP-side raw interrupt latch: SOC_WAKEUP (alarm) bit 31, OVERFLOW bit 30
+    /// (lp_timer_reg.h:180-186), cleared through INT_CLR (+0x34). The LP-side LP_INT_*
+    /// registers stay register RAM: the P4 has no LP core to deliver them to.
+    pub lp_timer_hp_raw: u32,
 }
 impl Default for LpAon { fn default() -> Self { Self::new() } }
 impl LpAon {
@@ -255,7 +276,7 @@ impl LpAon {
     pub fn new() -> Self {
         let mut ram = [RegRam::new(), RegRam::new(), RegRam::new()];
         ram[0].write(0x08, 0x1fff_c7f8);                              // LP_SYSTEM_REG_SYS_CTRL default
-        LpAon { ram, reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0 }
+        LpAon { ram, reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, tar: [0; 2], tar_en: [false; 2], lp_timer_hp_raw: 0 }
     }
     fn request_reset(&mut self, cause: u32) { self.reset_cause = cause; self.sw_reset = true; }
     pub fn core1_boot_addr(&self) -> u32 { self.ram[0].read(Self::BOOT_ADDR_HP_CORE1) }
@@ -267,9 +288,16 @@ impl Device for LpAon {
             (0, 0x08) => self.ram[0].read(o) & !(1 << 1),             // SYS_SW_RST reads 0
             (1, 0x10) => (self.ram[1].read(o) & !(0x3f << 7)) | (self.reset_cause & 0x3f) << 7,   // RESET_CAUSE.HPCORE0_RESET_CAUSE
             (1, 0x14) => self.ram[1].read(o) & !(1 << 13 | 1 << 29),  // HPCPU_RESET_CTRL0: HPCORE0/1_SW_RESET read 0
+            (2, 0x00) => self.tar[0] as u32,                          // LP_TIMER_TAR0_LOW
+            (2, 0x04) => ((self.tar[0] >> 32) as u32 & 0xffff) | (u32::from(self.tar_en[0]) << 31),  // TAR0_HIGH + EN
+            (2, 0x08) => self.tar[1] as u32,                          // LP_TIMER_TAR1_LOW
+            (2, 0x0c) => ((self.tar[1] >> 32) as u32 & 0xffff) | (u32::from(self.tar_en[1]) << 31),  // TAR1_HIGH + EN
             (2, 0x10) => self.ram[2].read(o) & !(1 << 28),            // LP_TIMER_UPDATE self-clears
             (2, 0x14) => self.time_latch as u32,                      // LP_TIMER_MAIN_BUF0_LOW
             (2, 0x18) => (self.time_latch >> 32) as u32,              // LP_TIMER_MAIN_BUF0_HIGH
+            (2, 0x28) => self.lp_timer_hp_raw,                        // LP_TIMER_INT_RAW
+            (2, 0x2c) => self.lp_timer_hp_raw & self.ram[2].read(0x30),  // LP_TIMER_INT_ST
+            (2, 0x34) => 0,                                           // LP_TIMER_INT_CLR is write-only
             (b, o) if b < 3 => self.ram[b].read(o),
             _ => 0,
         }
@@ -285,6 +313,12 @@ impl Device for LpAon {
             // HP_USB_CLKRST_CTRL1.RST_EN_USB_OTG20 (bit 2) holds the USB-OTG HS core in reset
             // (lp_clkrst_reg.h:928-952; _usb_utmi_ll_reset_register pulses it)
             (1, 0x48) => { let old = self.ram[1].read(o); self.ram[1].write(o, v); if (old ^ v) & (1 << 2) != 0 { return WriteEffect::PERIPH_RESET; } }
+            (2, 0x00) => self.tar[0] = (self.tar[0] & !0xffff_ffff) | v as u64,
+            (2, 0x08) => self.tar[1] = (self.tar[1] & !0xffff_ffff) | v as u64,
+            (2, 0x04) => { self.tar[0] = (self.tar[0] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[0] = v & (1 << 31) != 0; }
+            (2, 0x0c) => { self.tar[1] = (self.tar[1] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[1] = v & (1 << 31) != 0; }
+            (2, 0x28) => {}                                           // INT_RAW latches are hardware-set
+            (2, 0x34) => self.lp_timer_hp_raw &= !v,                  // INT_CLR
             (2, 0x10) => { if v & (1 << 28) != 0 { self.time_latch = self.slow_ticks; } self.ram[2].write(o, v); }
             (b, o) if b < 3 => self.ram[b].write(o, v),
             _ => {}
@@ -292,7 +326,72 @@ impl Device for LpAon {
         WriteEffect::NONE
     }
     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::RtcSlow) }
-    fn tick(&mut self, ticks: u64) { self.slow_ticks += ticks; }
+    fn tick(&mut self, ticks: u64) {
+        const MASK48: u64 = (1 << 48) - 1;
+        let prev = self.slow_ticks;
+        self.slow_ticks += ticks;
+        // An alarm fires when the (48-bit) counter crosses its target in this tick,
+        // latching the HP SOC_WAKEUP raw bit the PMU sleep FSM wakes on (sleep.rs).
+        let delta = ticks & MASK48;
+        for i in 0..2 {
+            if self.tar_en[i] {
+                let ahead = (self.tar[i] & MASK48).wrapping_sub(prev & MASK48) & MASK48;
+                if ahead != 0 && ahead <= delta { self.lp_timer_hp_raw |= 1 << 31; }
+            }
+        }
+        if self.slow_ticks >> 48 != prev >> 48 { self.lp_timer_hp_raw |= 1 << 30; }
+    }
+    fn has_deadline(&self) -> bool { true }
+    fn next_deadline(&self) -> Option<u64> {
+        const MASK48: u64 = (1 << 48) - 1;
+        let now = self.slow_ticks & MASK48;
+        let mut best: Option<u64> = None;
+        for i in 0..2 {
+            if self.tar_en[i] {
+                let d = (self.tar[i] & MASK48).wrapping_sub(now) & MASK48;
+                best = Some(best.map_or(d, |b: u64| b.min(d)));
+            }
+        }
+        best.map(|d| d.max(1))
+    }
+}
+
+/// The PMU (0x50115000 — block 0x50115; 0x50116 is LP_WDT — DR_REG_PMU_BASE =
+/// DR_REG_LPAON_BASE + 0x5000, IDF v5.5.4
+/// register/hw_ver1/soc/reg_base.h:135): only the HP sleep FSM's wakeup block is modelled —
+/// SLP_WAKEUP_STATUS0 at +0x144 (the latched cause, `pmu_ll_hp_get_wakeup_cause`,
+/// hal/esp32p4/include/hal/pmu_ll.h:557-560, carried in register RAM) and the HP interrupt
+/// set at +0x164..0x170 (INT_RAW/ST/ENA/CLR; SOC_WAKEUP bit 31 is what the sleep code polls,
+/// `pmu_ll_hp_is_sleep_wakeup`, pmu_ll.h:532-535; pmu_reg.h:2629,2753,2877,2998). SLP_WAKEUP_
+/// CNTL0 (+0x120, SLEEP_REQ bit 31 WT, pmu_reg.h:2341-2348) and CNTL2 (+0x128, WAKEUP_ENA,
+/// pmu_reg.h:2372) are register RAM; the bus's sleep-entry hook reads the SLEEP_REQ write
+/// (sleep.rs). The HP_SLEEP power/clock/analog tables the firmware programmed beforehand
+/// (PMU+0x00.., pmu_struct.h hp_sys[3]) are register RAM and their analog sequencing is not
+/// simulated, as on the H2.
+pub struct Pmu { ram: RegRam, pub hp_int_raw: u32, hp_int_ena: u32 }
+impl Default for Pmu { fn default() -> Self { Self::new() } }
+impl Pmu {
+    pub fn new() -> Self { Pmu { ram: RegRam::new(), hp_int_raw: 0, hp_int_ena: 0 } }
+    pub fn read(&self, off: u32) -> u32 {
+        match off {
+            0x164 => self.hp_int_raw, 0x168 => self.hp_int_raw & self.hp_int_ena, 0x16c => self.hp_int_ena,
+            0x170 => 0,                                       // INT_CLR is write-only
+            _ => self.ram.read(off),
+        }
+    }
+    pub fn write(&mut self, off: u32, v: u32) {
+        match off {
+            0x16c => self.hp_int_ena = v,
+            0x170 => self.hp_int_raw &= !v,
+            0x164 => {}                                       // INT_RAW latches are hardware-set
+            _ => self.ram.write(off, v),
+        }
+    }
+}
+impl Device for Pmu {
+    fn read(&mut self, off: u32) -> u32 { Pmu::read(self, off) }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { Pmu::write(self, off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { u64::from(self.hp_int_raw & self.hp_int_ena != 0) }
 }
 
 /// The analog I2C master (I2C_ANA_MST, 0x50124000): the regi2c path to the PLL, bias and SAR
@@ -388,7 +487,8 @@ impl SarAdcP4 {
         self.ram.write(if unit == 0 { 0x40 } else { 0x64 }, raw);
         self.raw_int |= 1 << (31 - unit);
         if self.fifo_len < 16 {
-            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = raw | (ch << 13) | (unit << 16);
+            // IDF adc_types.h S3/P4 type2: 4-bit channel at [15:12], unit bit16.
+            self.fifo[(self.fifo_head + self.fifo_len as usize) & 15] = raw | (ch << 12) | (unit << 16);
             self.fifo_len += 1;
         } else { self.digi_overflow = true; }
         self.meas = self.meas.wrapping_add(1);
@@ -489,6 +589,87 @@ impl Device for SarAdcP4 {
     }
 }
 
+/// LP_TSENS (0x5012F000 = DR_REG_LPPERIPH_BASE 0x50120000 + 0xF000, IDF v5.5.4
+/// register/hw_ver1/soc/reg_base.h:12,162; hw_ver3 carries the identical tsens_reg.h):
+/// TSENS_CTRL +0x0 carries TSENS_OUT [7:0] RO, TSENS_READY bit8 RO, INT_EN bit12,
+/// IN_INV bit13, CLK_DIV [21:14], POWER_UP bit22 (tsens_reg.h:17-73); wake
+/// INT_RAW/ST/ENA/CLR bit0 at +0x8..0x14 and WAKEUP_CTRL +0x24 with RO
+/// OVER_UPPER_TH bit29 against TH_HIGH [21:14] (tsens_reg.h:85-204). The LL powers
+/// up via `LP_TSENS.ctrl.power_up` and reads the raw from `LP_TSENS.ctrl.out`
+/// (hal/esp32p4 temperature_sensor_ll.h:67-70,122-126). Host seam mirrors the S31
+/// model: non-finite refused, clamp -40..125 C, raw8 inverted from the IDF guest
+/// conversion at DAC offset 0 (identical factor triple hal/esp32p4
+/// temperature_sensor_ll.h:38-40; attribute table soc/esp32p4
+/// temperature_sensor_periph.c:9-16; deltaT = 0 for an unprogrammed eFuse,
+/// efuse/esp32p4/esp_efuse_rtc_calib.c:197-210). READY asserts when POWER_UP is set
+/// and a seam value exists; a POWER_UP rising edge with INT_EN set raises the wake
+/// INT_RAW bit. Unset, every register reads back the stored word verbatim (the
+/// misc-RAM stub this block served before mounting) — no hardware defaults seeded.
+pub struct TsensP4 {
+    ram: RegRam,
+    raw_int: u32,
+    temperature_celsius: Option<f32>,
+}
+impl Default for TsensP4 { fn default() -> Self { Self::new() } }
+impl TsensP4 {
+    pub fn new() -> Self { Self { ram: RegRam::new(), raw_int: 0, temperature_celsius: None } }
+    /// Host temperature input in C, mirroring classic `set_temperature_celsius`.
+    pub fn set_temperature_celsius(&mut self, celsius: f32) -> bool {
+        if !celsius.is_finite() { return false; }
+        self.temperature_celsius = Some(celsius.clamp(-40.0, 125.0));
+        true
+    }
+    /// The host temperature currently stored, if any (chip reboot carries it
+    /// across, like the analog host seams).
+    pub fn temperature_celsius(&self) -> Option<f32> { self.temperature_celsius }
+    fn temp_raw(&self) -> Option<u32> {
+        // Inverse of the IDF guest conversion at DAC offset 0; see struct doc.
+        self.temperature_celsius.map(|t| ((t + 20.52) / 0.4386).round().clamp(0.0, 255.0) as u32)
+    }
+}
+impl Device for TsensP4 {
+    fn read(&mut self, off: u32) -> u32 {
+        match off {
+            0x08 => self.raw_int,
+            0x0c => self.raw_int & self.ram.read(0x10),
+            0x14 => 0,
+            0x00 => {
+                let stored = self.ram.read(off);
+                match self.temp_raw() {
+                    None => stored,
+                    Some(raw) => {
+                        let ready = stored & (1 << 22) != 0;
+                        let out = if stored & (1 << 13) != 0 { raw ^ 0xff } else { raw };
+                        (stored & !0x1ff) | out | u32::from(ready) << 8
+                    }
+                }
+            }
+            0x24 => {
+                let stored = self.ram.read(off);
+                match self.temp_raw() {
+                    None => stored,
+                    Some(raw) => (stored & !(1 << 29)) | u32::from(raw > ((stored >> 14) & 0xff)) << 29,
+                }
+            }
+            _ => self.ram.read(off),
+        }
+    }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+        match off {
+            0x00 => {
+                let rising = v & !self.ram.read(off) & (1 << 22) != 0;
+                self.ram.write(off, v);
+                if rising && v & (1 << 12) != 0 && self.temperature_celsius.is_some() { self.raw_int |= 1; }
+            }
+            0x08 => { self.raw_int &= !v; } // INT_RAW is WTC
+            0x0c => {}
+            0x14 => { self.raw_int &= !v; }
+            _ => self.ram.write(off, v),
+        }
+        WriteEffect::NONE
+    }
+}
+
 /// ASSIST_DEBUG (0x3FF06000): the ROM prints each core's recorded PC as `CoreN Saved PC` after a
 /// reset, and nothing for a core whose register reads 0. IDF v5.5.4 register/hw_ver1/soc/
 /// assist_debug_reg.h: CORE_0_RCD_PDEBUGPC at 0x48, CORE_1_RCD_PDEBUGPC at 0xC8; the ECO0 ROM's
@@ -539,6 +720,11 @@ pub fn efuse_p4(mac: [u8; 6], wafer: (u32, u32), blk: (u32, u32)) -> Efuse {
     e.write(0x48, (mac[0] as u32) << 8 | mac[1] as u32);
     e.write(0x4c, (wafer.1 & 0xf) | (wafer.0 & 3) << 4 | (blk.1 & 7) << 8 | (blk.0 & 3) << 11 | (wafer.0 >> 2 & 1) << 23);
     e.write(0x6c, 0);
+    // STATUS.STATE = 1 (idle): `pmu_sleep_finish` polls
+    // `efuse_ll_get_controller_state() == EFUSE_CONTROLLER_STATE_IDLE` (1,
+    // hal/esp32p4/include/hal/efuse_ll.h:24) before returning from sleep;
+    // the shared model's STATUS resets to 0, which spins that poll forever.
+    e.write(0x1d0, 1);
     e
 }
 
@@ -558,7 +744,9 @@ fn flash_controller(spi1: bool) -> SpiMem {
 /// The mode registers read what the reference board's 32 MB part reports after IDF has set it
 /// up: MR0 0x30 (fixed latency, read latency 4, drive 0), MR1 vendor 0x0D, MR2 0xDF (256 Mbit,
 /// generation 4, good die), MR3 0x20 (slow refresh), MR8 0x4B (2048-byte wrapped bursts, x16);
-/// the bits the board's console does not show are zero.
+/// the bits the board's console does not show are zero. MR2's density field is
+/// reprogrammed to the fitted array by `SocBus::resize_psram` (the guest sizes
+/// the chip from MR2 alone, `esp_psram_impl_ap_hex.c`:466-470).
 fn psram_controller() -> SpiMem {
     let mut s = SpiMem::new(true);
     s.psram_mr = [0x30, 0x0d, 0xdf, 0x20, 0, 0, 0, 0, 0x4b];
@@ -680,6 +868,47 @@ impl Device for AhbDma {
     }
     fn irq_sources(&self) -> u64 { Device::irq_sources(&self.gdma) }
     fn debug(&mut self, on: bool) { self.gdma.dbg = on; }
+}
+
+/// The ESP32-P4 RMT (0x500A2000, DR_REG_RMT_BASE = HPPERIPH0 + 0xA2000,
+/// register/hw_ver1/soc/reg_base.h:66, the same in hw_ver3): one group of 4 TX + 4 RX
+/// channels, 48 memory words per channel (soc/esp32p4/include/soc/soc_caps.h:440-444).
+/// Its register map is the full layout the shared `esp_periph::Rmt` implements (unlike the
+/// C5/H2 compact map): CHnDATA +0x0 (rmt_reg.h:17-101), TX CONF0 +0x20 (div_cnt [15:8]
+/// :173-179, mem_size [19:16] :180-187), RX CONF0 +0x30 (div_cnt [7:0] :593-599,
+/// idle_thres [22:8] :600-607, mem_size [27:24] :608-615) and CONF1 +0x34 (:636-702),
+/// TX/RX STATUS +0x50/+0x60 (:1059/:1231), INT_RAW +0x70 (TX_END 0-3 :1428-1455, ERR 4-7,
+/// TX_THR 8-11, TX_LOOP 12-15 :1520-1547, RX_END 16-19 :1551-1575, RX_ERR 20-23, RX_THR
+/// 24-27 :1608-1631), CARRIER_DUTY +0x80 (low [15:0], high [31:16] :2299-2319), RX_CARRIER_RM
+/// +0x90 (:2383), TX_LIM +0xa0 (:2467), RX_LIM [8:0] +0xb0 (:2635), SYS_CONF +0xc0 (:2683),
+/// TX_SIM +0xc4 (:2760), REF_CNT_RST +0xc8 (:2805) and the memory window +0x800 of 384 words
+/// (8 x 48, RX blocks from word 192 per rmt_struct.h). DATE (+0xcc, default 35655953 =
+/// 0x0220_1111, rmt_reg.h:2866-2873) is overridden here because the shared model returns the
+/// S3 DATE. The clock base is PLL_F80M at 80 MHz, the IDF default RMT source
+/// (soc/esp32p4/include/soc/clk_tree_defs.h:238,247); the group prescale in HP_SYS_CLKRST
+/// PERI_CLK_CTRL22 (register/hw_ver1/soc/hp_sys_clkrst_reg.h:2484-2553) is not decoded, as on
+/// the C5/S31: the guest driver keeps it at 1 for channel resolutions of ~314 kHz and up and
+/// puts the ratio in the channel div_cnt (esp_driver_rmt/src/rmt_common.c
+/// s_rmt_set_group_prescale). Matrix signals RMT_SIG_PAD_IN/OUT0..3 are 246..249
+/// (soc/esp32p4/include/soc/gpio_sig_map.h:461-468).
+pub struct RmtP4 { pub rmt: esp_periph::Rmt }
+impl RmtP4 {
+    pub fn new() -> Self { RmtP4 { rmt: esp_periph::Rmt::new_with_clock(CPU_HZ, 80_000_000) } }
+    /// Feed routed-pin levels per RX channel (index 0 = hardware channel 4).
+    pub fn set_rx_levels(&mut self, levels: [Option<bool>; 4]) { self.rmt.set_rx_levels(levels) }
+}
+impl Default for RmtP4 { fn default() -> Self { Self::new() } }
+impl Device for RmtP4 {
+    fn read(&mut self, off: u32) -> u32 { if off == 0xcc { 0x0220_1111 } else { self.rmt.read(off) } }
+    fn write(&mut self, off: u32, v: u32) -> WriteEffect { self.rmt.write(off, v); WriteEffect::NONE }
+    fn irq_sources(&self) -> u64 { self.rmt.irq() as u64 }
+    fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Cpu) }
+    fn tick(&mut self, cycles: u64) { self.rmt.tick(cycles) }
+    /// A channel mid-transmission/reception may only be skipped one symbol at a time (the
+    /// shortest WS2812 symbol is 0.4 us; 32 cycles is under that at any divider the
+    /// led_strip driver uses), as on the C5/H2 compact model.
+    fn has_deadline(&self) -> bool { true }
+    fn next_deadline(&self) -> Option<u64> { Some(if self.rmt.is_running() { 32 } else { u64::MAX }) }
 }
 
 /// The pins an SD bus device hangs on.
@@ -1018,6 +1247,13 @@ pub struct Peripherals {
     pub flash_enc: FlashEncrypt,
     /// SHA accelerator: the ROM checks the bootloader's appended SHA-256 with it
     pub sha: Sha,
+    /// AES accelerator (DR_REG_AES_BASE = DR_REG_CRYPTO_BASE + 0, 0x50090000, IDF v5.5.4
+    /// register/hw_ver1/soc/reg_base.h:187; register offsets identical on hw_ver1/hw_ver3,
+    /// aes_reg.h): the shared model. IDF builds the DMA port here
+    /// (SOC_AES_SUPPORT_DMA/SOC_AES_GDMA, soc_caps.h:115,119), so the guest drives it through
+    /// the AXI-GDMA at trigger 4 (SOC_GDMA_TRIG_PERIPH_AES0 4, include/soc/gdma_channel.h:23);
+    /// the bus services `dma_pending` in `aes_dma_step`.
+    pub aes: Aes,
     /// Key manager (0x50089000): register model plus derivation engine, see `KeyManager`
     pub keymgr: KeyManager,
     pub intmtx: IntMatrix,
@@ -1026,6 +1262,8 @@ pub struct Peripherals {
     pub hp_sys: HpSys,
     pub hp_clkrst: HpClkRst,
     pub lp: LpAon,
+    /// PMU (0x50115000): the HP sleep FSM's wakeup block (see `Pmu`); entry/wake in sleep.rs
+    pub pmu: Pmu,
     pub ana_mst: AnaMst,
     /// GPSPI2 (0x500D0000): the shared model, the C6's register map
     pub spi2: GpSpi,
@@ -1038,7 +1276,10 @@ pub struct Peripherals {
     /// The SAR ADCs: HP DIGI controller (0x500DE000) and the LP one-shot block
     /// (0x50127000, alias), sharing one host analog input set (`analog_set`/`adc_set_raw`).
     pub adc: SarAdcP4,
-    /// AXI-GDMA: GPSPI2's DMA
+    /// LP_TSENSOR (0x5012F000): the LP-domain temperature sensor (see `TsensP4`).
+    pub tsens: TsensP4,
+    /// AXI-GDMA: GPSPI2's DMA (trigger 1) and the AES accelerator's (trigger 4,
+    /// SOC_GDMA_TRIG_PERIPH_AES0, include/soc/gdma_channel.h:23)
     pub axi_dma: AxiDma,
     /// AHB-GDMA: the I2S controllers' DMA
     pub ahb_dma: AhbDma,
@@ -1059,8 +1300,13 @@ pub struct Peripherals {
     /// hw_ver1 soc/mcpwm_reg.h have the S3's offsets), output signals PWM0_CH0_A_PAD_OUT_IDX 89 and
     /// PWM1_CH0_A_PAD_OUT_IDX 95 (gpio_sig_map.h); their clock is PERI_CLK_CTRL20's (`mcpwm_clock`).
     pub mcpwm: [esp_periph::Mcpwm; 2],
+    /// RMT at 0x500A_2000 (DR_REG_RMT_BASE, reg_base.h:66; see `RmtP4`).
+    pub rmt: RmtP4,
     /// ETM at 0x500D_5000 (DR_REG_SOC_ETM_BASE = HPPERIPH1 + 0x15000, reg_base.h hw_ver3:101,183).
     pub etm: Etm,
+    /// Ethernet MAC/GMAC at 0x50098000 (DR_REG_EMAC_BASE, reg_base.h hw_ver3:57;
+    /// EMAC_MAC/EMAC_PTP/EMAC_DMA, esp32p4.peripherals.ld:121-123): see eth.rs.
+    pub emac: crate::eth::P4Emac,
     pub assist_debug: AssistDebug,
     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
@@ -1115,12 +1361,14 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x5008e "PSRAM_MSPI0" (psram0) => [];
     0x5008f "PSRAM_MSPI1" (psram1) => [];
     0x50089 "KEYMNG" (keymgr) => [src::KM];
+    0x50090 "AES" (aes) => [src::AES];
     0x50091 "SHA" (sha) => [];
     0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1, src::TG0_WDT];
     0x500c4 "I2C0" (i2c0) => [src::I2C0];
     0x500c5 "I2C1" (i2c1) => [src::I2C1];
     0x500de "ADC" (adc) => [src::ADC];
     0x50127 "LP_ADC" alias (adc) delta 0x10000 => [];
+    0x5012f "LP_TSENSOR" (tsens) => [];
     0x500c7 "I2S1" (i2s1) => [src::I2S1];
     0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1, src::TG1_WDT];
     0x500ca "UART0" (uart[0]) => [src::UART0];
@@ -1129,12 +1377,17 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x500d2 "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
     0x500d3 "LEDC" (ledc) => [src::LEDC];
     0x500c9 "PCNT" optional (pcnt) => [src::PCNT];
+    0x500a2 "RMT" (rmt) => [src::RMT];
     0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
     0x500d8 "TWAI1" (twai[1]) => [src::TWAI1];
     0x500d9 "TWAI2" (twai[2]) => [src::TWAI2];
     0x500c0 "MCPWM0" optional (mcpwm[0]) => [src::PWM0];
     0x500c1 "MCPWM1" optional (mcpwm[1]) => [src::PWM0 + 1];
     0x500d5 "SOC_ETM" (etm) => [];
+    // EMAC: MAC block (PTP at +0x700 inside it) then DMA channel 0 at +0x1000, the
+    // one device addressed from DR_REG_EMAC_BASE (emac_reg.h; eth.rs).
+    0x50098 "EMAC" (emac) => [src::ETH_MAC];
+    0x50099 "EMAC" alias (emac) delta 0x1000 => [];
     0x500d6 "INTMTX" (intmtx) => [];
     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
     0x500e1 "IO_MUX" (io_mux) => [];
@@ -1148,6 +1401,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x50110 "LP_SYS" (lp) => [];
     0x50111 "LP_CLKRST" alias (lp) delta 0x1000 => [];
     0x50112 "LP_TIMER" alias (lp) delta 0x2000 => [];
+    0x50115 "PMU" (pmu) => [src::PMU0];
     0x50124 "I2C_ANA_MST" (ana_mst) => [];
     0x5012d "EFUSE" (efuse) => [];
 }
@@ -1178,6 +1432,9 @@ impl DeviceSet for Peripherals {
         }
         if block == 0x500de || block == 0x50127 { self.adc.now_cycles = self.clock.cycles(); }
         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
+        // EMAC clock gate: HP_SYS_CLKRST SOC_CLK_CTRL1 REG_EMAC_SYS_CLK_EN bit13
+        // (hp_sys_clkrst_reg.h:468-474; emac_ll_enable_bus_clock, emac_ll.h:831-837).
+        if block == 0x50098 || block == 0x50099 { self.sync_emac_clock(); }
         if block == 0x5008c && (0x300..=0x35f).contains(&off) {
             let key = self.xts_flash_key().unwrap_or_default();
             self.flash_enc.set_key(key, efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT));
@@ -1198,13 +1455,15 @@ impl Peripherals {
     pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
         Peripherals {
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
-            timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
+            // TIMG cali: XTAL is the shared 40 MHz default; RC_SLOW nominal is 136 kHz
+            // (soc/esp32p4/include/soc/clk_tree_defs.h:56), not the shared 150 kHz.
+            timg: { let mut t = [TimerGroup::new(), TimerGroup::new()]; for g in &mut t { g.cali_rtc_slow_hz = 136_000; } t }, gpio: GpioP4::new(), io_mux: RegRam::new(),
             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
             efuse: efuse_p4(mac, wafer, (0, 3)),
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM), psram1: psram_controller(),
-            sha: Sha::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
-            lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], etm: Etm::new(EtmLayout::P4),
+            sha: Sha::new(), aes: Aes::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+            lp: LpAon::new(), pmu: Pmu::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), tsens: TsensP4::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], rmt: RmtP4::new(), etm: Etm::new(EtmLayout::P4), emac: crate::eth::P4Emac::new(),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
         }
     }
@@ -1312,6 +1571,13 @@ impl Peripherals {
         // HP_SYS_CLKRST CLK_EN0 (base 0x500E6000, reg_base.h:120) KEY_MANAGER_SYS_CLK_EN bit 27
         // gates the key manager, the `mcpwm_clock` pattern.
         if addr == 0x500e_6000 { self.keymgr.clock_enabled = v & (1 << 27) != 0; }
+        // HP_SYS_CLKRST SOC_CLK_CTRL1 (0x500E6018, hp_sys_clkrst_reg.h:376):
+        // REG_EMAC_SYS_CLK_EN bit13 gates the EMAC (emac_ll_enable_bus_clock).
+        if addr == 0x500e_6018 { self.emac.sync_clock(v); }
+        // LP_CLKRST HP_SDMMC_EMAC_RST_CTRL (0x5011104c, lp_clkrst_reg.h:992):
+        // RST_EN_EMAC bit30 is the pulse emac_ll_reset_register drives
+        // (emac_ll.h:855-861); SDMMC on bit28 is the PERIPH_RESET match below.
+        if addr == 0x5011_104c && v & (1 << 30) != 0 { self.emac.reset(); }
         if addr == 0x500e_609c { self.ledc_clock(v); }
         if addr == 0x500e_6094 { self.mcpwm_clock(v); }
         if (0x500e_6054..=0x500e_605c).contains(&addr) { self.i2s1_clock(); }
@@ -1354,8 +1620,36 @@ impl Peripherals {
             Dispatch::refresh_optional(self, 0x500c0 + g as u32);
         }
     }
+    /// Sync the EMAC clock gate from HP_SYS_CLKRST SOC_CLK_CTRL1 (+0x18,
+    /// REG_EMAC_SYS_CLK_EN bit13, hp_sys_clkrst_reg.h:376,468-474). Called on
+    /// EMAC accesses (pre_access), on the clock-register write (write32), and
+    /// from the bus tick before the descriptor-walk gate.
+    pub(crate) fn sync_emac_clock(&mut self) {
+        let w = Device::read(&mut self.hp_clkrst, 0x18);
+        self.emac.sync_clock(w);
+    }
+
     fn ledc_clock(&mut self, v: u32) {
         self.ledc.external_clock_hz = if v & (1 << 2) == 0 { 0 } else { match v & 3 { 0 => 40_000_000, 1 => 17_500_000, 2 => 80_000_000, _ => 0 } };
+    }
+
+    /// The level each RMT RX channel's matrix input (RMT_SIG_PAD_IN0..3 = 246..249,
+    /// gpio_sig_map.h:461-468) carries, or None while its FUNCn_IN_SEL_CFG has not set
+    /// SIG_IN_SEL (bit 7 in the shared model's `input_select`, gpio_reg.h GPIO_SIGn_IN_SEL
+    /// :3732-3743). `GpioP4::in_signal` applies the pin/constant select and IN_INV_SEL (bit 6).
+    pub fn rmt_rx_levels(&self) -> [Option<bool>; 4] {
+        std::array::from_fn(|i| { let s = 246 + i; (self.gpio.g.func_in_sel[s] & self.gpio.g.input_select == self.gpio.g.input_select).then(|| self.gpio.in_signal(s)) })
+    }
+
+    /// The pins a completed RMT TX channel's frame reaches, with each pin's OUT_INV_SEL
+    /// (FUNCn_OUT_SEL_CFG bit 9, gpio_reg.h:9778-9784) state: the pad selects GPIO function 1,
+    /// FUNC_OUT_SEL bits [8:0] name RMT_SIG_PAD_OUTn (246+ch), and the output is enabled by
+    /// the peripheral (OEN_SEL bit 10 clear) or by GPIO_ENABLE.
+    pub fn rmt_tx_pins(&self, ch: usize) -> Vec<(u8, bool)> {
+        (0..self.gpio.g.pins).filter_map(|pin| {
+            let sel = self.gpio.g.func_out_sel[pin as usize];
+            (sel & 0x1ff == 246 + ch as u32 && pad_function(&self.io_mux, pin) == 1 && (sel >> 10 & 1 == 0 || self.gpio.g.enable >> pin & 1 != 0)).then_some((pin, sel >> 9 & 1 != 0))
+        }).collect()
     }
 
     /// Which device each SDMMC slot reaches. Slot 0 is wired to its IO MUX pins: a device on
@@ -1426,6 +1720,7 @@ impl Peripherals {
             EtmTask::GptimerEnAlarm { group, timer } => { self.timg[group as usize].t[timer as usize].config |= 1 << 10; false }
             EtmTask::GptimerReload { group, timer } => { let t = &mut self.timg[group as usize].t[timer as usize]; t.count = t.load; false }
             EtmTask::GptimerCapture { group, timer } => { let t = &mut self.timg[group as usize].t[timer as usize]; t.latch = t.count; false }
+            EtmTask::McpwmGenStop { group } => { self.mcpwm[group as usize].etm_gen_stop(); false }
             EtmTask::McpwmSync { group, timer } => { self.mcpwm[group as usize].etm_sync(timer as usize); false }
             EtmTask::McpwmPeriodUp { group, timer } => { self.mcpwm[group as usize].etm_period_up(timer as usize); false }
             EtmTask::McpwmCmprUp { group, oper, cmp } => { self.mcpwm[group as usize].etm_cmpr_up(oper as usize, cmp as usize); false }

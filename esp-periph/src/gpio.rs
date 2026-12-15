@@ -36,6 +36,10 @@ pub struct GpioLayout {
 impl GpioLayout {
     pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74 };
     pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4 };
+    /// ESP32-C61 (IDF v5.5.4): the same numeric map as the C5, independently sourced —
+    /// ENABLE +0x34 (gpio_reg.h:101), IN +0x64 (:173), STATUS +0x74 (:197), PROCPU_INT
+    /// +0xa4 (:269), PIN0 +0xd4 (:341). SIGn_IN_SEL is bit 8 (gpio_reg.h:2094), as on C5.
+    pub const C61: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4 };
 }
 
 pub struct Gpio {
@@ -80,7 +84,7 @@ impl Gpio {
     pub fn with_layout(pins: u8, layout: GpioLayout) -> Self {
         let mut g = Self::with_pins(pins);
         g.layout = layout;
-        if layout == GpioLayout::C5 { g.input_select = 0x100; }
+        if layout == GpioLayout::C5 || layout == GpioLayout::C61 { g.input_select = 0x100; }
         g
     }
     /// Fold this layout's offsets onto the canonical ranges the matches below use (C6
@@ -95,11 +99,13 @@ impl Gpio {
     /// are reserved gaps on the C5 map (no registers there in gpio_reg.h) park in register
     /// RAM (+0xe00+off low words, +0x800/+0xc00 matrix words) instead of driving the model.
     fn translate(&self, off: u32) -> u32 {
-        if self.layout != GpioLayout::C5 { return off; }
+        if self.layout != GpioLayout::C5 && self.layout != GpioLayout::C61 { return off; }
         let l = self.layout;
         match off {
             0x2d4..=0x4a4 => off - 0x180,
-            0xad4..=0xb44 => off - 0x580,
+            // OUT_SEL table: pins words from +0xad4 (29 words on C5, 30 on C61 — the C61's
+            // FUNC29_OUT_SEL_CFG at +0xb48 folds too).
+            x if (0xad4..0xad4 + 4 * self.pins as u32).contains(&x) => x - 0x580,
             x if (l.enable..l.enable + 0x18).contains(&x) => x - l.enable + 0x20,
             x if (l.input..l.input + 8).contains(&x) => x - l.input + 0x3c,
             x if (l.status..l.status + 0x18).contains(&x) => x - l.status + 0x44,

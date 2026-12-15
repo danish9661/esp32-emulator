@@ -1,0 +1,484 @@
+disk avail GiB: 9
+ram avail MiB: 4753
+ram avail MiB: 4570
+ram avail MiB: 4357
+ram avail MiB: 4701
+ram avail MiB: 4907
+ram avail MiB: 5213
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1428: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:240: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:245: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:383: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:423: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/common/Kconfig.in:136: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1023: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_hw_support/./lowpower/port/esp32p4/Kconfig.p4_rev3_mspi_workaround:6: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_mm/Kconfig:20: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/openthread/Kconfig:106: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+Loading defaults file /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/projects/s31-dac/sdkconfig.defaults...
+NOTE: Kconfig parser version: 1
+NOTE: Kconfig defaults policy: use sdkconfig
+NOTE: Status: Finished successfully
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/include'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/src'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/include/apps_private'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/esp_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+built esp32s31/firmware/s31-dac.bin
+5b80b8565cd8216ed2ca3f2200ad2ef790cb072b30a5dd22bc04092eaa673569  .tmp-vitest/projects/s31-dac/build/s31_dac.bin
+5b80b8565cd8216ed2ca3f2200ad2ef790cb072b30a5dd22bc04092eaa673569  esp32s31/firmware/s31-dac.bin
+961c63ad6eacd77cf4887a90ecaf30f54cef245848a65b4daa092a39fa9c5f66  .tmp-vitest/projects/s31-dac/build/bootloader/bootloader.bin
+7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820  .tmp-vitest/projects/s31-dac/build/partition_table/partition-table.bin
+WARNING: DEPRECATED: 'esptool.py' is deprecated. Please use 'esptool' instead. The '.py' suffix will be removed in a future major release.
+merged esp32s31/firmware/s31-dac-merged.bin
+94104ee3cdc8699735f07b983cc1d45a059eb216437b4f845a883776fc2e576e  esp32s31/firmware/s31-dac-merged.bin
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1428: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:240: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:245: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:383: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:423: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/common/Kconfig.in:136: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1023: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_hw_support/./lowpower/port/esp32p4/Kconfig.p4_rev3_mspi_workaround:6: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_mm/Kconfig:20: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/openthread/Kconfig:106: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+Loading defaults file /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/projects/s31-ledc/sdkconfig.defaults...
+NOTE: Kconfig parser version: 1
+NOTE: Kconfig defaults policy: use sdkconfig
+NOTE: Status: Finished successfully
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/include'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/src'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/include/apps_private'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/esp_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+built esp32s31/firmware/s31-ledc.bin
+36f2fa3be627dbf3231e9308955d3bc41d0bda0b63cb2b59d4f52f230aa65106  .tmp-vitest/projects/s31-ledc/build/s31_ledc.bin
+36f2fa3be627dbf3231e9308955d3bc41d0bda0b63cb2b59d4f52f230aa65106  esp32s31/firmware/s31-ledc.bin
+961c63ad6eacd77cf4887a90ecaf30f54cef245848a65b4daa092a39fa9c5f66  .tmp-vitest/projects/s31-ledc/build/bootloader/bootloader.bin
+7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820  .tmp-vitest/projects/s31-ledc/build/partition_table/partition-table.bin
+WARNING: DEPRECATED: 'esptool.py' is deprecated. Please use 'esptool' instead. The '.py' suffix will be removed in a future major release.
+merged esp32s31/firmware/s31-ledc-merged.bin
+0cd93f6eb4a3e2faf14a3758c7b57c738e3ecb7261e78b773924af9113ccb55e  esp32s31/firmware/s31-ledc-merged.bin
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1428: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:240: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:245: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:383: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:423: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/common/Kconfig.in:136: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1023: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_hw_support/./lowpower/port/esp32p4/Kconfig.p4_rev3_mspi_workaround:6: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_mm/Kconfig:20: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/openthread/Kconfig:106: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+Loading defaults file /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/projects/s31-timers/sdkconfig.defaults...
+NOTE: Kconfig parser version: 1
+NOTE: Kconfig defaults policy: use sdkconfig
+NOTE: Status: Finished successfully
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/include'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/src'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/include/apps_private'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/esp_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+built esp32s31/firmware/s31-timers.bin
+647902a791d9d29b2a65bfac0b131090f3b53dfd84b4fb927086a2d09f69f009  .tmp-vitest/projects/s31-timers/build/s31_timers.bin
+647902a791d9d29b2a65bfac0b131090f3b53dfd84b4fb927086a2d09f69f009  esp32s31/firmware/s31-timers.bin
+961c63ad6eacd77cf4887a90ecaf30f54cef245848a65b4daa092a39fa9c5f66  .tmp-vitest/projects/s31-timers/build/bootloader/bootloader.bin
+7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820  .tmp-vitest/projects/s31-timers/build/partition_table/partition-table.bin
+WARNING: DEPRECATED: 'esptool.py' is deprecated. Please use 'esptool' instead. The '.py' suffix will be removed in a future major release.
+merged esp32s31/firmware/s31-timers-merged.bin
+db0ea535271d09e62f6b9e322e4164ab0b7f4c6a92a6e7b01f135577dc33f838  esp32s31/firmware/s31-timers-merged.bin
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1428: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:240: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:245: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:383: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:423: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/common/Kconfig.in:136: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1023: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_hw_support/./lowpower/port/esp32p4/Kconfig.p4_rev3_mspi_workaround:6: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_mm/Kconfig:20: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/openthread/Kconfig:106: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+Loading defaults file /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/projects/s31-psram/sdkconfig.defaults...
+NOTE: Kconfig parser version: 1
+NOTE: Kconfig defaults policy: use sdkconfig
+NOTE: Status: Finished successfully
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/include'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/src'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/include/apps_private'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/esp_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+built esp32s31/firmware/s31-psram.bin
+e9d41d0d9184326a1ab86da054f98b4aa916ba69e8a9958313867e1d3dcb640a  .tmp-vitest/projects/s31-psram/build/s31_psram.bin
+e9d41d0d9184326a1ab86da054f98b4aa916ba69e8a9958313867e1d3dcb640a  esp32s31/firmware/s31-psram.bin
+961c63ad6eacd77cf4887a90ecaf30f54cef245848a65b4daa092a39fa9c5f66  .tmp-vitest/projects/s31-psram/build/bootloader/bootloader.bin
+7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820  .tmp-vitest/projects/s31-psram/build/partition_table/partition-table.bin
+WARNING: DEPRECATED: 'esptool.py' is deprecated. Please use 'esptool' instead. The '.py' suffix will be removed in a future major release.
+merged esp32s31/firmware/s31-psram-merged.bin
+652c8a434c95997657740139452d7f6c084d54fd7d124af8a113fc3cae72e083  esp32s31/firmware/s31-psram-merged.bin
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1428: BT_NIMBLE_MESH_PROVISIONER: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:240: FATFS_PRINT_LLI: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/fatfs/Kconfig:245: FATFS_PRINT_FLOAT: 'default 0' is not a valid bool value (only 'y' and 'n' are allowed). Value is treated as 'n'.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:383: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bootloader/Kconfig.projbuild:423: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/common/Kconfig.in:136: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/bt/host/nimble/Kconfig.in:1023: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_hw_support/./lowpower/port/esp32p4/Kconfig.p4_rev3_mspi_workaround:6: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_mm/Kconfig:20: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+NOTE: /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/openthread/Kconfig:106: Deprecation notice: hex literal '0' without '0x' prefix detected. In the next major version, hex literals will be required to have a '0x' prefix.
+Loading defaults file /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/projects/s31-cam/sdkconfig.defaults...
+NOTE: Kconfig parser version: 1
+NOTE: Kconfig defaults policy: use sdkconfig
+NOTE: Status: Finished successfully
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/include'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/roaming_app/src'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/esp_wifi/wifi_apps/include/apps_private'
+  belongs to component esp_wifi but is being used by component
+  wpa_supplicant.  It is recommended to define the component dependency for
+  wpa_supplicant on the component esp_wifi, i.e.  'idf_component_register(...
+  PRIV_REQUIRES esp_wifi)' in the CMakeLists.txt of wpa_supplicant, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component esp_wifi.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+
+CMake Warning at /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:106 (message):
+  Private include directory
+  '/home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/components/wpa_supplicant/esp_supplicant/src'
+  belongs to component wpa_supplicant but is being used by component
+  esp_wifi.  It is recommended to define the component dependency for
+  esp_wifi on the component wpa_supplicant, i.e.  'idf_component_register(...
+  PRIV_REQUIRES wpa_supplicant)' in the CMakeLists.txt of esp_wifi, and
+  specify the included directory as idf_component_register(...
+  PRIV_INCLUDE_DIRS <dir relative to component>) in the CMakeLists.txt of
+  component wpa_supplicant.
+Call Stack (most recent call first):
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/tools/cmake/component_validation.cmake:130 (__component_validation_check_include_dirs)
+  /home/danish1075/Documents/simulator/wt-esp32-s31fix2/.tmp-vitest/esp-idf/CMakeLists.txt:356 (__component_validation_run_checks)
+
+

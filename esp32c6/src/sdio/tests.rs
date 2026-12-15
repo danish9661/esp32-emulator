@@ -387,3 +387,60 @@ fn a_chain_of_packets_and_pkt_len_across_its_wrap() {
     assert_eq!(Device::read(&mut s, SLC + slc::INT_RAW) & sint::RX_EOF, sint::RX_EOF);
     assert_eq!(s.stats.underflows, 0);
 }
+
+/// Host-bridge seam queue rc parity with the classic ClassicSlc: empty and
+/// over-cap packets refused, 64 queued, the 65th refused; nothing moves
+/// without a started link.
+#[test]
+fn bridge_push_queue_refuses_like_classic() {
+    let (mut s, mut ram) = (SdioSlave::new(), Ram::new());
+    assert!(!s.slave_host_push(&[]));
+    assert!(!s.slave_host_push(&vec![0u8; BRIDGE_MAX_FRAME + 1]));
+    for _ in 0..BRIDGE_QUEUE_CAP { assert!(s.slave_host_push(b"pkt")); }
+    assert!(!s.slave_host_push(b"overflow"));
+    s.bridge_step(&mut ram.mem());
+    assert_eq!(s.host_peek_len(), None);
+}
+
+/// Bridge packets cross both links whole: host->guest waits until owned
+/// capacity covers the packet (classic `slc_recv`), guest->host completes
+/// only at the EOF descriptor and consumes nothing before it (classic
+/// `slc_send` ownership hold).
+#[test]
+fn bridge_packets_cross_both_links_whole() {
+    let (mut s, mut ram) = (SdioSlave::new(), Ram::new());
+    assert!(s.slave_host_push(b"hello world!"));
+    let (d0, d1) = (BASE + 0x100, BASE + 0x110);
+    ram.desc(d0, 8, 0, false, BASE + 0x1000, 0);
+    Device::write(&mut s, SLC + slc::TX_LINK_ADDR, d0);
+    Device::write(&mut s, SLC + slc::TX_LINK, slc::LINK_START);
+    s.bridge_step(&mut ram.mem());
+    assert_eq!(ram.r32(d0) >> 31, 1, "8 < 12 bytes: still queued, buffer untouched");
+    ram.desc(d1, 8, 0, false, BASE + 0x1100, 0);
+    ram.w32(d0 + 8, d1);
+    s.bridge_step(&mut ram.mem());
+    assert_eq!(&ram.0[0x1000..0x1008], b"hello wo");
+    assert_eq!(&ram.0[0x1100..0x1104], b"rld!");
+    assert_eq!(ram.r32(d0), 8 | 8 << 14, "full, owner cleared, no EOF");
+    assert_eq!(ram.r32(d1), 8 | 4 << 14 | 1 << 30, "tail with EOF");
+    assert_eq!(Device::read(&mut s, SLC + slc::INT_RAW) & (sint::TX_DONE | sint::TX_SUC_EOF), sint::TX_DONE | sint::TX_SUC_EOF);
+    // guest->host: no EOF descriptor yet — nothing is consumed or delivered
+    Device::write(&mut s, SLC + slc::CONF0, slc::RX_AUTO_WRBACK);
+    ram.0[0x2000..0x2005].copy_from_slice(b"world");
+    ram.desc(BASE + 0x200, 8, 5, false, BASE + 0x2000, 0);
+    Device::write(&mut s, SLC + slc::RX_LINK_ADDR, BASE + 0x200);
+    Device::write(&mut s, SLC + slc::RX_LINK, slc::LINK_START);
+    s.bridge_step(&mut ram.mem());
+    assert_eq!(s.host_peek_len(), None, "the packet has no EOF yet");
+    assert_eq!(ram.r32(BASE + 0x200) >> 31, 1, "ownership held");
+    ram.0[0x2100..0x2102].copy_from_slice(b"!!");
+    ram.desc(BASE + 0x210, 8, 2, true, BASE + 0x2100, 0);
+    ram.w32(BASE + 0x200 + 8, BASE + 0x210);
+    s.bridge_step(&mut ram.mem());
+    assert_eq!(s.host_peek_len(), Some(7));
+    assert_eq!(s.take_host_packet().unwrap(), b"world!!");
+    assert_eq!(s.host_peek_len(), None);
+    assert_eq!(ram.r32(BASE + 0x200) >> 31, 0, "first descriptor written back");
+    assert_eq!(ram.r32(BASE + 0x210) >> 31, 0, "EOF descriptor written back");
+    assert_eq!(Device::read(&mut s, SLC + slc::INT_RAW) & (sint::RX_DONE | sint::RX_EOF), sint::RX_DONE | sint::RX_EOF);
+}

@@ -567,7 +567,7 @@ impl SocBus {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::C5.routes(&self.periph.gpio, &self.periph.io_mux));
         }
         if self.periph.sha.dma_pending { self.sha_dma_write(a); }
-        if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960ac { self.parlio_dma_write(a); }
+        if matches!(a >> 12, 0x60015 | 0x60080) || a == PERIPH_BASE + 0x960b4 { self.parlio_dma_write(a); }
         if a >> 12 == 0x60017 { self.sdio_slc_write(); }
         if old_drive != (self.periph.gpio.enable, self.periph.gpio.out) {
             self.deliver_gpio_output();
@@ -761,14 +761,18 @@ impl SocBus {
     }
 
     /// One received frame into the next RX descriptor, behind the control header this MAC puts in
-    /// front. The layout is the one `wDev_ProcessRxSucData` reads, which is not the public
-    /// `esp_wifi_rxctrl_t`: 84 fixed bytes (byte 0 the RSSI, byte 3 bits 4 and 5 the address
-    /// match, byte 8 the end state, bytes 12..15 the timestamp, bytes 33..34 bits 9:0 the length
-    /// of a channel-estimate dump), that dump, then 8 bytes with the frame length (14 bits, FCS
-    /// included) and the receive state, then the frame and its FCS. No channel estimate is
-    /// produced, so the header is 92 bytes. The library writes the channel into byte 21 itself.
+    /// front. The layout is the one the C5's `wDev_ProcessRxSucData` reads (Arduino-ESP32 3.3.10
+    /// libpp `0x408115ae`), which is not the public `esp_wifi_rxctrl_t` and not the C6's: 56 fixed
+    /// bytes (byte 0 the RSSI, byte 3 bits 4 and 5 the address match, bytes 12..15 the timestamp,
+    /// byte 43 bit 7 announcing a channel-estimate dump), then 8 bytes with the frame length
+    /// (14 bits, FCS included) and the receive state, then the frame and its FCS. The ROM's
+    /// `get_sublen_offset` (`0x4001654e`) returns 56 with no dump (its second, `+0x98`-bit-23 path
+    /// reads bytes 38..39; the guest leaves that bit clear), so the header is 64 bytes and the
+    /// length sits at byte 56 — the S31's layout (`esp32s31::bus`, same `get_sublen_offset` shape).
+    /// The C6-cloned 92-byte header put every frame 28 bytes late for this library: it parsed
+    /// zeros, discarded each beacon/probe response, and a scan always came back empty.
     fn wifi_rx_deliver(&mut self, frame: &[u8], now_us: u64) {
-        const RX_CTRL: usize = 92;
+        const RX_CTRL: usize = 64;
         let mac = &self.periph.wifi_mac;
         if mac.rx_next == 0 { self.periph.wifi_mac.link.drop_rx_unarmed(); return; }
         let desc = mac.addr(mac.rx_next);
@@ -782,8 +786,8 @@ impl SocBus {
         words[0] = (link.rx_meta(frame).1 as u8 as u32) | link.rx_match(frame);   // rssi (-40 dBm for the access point), 1 Mbps legacy; the address match (`StationLink::rx_match`)
         words[3] = now_us as u32;                                       // timestamp
         words[5] = 0xa6;                                                // noise floor -90 dBm
-        words[21] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 84: the frame's length with its FCS
-        words[22] = 0;                                                  // byte 88: receive state, 0 = good
+        words[14] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 56: the frame's length with its FCS
+        words[15] = 0;                                                  // byte 60: receive state, 0 = good
         let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         b.extend_from_slice(frame);
         b.extend_from_slice(&esp_soc::wifi::fcs(frame).to_le_bytes());
@@ -1007,9 +1011,11 @@ impl SocBus {
             }
             self.irq_dirty = true;
         }
-        // PCR PARL_CLK_TX_CONF (clock and TX reset) is applied here, never at the PCR write,
-        // so IDF start-up clock writes do not allocate an unused transmitter.
-        let clock = self.periph.pcr.read(0xac);
+        // PCR PARL_CLK_TX_CONF +0xb4 on the C5 (pcr_reg.h:1313; the C6's is +0xac — reading
+        // +0xac here read PARL_IO_CONF, whose bit 18 is 0, so the TX clock read 0 and no
+        // transfer completed). Applied here, never at the PCR write, so IDF start-up clock
+        // writes do not allocate an unused transmitter.
+        let clock = self.periph.pcr.read(0xb4);
         let Some(tx) = self.periph.optional.parlio.tx.as_mut() else { return };
         tx.set_clock(clock);
         tx.complete();
@@ -1205,7 +1211,11 @@ impl SocBus {
         // Dispatch already compares clocked sources before/after ticking, including
         // optional devices. Preserve write/board/DMA invalidations and refresh only
         // when a source can have moved; time still advances on every round.
-        self.irq_dirty |= esp_periph::Dispatch::tick(&mut self.periph, cycles as u64);
+        // Light sleep gates the HP/APB clocks in silicon while the LP clock
+        // keeps running: deliver only the RTC-slow delta (sleep.rs,
+        // mirroring C6). One predictable branch while awake; deep sleep
+        // keeps the full tick path unchanged.
+        self.irq_dirty |= if self.sleep_mode == crate::sleep::SLEEP_LIGHT { self.periph.tick_rtc_slow(cycles as u64); false } else { esp_periph::Dispatch::tick(&mut self.periph, cycles as u64) };
         // DIGI conversions queued by this tick move into SRAM in the same round (empty FIFO:
         // one length test), as on the C6.
         if self.periph.adc.digi_fifo_len() != 0 && self.periph.gdma.gdma.adc_in_armed() { self.adc_dma_step(); }
@@ -1367,7 +1377,7 @@ mod parlio_dma_tests {
         assert_eq!(c.int_raw & 0b11, 0b11, "IN_DONE|IN_SUC_EOF at EOF_NUM words");
         assert_eq!(c.eof_desc, desc, "EOF descriptor is the frame's descriptor");
         assert!(c.running, "circular ring keeps running");
-        let want = [0x800, 0x400 | (1 << 13), 0x800, 0x400 | (1 << 13)];
+        let want = [0x800, 0x400 | (1 << 12), 0x800, 0x400 | (1 << 12)]; // C5 type2: 4-bit channel [15:12]
         for (i, w) in want.iter().enumerate() {
             assert_eq!(bus.read32(buf + 4 * i as u32).unwrap(), *w, "frame word {i}");
         }
@@ -1380,8 +1390,9 @@ mod parlio_dma_tests {
         assert_eq!(size_of::<crate::parlio::Parlio>(), size_of::<usize>());
         assert_eq!(size_of::<Box<crate::periph::OptionalPeripherals>>(), size_of::<usize>());
         // IDF start-up may configure the PARLIO TX clock long before PARLIO is used.
-        bus.write32(0x6009_60ac, (1 << 18) | (1 << 16) | 74).unwrap();
-        bus.write32(0x6009_60ac, (1 << 18) | (1 << 19)).unwrap();
+        // PCR PARL_CLK_TX_CONF is +0xb4 on the C5 (pcr_reg.h:1313), SEL 2 = PLL_F240M.
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 74).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (1 << 19)).unwrap();
         for _ in 0..8 {
             bus.write32(0x6009_1008, 1).unwrap();
             bus.tick(64);
@@ -1391,7 +1402,8 @@ mod parlio_dma_tests {
             assert!(bus.periph.misc.active_optional.is_empty());
             assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0);
         }
-        bus.periph.write32(0x6001_5008, (1 << 19) | (1 << 2));
+        bus.periph.write32(0x6001_5010, (8 << 9) | (1 << 29)); // TX_DATA_CFG: 8 bits, width 2
+        bus.periph.write32(0x6001_5014, 1 << 31); // TX_START_CFG.TX_START
         assert!(bus.periph.optional.parlio.tx.is_some());
         assert!(bus.periph.optional.parlio.tx().running());
         assert_eq!(bus.periph.optional.parlio.clock(), None);
@@ -1424,7 +1436,7 @@ mod parlio_dma_tests {
         bus.board = Box::new(Board(frames.clone()));
         bus.write32(0x6009_0010, 1 << 12).unwrap();
         bus.write32(0x6009_1ae4, 48).unwrap();   // PARL_TX_DATA0 (gpio_sig_map.h:85), FUNC4_OUT_SEL_CFG +0xad4
-        bus.write32(0x6009_60ac, (1 << 18) | (1 << 16) | 74).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 74).unwrap();
         let desc = SRAM_LOW + 32;
         let data = SRAM_LOW + 64;
         bus.write32(desc, (1 << 31) | (1 << 30) | (24 << 12) | 24).unwrap();
@@ -1436,7 +1448,8 @@ mod parlio_dma_tests {
         bus.write32(0x6008_003c, u32::MAX).unwrap();
         assert_eq!(bus.periph.optional.parlio.tx().fifo.len(), 24);
         assert!(frames.lock().unwrap().is_empty());
-        bus.write32(0x6001_5008, (24 << 2) | (1 << 19) | (3 << 27)).unwrap();
+        bus.write32(0x6001_5010, ((24 * 8) << 9) | (1 << 29)).unwrap(); // TX_DATA_CFG: 192 bits, width 2
+        bus.write32(0x6001_5014, 1 << 31).unwrap(); // TX_START
         assert_eq!(*frames.lock().unwrap(), [(4, vec![false; 24])]);
     }
 
@@ -1553,9 +1566,9 @@ mod parlio_dma_tests {
     fn pcr_tx_reset_clears_an_allocated_transmitter() {
         let mut bus = SocBus::new(1024, [0; 6]);
         bus.periph.optional.parlio.tx().fifo.extend([1, 2, 3]);
-        bus.write32(0x6009_60ac, 1 << 18).unwrap();
+        bus.write32(0x6009_60b4, 1 << 18).unwrap();
         assert_eq!(bus.periph.optional.parlio.tx().fifo.len(), 3);
-        bus.write32(0x6009_60ac, (1 << 18) | (1 << 19)).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (1 << 19)).unwrap();
         assert!(bus.periph.optional.parlio.tx().fifo.is_empty());
     }
 
@@ -1578,26 +1591,76 @@ mod parlio_dma_tests {
         for i in 0..24 { bus.write8(data + i, 0b00_00_10_11).unwrap(); }
         let c = &mut bus.periph.gdma.gdma.out[0];
         c.running = true; c.desc = desc; c.peri_sel = 9; c.conf0 = auto; c.conf1 = 1 << 12;
-        bus.write32(0x6009_60ac, 0).unwrap();
-        assert_eq!(bus.read32(0x6001_5010).unwrap(), 1 << 31);
+        bus.write32(0x6009_60b4, 0).unwrap();
+        assert_eq!(bus.read32(0x6001_5024).unwrap(), 1 << 31); // ST.TX_READY after prefill
         assert_eq!(bus.periph.gdma.gdma.out[0].int_raw & 15, 11);
         assert!(!bus.periph.gdma.gdma.out[0].running);
         assert_eq!(bus.read32(desc).unwrap() >> 31, u32::from(auto == 0));
-        bus.write32(0x6001_5014, 4).unwrap();
-        bus.write32(0x6001_5008, (24 << 2) | (1 << 19) | (3 << 27)).unwrap();
+        bus.write32(0x6001_5028, 4).unwrap(); // INT_ENA.TX_EOF
+        bus.write32(0x6001_5010, ((24 * 8) << 9) | (1 << 29)).unwrap(); // TX_DATA_CFG: 192 bits, width 2
+        bus.write32(0x6001_5014, 1 << 31).unwrap(); // TX_START (clock still off: no completion yet)
         assert!(frames.lock().unwrap().is_empty());
-        bus.write32(0x6009_60ac, (1 << 18) | (1 << 16) | 74).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 74).unwrap();
         assert_eq!(*frames.lock().unwrap(), [(4, vec![false; 24]), (6, vec![false; 24]), (5, vec![true; 24])]);
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 1 << (crate::periph::src::PARLIO - 64));
         bus.periph.intmtx.map[crate::periph::src::PARLIO] = 19; // CLIC ID 19 (line 3 + 16)
         bus.periph.refresh_lines();
         assert_eq!(bus.periph.clic.input, 1u64 << 19, "PARLIO routed to CLIC ID 19 reaches input bit 19");
-        bus.write32(0x6001_5020, 4).unwrap();
+        bus.write32(0x6001_5034, 4).unwrap(); // INT_CLR.TX_EOF
         assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0);
         bus.periph.refresh_lines();
         assert_eq!(bus.periph.clic.input, 0);
         assert!(bus.periph.misc.active_optional.is_empty());
     }
+    }
+    /// The IDF driver's transmit sequence on the C5 (esp_driver_parlio
+    /// parlio_tx.c `parlio_tx_do_transaction`): clock reset pulse, FIFO reset,
+    /// DMA-EOF condition (SOC_PARLIO_TX_SUPPORT_EOF_FROM_DMA=1: EOF_GEN_SEL=1,
+    /// TX_BITLEN never programmed), GDMA start, poll TX_READY, TX_START, then
+    /// clock enable — completion lands on the clock-enable write. Before the
+    /// C5 register-map fix the guest's writes hit the C6-cloned offsets and
+    /// the unit hung in transmit after PARLIO_EN:0 (sweep-A2, pin 2c2f2aa2).
+    #[test]
+    fn guest_driver_sequence_dma_eof_transmit_completes() {
+        let mut bus = SocBus::new(1024, [0; 6]);
+        let frames = Frames::default();
+        bus.board = Box::new(Board(frames.clone()));
+        bus.write32(0x6009_0010, 1 << 12).unwrap();
+        bus.write32(0x6009_1ae4, 48).unwrap(); // PARL_TX_DATA0 (gpio_sig_map.h:85)
+        // PCR PARL_CLK_TX_CONF +0xb4: PLL_F240M (sel 2) / 60, enabled; reset pulse.
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 59).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 59 | (1 << 19)).unwrap();
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 59).unwrap();
+        let desc = SRAM_LOW + 32;
+        let data = SRAM_LOW + 64;
+        for (i, b) in [0xffu8, 0x00, 0xff, 0x00].iter().enumerate() { bus.write8(data + i as u32, *b).unwrap(); }
+        bus.write32(desc, (1 << 31) | (1 << 30) | (4 << 12) | 4).unwrap();
+        bus.write32(desc + 4, data).unwrap();
+        bus.write32(desc + 8, 0).unwrap();
+        let c = &mut bus.periph.gdma.gdma.out[0];
+        c.running = true; c.desc = desc; c.peri_sel = 9; c.conf1 = 1 << 12;
+        // FIFO soft-reset pulse (FIFO_CFG +0x1c bit 30), DMA-EOF (GENRL +0x18 bit 13),
+        // 8-bit bus (DATA_CFG +0x10 wid sel 3, bitlen untouched), EOF interrupt on.
+        bus.write32(0x6001_501c, 1 << 30).unwrap();
+        bus.write32(0x6001_501c, 0).unwrap();
+        bus.write32(0x6001_5018, 1 << 13).unwrap();
+        bus.write32(0x6001_5010, 3 << 29).unwrap();
+        bus.write32(0x6001_5028, 4).unwrap();
+        // Clock gated off (driver disables it around the FIFO reset), GDMA start
+        // stages the payload: TX_READY (ST +0x24) polls high.
+        bus.write32(0x6009_60b4, (2 << 16) | 59).unwrap();
+        assert_eq!(bus.read32(0x6001_5024).unwrap(), 1 << 31, "TX_READY after GDMA staging");
+        // TX_START with the clock still gated (parlio_ll_tx_start): no completion yet.
+        bus.write32(0x6001_5014, 1 << 31).unwrap();
+        assert!(frames.lock().unwrap().is_empty());
+        assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0);
+        // Clock enable (the driver's last step) completes the DMA-EOF transfer.
+        bus.write32(0x6009_60b4, (1 << 18) | (2 << 16) | 59).unwrap();
+        assert_eq!(*frames.lock().unwrap(), [(4, vec![false, false])]);
+        assert_eq!(bus.read32(0x6001_5030).unwrap() & 4, 4, "TX_EOF in INT_ST");
+        assert_ne!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0, "PARLIO source asserted");
+        bus.write32(0x6001_5034, 4).unwrap(); // INT_CLR.TX_EOF
+        assert_eq!(bus.periph.source_status()[2] & (1 << (crate::periph::src::PARLIO - 64)), 0);
     }
     #[test]
     fn parlio_bad_descriptor_never_publishes_data() {
