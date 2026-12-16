@@ -280,7 +280,13 @@ impl SocBus {
             bytes.extend_from_slice(&d.buf);
             bytes.resize(bytes.len() + aligned - dump_len, 0);
         }
-        bytes.extend_from_slice(&((frame.len() + 4) as u32).to_le_bytes());
+        // With a dump the sig_len word also carries the length duplicated in bits 23:12:
+        // the classic library's `wdev_csi_hw_bug_check` (IDF v5.5.4 `lib/esp32/libpp.a`
+        // `wdev.o`) accepts the frame only when sigword bits 23:12 or 11:0 match the
+        // length, and otherwise logs "unknown csi bug!" and discards it.
+        let sig_len = (frame.len() + 4) as u32;
+        let sigword = if dump_len > 0 { sig_len | sig_len << 12 } else { sig_len };
+        bytes.extend_from_slice(&sigword.to_le_bytes());
         bytes.extend_from_slice(frame);
         bytes.extend_from_slice(&wifi::fcs(frame).to_le_bytes());
         self.dram[range].copy_from_slice(&bytes);
