@@ -61,9 +61,9 @@ N/A not on this silicon
 | PSRAM | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
 | Sleep (light/deep, timer wake) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | LP / ULP core | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | N/A |
-| Speed @1× throttle (realtime achieved) | 12.0 (1.00×) | 14.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 4.9 (1.00×) | 521 (1.00×) | 373 (0.56×) | 1838 (0.97×) | 787 (1.00×) |
-| Speed @2× throttle (realtime achieved) | 8.0 (2.01×) | 9.5 (2.01×) | 669 (2.00×) | 661 (2.00×) | 721 (2.00×) | 8.0 (2.01×) | 1319 (2.00×) | 481 (0.75×) | 1120 (1.55×) | 970 (2.00×) |
-| Speed uncapped (flat-out capability) | 14.5 (22.99×) | 12.7 (7.55×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 5.3 (7.66×) | 960 (3.98×) | 481 (0.75×) | 2062 (2.85×) | 1044 (10.36×) |
+| Speed @1× throttle (realtime achieved) | 12.0 (1.00×) | 14.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 4.9 (1.00×) | 521 (1.00×) | 696 (1.00×) | 1517 (1.00×) | 787 (1.00×) |
+| Speed @2× throttle (realtime achieved) | 8.0 (2.01×) | 9.5 (2.01×) | 669 (2.00×) | 661 (2.00×) | 721 (2.00×) | 8.0 (2.01×) | 1319 (2.00×) | 696 (1.08×) | 2257 (2.00×) | 970 (2.00×) |
+| Speed uncapped (flat-out capability) | 14.5 (22.99×) | 12.7 (7.55×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 5.3 (7.66×) | 960 (3.98×) | 719 (1.12×) | 2912 (4.01×) | 1044 (10.36×) |
 | Busy MIPS @1× (delivered, busy workload) | 13.8 (1.00×) | 20.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 11.1 (1.00×) | 521 (1.00×) | 4304 (0.98×) | 1838 (0.97×) | 787 (1.00×) |
 | Busy MIPS uncapped (host peak) | 26.1 (33.67×) | 41.5 (58.82×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 15.7 (21.10×) | 960 (3.98×) | 5362 (8.29×) | 2062 (2.85×) | 1044 (10.36×) |
 
@@ -98,10 +98,12 @@ Speed rows (added 2026-12-16): @1× = achieved realtime rate under native
 multiplier landed 2026-12-16: fast chips steady-state 1.999–2.009× =
 ≥99.95% of request, identity at 1.0 preserved; S31/P4 hello achieved@2×
 = 2.00× on final tree (rtspeed ABBA: P4 hello uncapped 26.6×, S31 hello
-12.7×); heavy post-fix achieved@2×: P4 scintilla 1.55×, S31 mosaico
-0.69× still throughput-bound (x86_64 JIT backend + inline plain-mem
-path landed 2026-12-16, net +3.4% mosaico / −3.5% wifi — region-entry
-overhead is the next lever, `perf-s31-inline` evidence);
+12.7×); heavy achieved@2× after region-entry real-time batching (2026-12-16):
+P4 scintilla 2.00× (1.9967), S31 mosaico 1.08× still throughput-bound
+(uncapped 1.12×); x86_64 JIT backend + inline plain-mem path landed
+the same day (+3.4% mosaico / −3.5% wifi, `perf-s31-inline` evidence),
+and the 30 s native real-time basis is now S31 0.9977× / P4 0.9993×
+(`perf-region-entry` evidence);
 browser measured on repin-29 pin 3dd85acb (fixed hello firmwares, 2 reps,
 ≥10 s windows, load1 3.0–4.1): S31 0.99× @1× / 1.27× @2× (PASS ≥1.0×),
 P4 1.00× @1× / 1.22× @2× (PASS) — after the S31 block-JIT gate fix
@@ -117,12 +119,13 @@ heaviest committed workload; `docs/evidence/perf-heavy-2026-12-16/`):
 ESP32 eth 22.99×, S3/C3/C6/C61 Wi-Fi stations, CAM direct DVP batch
 7.66× (board VSYNC pump blocks deep idle-skip — eth fixture under cam
 board 7.97× vs 22.99× bare, so CAM is measured, not derived), C5/H2
-Thread leaders, S31 Mosaico demo post-fix 0.75× uncapped / 0.56×
-realtime / 0.75× achieved@2× (pre-fix 0.30×/0.28×; S31 wifi fixture
-post-fix 9.4× uncapped / 0.98× realtime), P4 scintilla post-fix 2.85×
-uncapped / 2.85× achieved@2× / 0.97× realtime (pre-fix 0.56×/0.50×;
-`perf-p4s31-heavy` evidence — x86_64 JIT backend since landed is
-net-neutral on mosaico, cells stand).
+Thread leaders, S31 Mosaico demo 1.12× uncapped / 1.00× realtime /
+1.08× achieved@2× (pre-region-entry 0.75×/0.56×/0.75×; S31 wifi
+fixture 9.4× uncapped / 0.98× realtime), P4 scintilla 4.01× uncapped /
+1.00× realtime / 2.00× achieved@2× (pre-region-entry 2.85×/0.97×/1.55×;
+`perf-region-entry-2026-12-16` evidence supersedes the older S31/P4
+heavy cells; realtime batching capped per pacing check, headless keeps
+its origin).
 Hello basis medians in
 `docs/evidence/perf-throttle-2026-12-16/` and
 `docs/evidence/perf-p4-speed-2026-12-16/`. Loaded
@@ -134,7 +137,7 @@ dominated workloads (ESP32 eth, CAM) read low because the guest mostly
 waits (idle-skip), not because the engine is slow — their emu-rates
 stay high. @2× S31/P4 MIPS is saturation-scaled from measured uncapped
 (achieved≈uncapped when throughput-bound). Displayed @1× ratios
-rounded to 2dp (raw medians in evidence). Busy-MIPS rows use each
+rounded to 2dp (raw medians in evidence; S31 0.9977, P4 0.9993). Busy-MIPS rows use each
 chip's busiest measured workload: ESP32/S3/CAM = hello boot+run
 (10 s window, measured 2026-12-16; 2 s boot-window peaks: ESP32
 53.2, S3 57.4, CAM 36.0 MIPS);
