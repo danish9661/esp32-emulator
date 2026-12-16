@@ -102,12 +102,13 @@ multiplier landed 2026-12-16: fast chips steady-state 1.999–2.009× =
 0.69× still throughput-bound (x86_64 JIT backend + inline plain-mem
 path landed 2026-12-16, net +3.4% mosaico / −3.5% wifi — region-entry
 overhead is the next lever, `perf-s31-inline` evidence);
-browser measured post-cap-fix: classic 1.33–1.39×, S31 0.44×, P4 0.39×
-— wasm-throughput-bound, FE pump activation was already wired; the
-S31 block-JIT gate (`!privileged`) was the engine-side break, fixed to
-`!translating(Load)` (`65bbeebe`, census: 3399 regions on mosaico,
-insns bit-identical) but browser hello rates remain slice/idle-bound —
-`perf-throttle`/`perf-speed2x`/`perf-wasmjit` evidence);
+browser measured on repin-29 pin 3dd85acb (fixed hello firmwares, 2 reps,
+≥10 s windows, load1 3.0–4.1): S31 0.99× @1× / 1.27× @2× (PASS ≥1.0×),
+P4 1.00× @1× / 1.22× @2× (PASS) — after the S31 block-JIT gate fix
+(`!privileged` → `!translating(Load)`, `65bbeebe`: S31 never entered the
+block JIT in any build before) and the tick/CLIC/chunk512 fixes in the
+same pin; classic post-cap-fix 1.33–1.39× @2× (pre-repin pin bb8199dd);
+`perf-browser-speed`/`perf-wasmjit` evidence);
 uncapped = flat-out emu-rate with no pacing (headroom ceiling that
 decides whether 2× is possible at all; browser 2× was previously
 cap-bound by a flat 4M-cycle tick budget, fixed to scale with speed, FE

@@ -1,0 +1,17 @@
+
+Running 3 tests using 1 worker
+
+BROWSERSPEED_CELL s31 pinned=3dd85acb loadavg=4.11 6.37 7.90
+BROWSERSPEED_SERVED s31 {"wasm":"3dd85acb1ae5145d77abeb0e4d129276227fa7910db34220a0a9149fd3fe0b6f","fw":"a3f5eddf095002bf9d07b12aeaa7789ba76c736d08a73283763a9214c49ff70a"}
+BROWSERSPEED_RESULT s31 @1x reps=[0.9928764924250025,0.9952314722829326] median=0.9940539823539676 loadavg=3.85 6.05 7.73
+BROWSERSPEED_RESULT s31 @2x reps=[1.2732981162164856,1.2638] median=1.2685490581082428 loadavg=3.51 5.80 7.61
+BROWSERSPEED_VERDICT s31 achieved@2x=1.2685490581082428 bar>=1.0: PASS loadAtStart=3.88 6.21 7.82 rssKb=1725976
+  ✓  1 [chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate s31 @1x/@2x (x2 reps, >=10s windows) (1.0m)
+BROWSERSPEED_CELL p4 pinned=3dd85acb loadavg=3.47 5.75 7.58
+BROWSERSPEED_SERVED p4 {"wasm":"3dd85acb1ae5145d77abeb0e4d129276227fa7910db34220a0a9149fd3fe0b6f","fw":"bf0c7d207301e86a3c5c8edacdeba20538910839f4ac2ed728fba5dbf94da7d1"}
+BROWSERSPEED_RESULT p4 @1x reps=[0.9919129392971247,1.0001] median=0.9960064696485623 loadavg=3.09 5.39 7.39
+BROWSERSPEED_RESULT p4 @2x reps=[1.2212221222122213,1.2198780121987802] median=1.2205500672055007 loadavg=3.33 5.27 7.30
+BROWSERSPEED_VERDICT p4 achieved@2x=1.2205500672055007 bar>=1.0: PASS loadAtStart=3.00 5.53 7.48 rssKb=1619080
+  ✓  2 [chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate p4 @1x/@2x (x2 reps, >=10s windows) (1.0m)
+BROWSERSPEED_CELL esp32 pinned=3dd85acb loadavg=3.33 5.27 7.30
+BROWSERSPEED_SERVED esp32 {"wasm":"3dd85acb1ae5145d77abeb0e4d129276227fa7910db34220a0a9149fd3fe0b6f","fw":null}
