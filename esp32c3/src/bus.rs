@@ -608,13 +608,13 @@ impl SocBus {
         // Neither a head nor a pending base: no receive ring yet, counted apart from lost frames (#276).
         if self.periph.wifi.rx_next == 0 { self.periph.wifi.link.drop_rx_unarmed(); return; }
         let Some((desc, dw0, buf, next)) = armed else { self.periph.wifi.link.drop_rx(); return; };
-        // CSI: when the guest enabled it (MAC +0x9c bit 11, `hal_mac_set_csi` on the C3),
+        // CSI: when the guest enabled it (MAC +0x9c bit 23, `hal_mac_set_csi` on the C3 (`lui 0x800`)),
         // the channel-estimate dump sits between the 44 fixed control words and the sig_len
         // word — `wDev_ProcessRxSucData` reads the dump length from word 7 bits 17:8
         // (`wdev_csi_len_align`, the C3 libpp identical to the S3's) and the frame at
         // 48 + aligned length. The record's RSSI and noise floor replace the header's, and
         // the frame reports HT (sig_mode 1), as esp-emulator reports CSI frames.
-        let csi = if self.periph.wifi.csi_enabled(1 << 11) {
+        let csi = if self.periph.wifi.csi_enabled(1 << 23) {
             let room = ((dw0 & 0xfff) as usize).saturating_sub(total) & !3;
             self.periph.wifi.link.take_csi(room.min(0x3ff))
         } else { None };

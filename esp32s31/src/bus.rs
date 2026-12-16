@@ -844,7 +844,7 @@ impl S31Bus {
     /// the length's eighth bit (128) — capped at 128 bytes. That encoding is the one both
     /// readings of the family's `get_sublen_offset` agree on for locating the frame, so a
     /// guest library that instead wants the bytes 38..39 form still finds its frame; it
-    /// simply never sees a callback. The enable bit is MAC +0x98 bit 11, the C6-family
+    /// simply never sees a callback. The enable bit is MAC +0x98 bit 23, the C6-family
     /// encoding this cloned MAC model keeps; the S31's IDF 6.x library is not on disk in
     /// this workspace, so the bit and the callback are unverified here (see
     /// docs/evidence/wifi-csi-fixture/README.md).

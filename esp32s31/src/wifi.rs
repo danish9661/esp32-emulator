@@ -130,11 +130,11 @@ impl WifiMac {
         (off <= TXQ0 && (TXQ0 - off).is_multiple_of(TXQ_STRIDE) && (TXQ0 - off) / TXQ_STRIDE < TXQ_COUNT).then(|| ((TXQ0 - off) / TXQ_STRIDE) as u8)
     }
     /// Whether the guest enabled CSI acquisition: `hal_mac_set_csi` (and
-    /// `hal_mac_set_csi_filter`'s first field) set or clear bit 11 of MAC +0x98 (IDF v5.5.4
-    /// `libpp.a` `hal_mac.o`/`hal_mac_ctl.o`, address 0x600a4098). The bus's RX delivery
+    /// `hal_mac_set_csi_filter`'s first field) set or clear bit 23 of MAC +0x98 (IDF v5.5.4
+    /// `libpp.a` `hal_mac.o`/`hal_mac_ctl.o`, address 0x600a4098; `lui 0x800`). The bus's RX delivery
     /// reads it to place a channel-estimate dump behind the frame for the guest library's
     /// `wdev_csi_rx_process`.
-    pub fn csi_enabled(&self) -> bool { self.ram.read(0x98) & 0x800 != 0 }
+    pub fn csi_enabled(&self) -> bool { self.ram.read(0x98) & (1 << 23) != 0 }
     /// The hardware sent the frame in `queue`.
     pub fn tx_done(&mut self, queue: u8) {
         self.txq_complete |= 1 << queue; self.events |= EVENT_TX_DONE;

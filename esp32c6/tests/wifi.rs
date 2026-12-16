@@ -107,7 +107,7 @@ fn a_beacon_fills_the_next_rx_descriptor() {
     assert!(m.bus.periph.wifi_mac.link.rx_dropped() > 0);
 }
 
-/// With CSI enabled the way `hal_mac_set_csi(true)` does it (MAC +0x98 bit 11), a received
+/// With CSI enabled the way `hal_mac_set_csi(true)` does it (MAC +0x98 bit 23), a received
 /// frame carries the synthetic channel-estimate dump behind the 84-byte control header: the
 /// length in bytes 33..34, the dump, then the length word and the frame where
 /// `get_sublen_offset` puts them, and the header's RSSI and noise floor are the record's.
@@ -122,7 +122,7 @@ fn a_frame_with_csi_on_carries_the_dump_where_the_library_looks() {
     }
     m.bus.write32(MAC + 0x084, d0).unwrap();
     let mac98 = m.bus.read32(MAC + 0x98).unwrap();
-    m.bus.write32(MAC + 0x98, mac98 | 0x800).unwrap();   // hal_mac_set_csi(true)
+    m.bus.write32(MAC + 0x98, mac98 | (1 << 23)).unwrap();   // hal_mac_set_csi(true)
     run_ms(&mut m, 101);
     assert_eq!((m.bus.read8(b0 + 33).unwrap() as u32) | (m.bus.read8(b0 + 34).unwrap() as u32) << 8, 128, "bytes 33..34: the synthetic dump's length");
     assert_eq!(m.bus.read8(b0).unwrap(), (-30i8) as u8, "the synthetic channel's RSSI");

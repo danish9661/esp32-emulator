@@ -78,12 +78,13 @@ impl WifiMac {
     pub fn irq(&self) -> bool { self.events != 0 || self.pwr_events != 0 }
     /// Whether the guest enabled CSI acquisition (`esp_wifi_set_csi(true)` /
     /// `esp_wifi_set_csi_config` with its enable field): the closed library's
-    /// `hal_mac_set_csi` sets one bit of MAC +0x9c — bit 23 on the S3 (IDF v5.5.4
-    /// `lib/esp32s3/libpp.a` `hal_mac.o`), bit 11 on the C3 (`lib/esp32c3/libpp.a`) — and
-    /// `hal_mac_set_csi_filter` writes the same bit from the config's first field on chips
-    /// that have it. The chip's RX delivery reads it through here to know whether to place
-    /// a channel-estimate dump behind the frame; the guest library then finds the dump by
-    /// the length field in the RX control header (`wdev_csi_len_align`, word at +28).
+    /// `hal_mac_set_csi` sets bit 23 of MAC +0x9c on both chips here (the S3's `1 << 23`
+    /// by `slli`, the C3's by `lui 0x800` — IDF v5.5.4 `lib/esp32s3/libpp.a` and
+    /// `lib/esp32c3/libpp.a` `hal_mac.o`), and `hal_mac_set_csi_filter` writes the same
+    /// bit from the config's first field on chips that have it. The chip's RX delivery
+    /// reads it through here to know whether to place a channel-estimate dump behind the
+    /// frame; the guest library then finds the dump by the length field in the RX
+    /// control header (`wdev_csi_len_align`, word at +28).
     pub fn csi_enabled(&self, bit: u32) -> bool { self.ram.read(0x9c) & bit != 0 }
     /// The next `WDEV_RND_REG` word: xorshift64, the S3 Wdev model's sequence.
     fn next_random(&mut self) -> u32 {
@@ -268,19 +269,19 @@ mod tests {
         assert_ne!(mac.read(0x35, 0x07c), first, "reads do not repeat the first word");
     }
 
-    /// The CSI enable bit `hal_mac_set_csi` writes into MAC +0x9c: the S3's bit 23 and the
-    /// C3's bit 11 are different bits of the same register in this shared model, and neither
-    /// leaks into the other's read.
+    /// The CSI enable bit `hal_mac_set_csi` writes into MAC +0x9c: bit 23 on both the S3
+    /// and the C3 (the C3's `lui 0x800` is 0x800 << 12). Neighbouring bits read clear, so a
+    /// shifted mask cannot silently arm CSI.
     #[test]
     fn csi_enable_bit_is_the_hal_mac_set_csi_bit() {
         let mut mac = WifiMac::new(240_000_000);
-        assert!(!mac.csi_enabled(1 << 23) && !mac.csi_enabled(1 << 11));
+        assert!(!mac.csi_enabled(1 << 23));
         mac.write(0x33, 0x9c, 1 << 23);
-        assert!(mac.csi_enabled(1 << 23), "the S3 bit set by hal_mac_set_csi(true)");
-        assert!(!mac.csi_enabled(1 << 11));
-        mac.write(0x33, 0x9c, (1 << 23) | (1 << 11));
-        assert!(mac.csi_enabled(1 << 23) && mac.csi_enabled(1 << 11));
+        assert!(mac.csi_enabled(1 << 23), "the bit set by hal_mac_set_csi(true)");
+        assert!(!mac.csi_enabled(1 << 11), "bit 11 is a different register bit, not the enable");
+        mac.write(0x33, 0x9c, 0x800);
+        assert!(!mac.csi_enabled(1 << 23), "lui 0x800 is bit 23, so the raw 0x800 word is not the enable");
         mac.write(0x33, 0x9c, 0);
-        assert!(!mac.csi_enabled(1 << 23) && !mac.csi_enabled(1 << 11), "hal_mac_set_csi(false) clears it");
+        assert!(!mac.csi_enabled(1 << 23), "hal_mac_set_csi(false) clears it");
     }
 }
