@@ -4,6 +4,7 @@
 
 #[cfg(test)]
 mod tests;
+pub mod csi;
 mod mac;
 pub mod radius;
 pub mod sae;
@@ -1166,6 +1167,12 @@ pub struct StationLink {
     /// the last emulated time any link entry point saw: host injections (a RADIUS packet
     /// or PMK arriving between run slices) are stamped from it
     clock_us: u64,
+    /// where a received frame's channel-estimate dump comes from when the guest enabled CSI
+    /// (`take_csi`): the synthetic flat channel until `--csi-replay` loads a recording. It
+    /// survives a guest reboot beside the tap and the RADIUS client (`surviving_reboot`), so
+    /// a recording keeps its place across a restart; `attach` (a new access point) resets it
+    /// to the synthetic channel, and the CLI loads the recording after attaching.
+    csi: csi::CsiSource,
     /// an access point or a virtual station is attached (`on_air`): kept as one flag because
     /// the chips test it every scheduling round, WiFi in use or not
     air: bool,
@@ -1256,7 +1263,7 @@ impl StationLink {
         let mut sta_nat = self.sta_nat;
         if let Some(nat) = sta_nat.as_mut() { nat.abort_all(); nat.clear_peer(); }
         StationLink { aps: self.aps, net, relay: self.relay, tap: self.tap, sta, sta_nat, air: self.air, netted: self.netted,
-                      radius_enabled: self.radius_enabled, radius_client: self.radius_client, ..Default::default() }
+                      radius_enabled: self.radius_enabled, radius_client: self.radius_client, csi: self.csi, ..Default::default() }
     }
 
     /// Record every Ethernet frame the station sends and receives into `tap`.
@@ -1360,6 +1367,17 @@ impl StationLink {
         }
         self.aps.first().map_or((1, -40), |a| a.rx_meta(frame))
     }
+    /// Load a CSI recording (`--csi-replay`): frames the guest takes with CSI on receive its
+    /// records in order, restarting at the end when `loop_` (`--csi-replay-loop`).
+    pub fn set_csi_replay(&mut self, records: Vec<csi::CsiRecord>, loop_: bool) {
+        self.csi = csi::CsiSource::Replay { records, next: 0, loop_ };
+    }
+    /// Whether a CSI recording is loaded, beside the synthetic flat channel.
+    pub fn csi_is_replay(&self) -> bool { self.csi.is_replay() }
+    /// The channel-estimate dump for a frame the guest enabled CSI on, when one fits beside
+    /// it in `max_len` dump bytes (the chip's RX delivery passes the room its descriptor
+    /// leaves). `None` asks for no dump: the frame goes in exactly as it would with CSI off.
+    pub fn take_csi(&mut self, max_len: usize) -> Option<csi::CsiDump> { self.csi.take(max_len) }
     pub fn net(&self) -> Option<&crate::net::VirtualNet> { self.net.as_ref() }
     pub fn net_mut(&mut self) -> Option<&mut crate::net::VirtualNet> { self.net.as_mut() }
     pub fn relay(&self) -> bool { self.relay }
