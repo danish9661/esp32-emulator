@@ -98,6 +98,48 @@ impl Default for FastCacheLine {
     fn default() -> Self { Self { tag: u32::MAX, dirty: 0, valid: 0 } }
 }
 
+/// Number of plain-memory ranges [`InlineMem`] publishes. Fixed so generated code can
+/// size its checks; publishers order ranges hottest-first.
+pub const INLINE_RANGES: usize = 4;
+
+/// One plain-memory range generated code may access inline: guest `[lo, lo+span)` is
+/// host memory at `base` (host pointers stay valid and unmoved while a dispatch that
+/// took this snapshot runs). `span_r`/`span_w` are the readable/writable spans in bytes
+/// (0 = not that direction: an access at any offset then fails the unsigned check).
+/// `ver` is where a store moves code versions: the word for the range's page 0 when
+/// `ver_per_page`, else the single word every store bumps; null skips the bump (a
+/// read-only or unversioned range). Version pages are 256 bytes ([`VPAGE_SHIFT`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InlineRange {
+    pub lo: u32,
+    pub span_r: u32,
+    pub span_w: u32,
+    pub ver_per_page: u32,
+    pub base: *mut u8,
+    pub ver: *mut u32,
+}
+impl InlineRange {
+    pub const EMPTY: InlineRange = InlineRange { lo: 0, span_r: 0, span_w: 0, ver_per_page: 0, base: std::ptr::null_mut(), ver: std::ptr::null_mut() };
+}
+
+/// A dispatch's plain-memory snapshot for generated code (see [`Bus::inline_mem`]).
+/// `loads_ok`/`stores_ok` are the snapshot-time conditions (e.g. no deferral for these
+/// ranges, no reservation a store must break, no deferred device refresh a store must
+/// trigger); the helpers clear the per-dispatch gate copy on any access that makes the
+/// snapshot stale.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InlineMem {
+    pub ranges: [InlineRange; INLINE_RANGES],
+    pub loads_ok: u8,
+    pub stores_ok: u8,
+    pub _pad: [u8; 6],
+}
+impl InlineMem {
+    pub const EMPTY: InlineMem = InlineMem { ranges: [InlineRange::EMPTY; INLINE_RANGES], loads_ok: 0, stores_ok: 0, _pad: [0; 6] };
+}
+
 pub trait Bus {
     fn read8(&mut self, addr: u32) -> Result<u8, Fault>;
     fn read16(&mut self, addr: u32) -> Result<u16, Fault>;
@@ -173,6 +215,23 @@ pub trait Bus {
     fn deferred(&self) -> bool { false }
     /// Direct memory access for generated code, if the bus has a `TlbEntry` table.
     fn fast_mem(&mut self) -> Option<FastMem> { None }
+    /// Plain-memory ranges compiled code may access inline (no helper call), if the bus
+    /// publishes any (`HAS_INLINE_MEM`). The snapshot is taken per dispatch; generated code
+    /// re-checks the gate the helpers clear on any access that `inline_access_ok` rejects,
+    /// so a snapshot is only used while nothing has changed its premises (device gates,
+    /// MMU mappings, reservations, deferred-progress state). A published range must be
+    /// host-contiguous, never resized or moved while a dispatch can hold it, and an inline
+    /// access to it must have exactly the effects of the bus's own access minus the ones
+    /// the snapshot's `loads_ok`/`stores_ok` conditions already discharged (no device
+    /// sees it, it faults nowhere inside the range at the access's natural alignment,
+    /// and a store moves the range's code versions as the bus's store does).
+    fn inline_mem(&mut self) -> InlineMem { let _ = self; InlineMem::EMPTY }
+    /// Whether the access just made through the ordinary accessors leaves an inline
+    /// snapshot valid (default: no, the next inline access falls back to a helper).
+    fn inline_access_ok(&self, _addr: u32, _write: bool) -> bool { false }
+    /// Whether this bus type ever publishes `inline_mem` ranges; compiled code for other
+    /// buses omits the inline checks entirely. Must agree with `inline_mem`.
+    const HAS_INLINE_MEM: bool = false;
     /// Copy guest memory at `addr` into `out` in one piece when the whole range is plain
     /// memory with no device behind it. `false` changes nothing and means the caller must use
     /// the per-access reads, which also report where a fault is. A fast path for vector loads.
@@ -209,6 +268,15 @@ impl FlatRam {
 }
 
 impl Bus for FlatRam {
+    const HAS_INLINE_MEM: bool = true;
+    fn inline_mem(&mut self) -> InlineMem {
+        let mut m = InlineMem::EMPTY;
+        m.ranges[0] = InlineRange { lo: self.base, span_r: self.mem.len() as u32, span_w: self.mem.len() as u32, ver_per_page: 0,
+            base: self.mem.as_mut_ptr(), ver: &mut self.ver };
+        m.loads_ok = 1; m.stores_ok = 1;
+        m
+    }
+    fn inline_access_ok(&self, addr: u32, _write: bool) -> bool { self.off(addr, 1).is_ok() }
     fn note_code_page(&mut self, _vidx: u32) {} // All writes already update versions, or this bus has no decode cache.
     fn read8(&mut self, a: u32) -> Result<u8, Fault> { let o = self.off(a, 1)?; Ok(self.mem[o]) }
     fn read16(&mut self, a: u32) -> Result<u16, Fault> { let o = self.off(a, 2)?; Ok(u16::from_le_bytes([self.mem[o], self.mem[o + 1]])) }

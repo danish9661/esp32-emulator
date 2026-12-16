@@ -74,11 +74,16 @@ pub struct Cache {
     icache: u32, dcache: u32, bypass: u32, atomic: u32,
     clock: u32, sync: [u32; 4], fail_check: u32, trace: u32, error_raw: u32, error_ena: u32, freeze: u32, pub maintenance_operations: u64,
     flash_mmu: Mmu, psram_mmu: Mmu, flash: Vec<u8>, psram: Vec<u8>,
+    /// Cached longest contiguous PSRAM MMU run for inline snapshots, recomputed only
+    /// when an MMU write, LP control or PSRAM resize dirties it (a dispatch snapshot
+    /// must not rescan 1024 entries).
+    psram_run: Option<(u32, usize, usize)>,
+    psram_run_dirty: bool,
 }
 impl Default for Cache {
     fn default() -> Self { Self { icache: 0, dcache: 0, bypass: 0, atomic: 1,
         clock: 0x15249, sync: [16, 31, 0, 0], fail_check: 0, trace: 0, error_raw: 0, error_ena: 0, freeze: 0, maintenance_operations: 1,
-        flash_mmu: Mmu::default(), psram_mmu: Mmu::default(), flash: Vec::new(), psram: Vec::new() } }
+        flash_mmu: Mmu::default(), psram_mmu: Mmu::default(), flash: Vec::new(), psram: Vec::new(), psram_run: None, psram_run_dirty: true } }
 }
 impl Cache {
     // Fixed v6.1 HP_SYS_CLKRST_CACHE_CTRL0. The functional memory path is
@@ -152,6 +157,9 @@ impl Cache {
     }
     pub(crate) fn flash_bytes_mut(&mut self) -> &mut [u8] { &mut self.flash }
     pub(crate) fn psram_bytes_mut(&mut self) -> &mut [u8] { &mut self.psram }
+    /// Host pointer to the PSRAM backing (for a dispatch's inline snapshot; the
+    /// backing is replaced only at host setup, between dispatches).
+    pub(crate) fn psram_ptr(&self) -> *const u8 { self.psram.as_ptr() }
     /// A DMA master's view of the external-memory window: the AXI request goes through the same
     /// MMU entries as the cache (IDF dma2d/PPA drivers pass cache virtual addresses as buffers),
     /// but not through the L1 cache, so the cache clock/freeze state does not apply. This model
@@ -197,7 +205,7 @@ impl Cache {
     pub fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> {
         if bytes > 64 * 1024 * 1024 { return Err("S31 development PSRAM input exceeds 64 MiB".into()); }
         let mut data = Vec::new(); data.try_reserve_exact(bytes).map_err(|e| e.to_string())?;
-        data.resize(bytes, 0); self.psram = data; Ok(())
+        data.resize(bytes, 0); self.psram = data; self.psram_run_dirty = true; Ok(())
     }
     pub fn is_memory(address: u32) -> bool { (FLASH_VADDR..0x5400_0000).contains(&address) }
     pub fn is_mmio(address: u32) -> bool {
@@ -236,8 +244,8 @@ impl Cache {
         Err(Fault::Unmapped)
     }
     pub fn write_register(&mut self, address: u32, value: u32) -> Result<(), Fault> {
-        if address == MMU_LP_CTRL { return self.flash_mmu.lp_write(value); }
-        if address == MMU_LP_CTRL + 4 { return self.psram_mmu.lp_write(value); }
+        if address == MMU_LP_CTRL { self.psram_run_dirty = true; return self.flash_mmu.lp_write(value); }
+        if address == MMU_LP_CTRL + 4 { self.psram_run_dirty = true; return self.psram_mmu.lp_write(value); }
         match address.checked_sub(CACHE_BASE) {
             Some(0) => { self.icache = value & 0xff0f; return Ok(()); }
             Some(4) => { self.dcache = value & 0xff1f; return Ok(()); }
@@ -262,8 +270,8 @@ impl Cache {
             Some(0x16c) => { self.fail_check = value & 0x13; return Ok(()); }
             _ => {}
         }
-        if (FLASH_MMU..FLASH_MMU + 0x1000).contains(&address) { return self.flash_mmu.write(address - FLASH_MMU, value, false); }
-        if (PSRAM_MMU..PSRAM_MMU + 0x1000).contains(&address) { return self.psram_mmu.write(address - PSRAM_MMU, value, true); }
+        if (FLASH_MMU..FLASH_MMU + 0x1000).contains(&address) { self.psram_run_dirty = true; return self.flash_mmu.write(address - FLASH_MMU, value, false); }
+        if (PSRAM_MMU..PSRAM_MMU + 0x1000).contains(&address) { self.psram_run_dirty = true; return self.psram_mmu.write(address - PSRAM_MMU, value, true); }
         Err(Fault::Unmapped)
     }
     fn physical(&self, address: u32, fetch: bool, write: bool, hart: usize) -> Result<(bool, usize), Fault> {
@@ -287,6 +295,39 @@ impl Cache {
             Ok(v) => v, Err(e) => { if hart < 2 { self.failed_access(address, fetch, hart); } return Err(e); }
         };
         Ok(if psram { self.psram[off] } else { self.flash[off] })
+    }
+    /// The data-path gates `physical` applies to a CPU data access (cache clocks
+    /// on, D-cache not shut), without the translation itself: for an inline
+    /// snapshot, whose gates must all hold at dispatch entry.
+    pub(crate) fn data_path_open(&self, hart: usize) -> bool {
+        hart < 2 && self.domain_on(9, 11) && self.domain_on(6, 8) && self.domain_on(12, 13) && (self.dcache & 1) == 0
+    }
+    /// The longest run of consecutive PSRAM MMU pages mapping to consecutive
+    /// physical pages: `(virtual lo, physical lo, length)` for a host-contiguous
+    /// inline range, when the MMU translates a run at all.
+    pub(crate) fn psram_inline_run(&mut self) -> Option<(u32, usize, usize)> {
+        if !self.psram_run_dirty { return self.psram_run; }
+        self.psram_run_dirty = false;
+        self.psram_run = self.compute_psram_run();
+        self.psram_run
+    }
+    fn compute_psram_run(&self) -> Option<(u32, usize, usize)> {
+        let page = self.psram_mmu.page_size(true);
+        let mut best: Option<(usize, usize, usize)> = None; // (index, phys, pages)
+        let mut i = 0;
+        while i < self.psram_mmu.entries.len() {
+            let Ok(start) = self.psram_mmu.translate(i * page, true, self.psram.len()) else { i += 1; continue };
+            let mut n = 1;
+            while i + n < self.psram_mmu.entries.len() {
+                match self.psram_mmu.translate((i + n) * page, true, self.psram.len()) {
+                    Ok(p) if p == start + n * page => n += 1,
+                    _ => break,
+                }
+            }
+            if best.is_none_or(|(_, _, bn)| n > bn) { best = Some((i, start, n)); }
+            i += n;
+        }
+        best.map(|(i, phys, n)| (PSRAM_VADDR + (i * page) as u32, phys, n * page))
     }
     /// The physical PSRAM offset a PSRAM-window address maps to now, if any.
     pub fn psram_phys(&self, address: u32) -> Option<usize> {

@@ -1843,6 +1843,20 @@ impl Bus for SocBus {
     fn block_break(&self) -> bool {
         self.irq_dirty
     }
+    const HAS_INLINE_MEM: bool = true;
+    fn inline_mem(&mut self) -> emu_core::bus::InlineMem {
+        let mut m = self.inner.inline_snapshot();
+        // A plain store must run `memory_written` when a device access since the last
+        // refresh is pending (`dev_dirty`); with none pending it is a no-op, so inline
+        // stores are exact exactly then. Loads never trigger it.
+        if self.dev_dirty { m.stores_ok = 0; }
+        m
+    }
+    fn inline_access_ok(&self, addr: u32, _write: bool) -> bool {
+        // A plain access changes nothing an inline snapshot premises (its gates are
+        // device registers, reached only by non-plain accesses); anything else clears.
+        Self::plain_memory(addr)
+    }
     // EX133: every non-plain access defers while armed (the executor stops in front of it).
     fn defer_armed(&self) -> bool { self.defer_mmio }
     fn defer_access(&mut self, addr: u32) -> bool {

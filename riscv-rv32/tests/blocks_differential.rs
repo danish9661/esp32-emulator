@@ -32,16 +32,19 @@ impl TestBus {
         (o.checked_add(n)? <= RAM_SIZE).then_some(o)
     }
     fn mmio(a: u32, n: usize) -> Option<usize> { (a >= MMIO && a as u64 + n as u64 <= MMIO as u64 + 16).then(|| ((a - MMIO) / 4) as usize) }
-    /// A hash of every access, in order: the pc noted when it is made and its address.
+    /// A hash of every non-RAM access, in order: the pc noted when it is made and its
+    /// address. Plain RAM accesses are side-effect-free here (memory + versions only,
+    /// both of which the inline path replicates), and compiled code legitimately makes
+    /// them without `note_pc`, so they are not hashed; final RAM contents are compared.
     fn access(&mut self, a: u32) { self.accesses = (self.accesses.rotate_left(7) ^ (self.last_pc as u64) << 32 ^ a as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15); }
     fn read(&mut self, a: u32, n: usize) -> Result<u32, Fault> {
-        self.access(a);
+        if self.off(a, n).is_none() { self.access(a); }
         if let Some(o) = self.off(a, n) { let mut b = [0; 4]; b[..n].copy_from_slice(&self.ram[o..o + n]); return Ok(u32::from_le_bytes(b)); }
         if let Some(r) = Self::mmio(a, n) { self.reads = self.reads.wrapping_add(1); self.brk |= r == 3; return Ok(self.regs[r] ^ self.reads); }
         Err(Fault::Unmapped)
     }
     fn write(&mut self, a: u32, v: u32, n: usize) -> Result<(), Fault> {
-        self.access(a);
+        if self.off(a, n).is_none() { self.access(a); }
         if let Some(o) = self.off(a, n) {
             self.ram[o..o + n].copy_from_slice(&v.to_le_bytes()[..n]);
             let first = o.saturating_sub(3) >> 8;
@@ -54,6 +57,16 @@ impl TestBus {
 }
 
 impl Bus for TestBus {
+    const HAS_INLINE_MEM: bool = true;
+    fn inline_mem(&mut self) -> emu_core::bus::InlineMem {
+        use emu_core::bus::{InlineMem, InlineRange};
+        let mut m = InlineMem::EMPTY;
+        m.ranges[0] = InlineRange { lo: RAM, span_r: RAM_SIZE as u32, span_w: RAM_SIZE as u32, ver_per_page: 1,
+            base: self.ram.as_mut_ptr(), ver: self.ver.as_mut_ptr() };
+        m.loads_ok = 1; m.stores_ok = 1;
+        m
+    }
+    fn inline_access_ok(&self, a: u32, _write: bool) -> bool { self.off(a, 1).is_some() }
     fn note_code_page(&mut self, _vidx: u32) {}
     fn note_pc(&mut self, pc: u32) { self.last_pc = pc; }
     fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.read(a, 1).map(|v| v as u8) }
@@ -363,6 +376,55 @@ fn a_store_into_its_own_block_takes_effect_at_once() {
     assert_eq!((used, trap), (4, None));
     assert_eq!(c.x[10], 5, "the stored instruction ran, not the stale one");
     assert!(c.blocks.builds >= 2, "the block was rebuilt after the store");
+}
+
+/// Inline plain-memory edges: compiled loads/stores at range starts, version-page
+/// starts, the last bytes of RAM, a page-end halfword, unaligned accesses (helper
+/// path) and a faulting load just past the range end, all against the interpreter —
+/// registers, RAM, code versions, trap and counters must agree exactly.
+#[test]
+fn inline_plain_memory_edges_match_the_interpreter() {
+    // s0=DATA, s1=DATA+0x100 (page start), s2=RAM end-4, s5=DATA+0x101, s6=RAM end,
+    // s7=DATA+0x3fe (page-end halfword); t1 = a known word.
+    let prog = [
+        s_type(2, 8, 6, 0),              // sw t1, 0(s0)
+        s_type(0, 8, 6, 3),              // sb t1, 3(s0)
+        s_type(1, 8, 6, 4),              // sh t1, 4(s0)
+        i_type(0x03, 2, 10, 8, 0),       // lw a0, 0(s0)
+        i_type(0x03, 0, 11, 8, 3),       // lb a1, 3(s0)
+        i_type(0x03, 4, 12, 8, 1),       // lbu a2, 1(s0)
+        i_type(0x03, 1, 13, 8, 2),       // lh a3, 2(s0)
+        s_type(2, 9, 6, 0),              // sw t1, 0(s1)  (page start: bumps prev page too)
+        i_type(0x03, 2, 14, 9, 0),       // lw a4, 0(s1)
+        i_type(0x03, 2, 15, 18, 0),      // lw a5, 0(s2)  (last word of RAM)
+        s_type(0, 18, 6, 3),             // sb t1, 3(s2)  (last byte of RAM)
+        i_type(0x03, 0, 7, 18, 3),       // lb t2, 3(s2)
+        i_type(0x03, 1, 28, 21, 0),      // lh t3, 0(s5)  (unaligned: helper)
+        i_type(0x03, 2, 29, 21, 1),      // lw t4, 1(s5)  (unaligned: helper)
+        s_type(1, 23, 6, 0),             // sh t1, 0(s7)  (page-end halfword)
+        i_type(0x03, 5, 30, 23, 0),      // lhu t5, 0(s7)
+        i_type(0x03, 2, 31, 22, 0),      // lw x31, 0(s6) (just past RAM: faults)
+        0x0010_0073,                     // ebreak (unreached)
+    ];
+    for kind in 0..4 {
+        let mut bus = TestBus::new();
+        bus.ram[0x2000..0x2008].copy_from_slice(&[0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55]);
+        bus.ram[RAM_SIZE - 4..].copy_from_slice(&[0xdd, 0xcc, 0xbb, 0xaa]);
+        for (k, w) in prog.iter().enumerate() { bus.ram[0x200 + 4 * k..][..4].copy_from_slice(&w.to_le_bytes()); }
+        let setup = |c: &mut Cpu| {
+            c.pc = CODE; c.mtvec = HANDLER;
+            c.x[6] = 0xa1b2_c3d4; c.x[8] = DATA; c.x[9] = DATA + 0x100; c.x[18] = RAM + RAM_SIZE as u32 - 4;
+            c.x[21] = DATA + 0x101; c.x[22] = RAM + RAM_SIZE as u32; c.x[23] = DATA + 0x3fe;
+        };
+        let mut bus_b = bus.clone();
+        let (mut a, mut b) = (core(kind), core(kind));
+        setup(&mut a); setup(&mut b);
+        a.blocks.set_jit_hot(1); b.set_jit(false);
+        let (ra, rb) = (a.run(&mut bus, 100), b.run(&mut bus_b, 100));
+        assert_eq!((ra, state(&a), bus.last_pc), (rb, state(&b), bus_b.last_pc), "kind {kind}");
+        assert_eq!((bus.ram, bus.ver), (bus_b.ram, bus_b.ver), "kind {kind}: RAM and versions");
+        assert!(ra.1.is_some(), "kind {kind}: the past-end load faults");
+    }
 }
 
 /// A bus without code versions keeps the interpreter: no block is ever built.

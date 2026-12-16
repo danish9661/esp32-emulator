@@ -372,6 +372,42 @@ impl S31Bus {
     pub fn is_ram_or_rom(address: u32) -> bool {
         (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&address) || (VHCI_SCRATCH_BASE..VHCI_SCRATCH_BASE + VHCI_SCRATCH_SIZE as u32).contains(&address) || (LP_BASE..LP_BASE + LP_SIZE as u32).contains(&address) || (ROM_BASE..ROM_BASE + ROM_SIZE as u32).contains(&address)
     }
+    /// Plain-memory snapshot for compiled code (`Bus::inline_mem` on the SocBus wrapper,
+    /// whose `dev_dirty` condition on stores is applied there). Internal RAM/ROM publish
+    /// only while the APM routes nothing (`read`/`write` take the `memory` fast path
+    /// exactly then); stores publish only with no live LR reservation (a store must
+    /// break both harts', which inline stores cannot). The PSRAM range is the longest
+    /// contiguous MMU run and publishes only while every gate `cache_window_read`/
+    /// `_write` applies holds now; any later device access clears the dispatch gate.
+    /// Backing vectors are never resized after construction and `code_ver` only grows
+    /// at host setup, so entry pointers stay valid for the dispatch.
+    pub(crate) fn inline_snapshot(&mut self) -> emu_core::bus::InlineMem {
+        use emu_core::bus::{InlineMem, InlineRange};
+        let mut m = InlineMem::EMPTY;
+        if !self.apm.unrouted() { return m; }
+        let ver0 = self.code_ver.as_ptr().cast_mut();
+        m.ranges[0] = InlineRange { lo: SRAM_BASE, span_r: SRAM_SIZE as u32, span_w: SRAM_SIZE as u32, ver_per_page: 1,
+            base: self.sram.as_ptr().cast_mut(), ver: ver0 };
+        // SAFETY: SRAM_PAGES < code_ver.len() by construction (CODE_PAGES > SRAM_PAGES).
+        m.ranges[1] = InlineRange { lo: LP_BASE, span_r: LP_SIZE as u32, span_w: LP_SIZE as u32, ver_per_page: 1,
+            base: self.lp.as_ptr().cast_mut(), ver: unsafe { ver0.add(SRAM_PAGES) } };
+        m.ranges[2] = InlineRange { lo: ROM_BASE, span_r: ROM_SIZE as u32, span_w: 0, ver_per_page: 0,
+            base: self.rom.as_ptr().cast_mut(), ver: std::ptr::null_mut() };
+        if let Some((vlo, phys, len)) = self.cache.psram_inline_run() {
+            let ready_r = self.clocks.psram_on() && self.power.policy.psram_enabled()
+                && self.mspi_pads.check_transfer(self.psram_controller.mode().is_some()).is_ok() && self.psram_controller.memory_ready(false).is_ok();
+            let ready_w = self.clocks.psram_on() && self.power.policy.psram_enabled()
+                && self.mspi_pads.check_transfer(self.psram_controller.mode().is_some()).is_ok() && self.psram_controller.memory_ready(true).is_ok();
+            if (ready_r || ready_w) && self.cache.data_path_open(self.hart) {
+                // SAFETY: the run's physical pages have versions at PSRAM_CODE + phys/page.
+                m.ranges[3] = InlineRange { lo: vlo, span_r: if ready_r { len as u32 } else { 0 }, span_w: if ready_w { len as u32 } else { 0 }, ver_per_page: 1,
+                    base: unsafe { self.cache.psram_ptr().cast_mut().add(phys) }, ver: unsafe { ver0.add(PSRAM_CODE + (phys >> CODE_PAGE_SHIFT)) } };
+            }
+        }
+        m.loads_ok = 1;
+        m.stores_ok = if self.reservations == [None, None] { 1 } else { 0 };
+        m
+    }
     /// Decoded code may no longer match anything: after loading or changing memory or the
     /// configuration an instruction fetch depends on from outside the guest's own accesses.
     pub fn invalidate_code(&mut self) { for v in &mut self.code_ver { *v = v.wrapping_add(1); } }

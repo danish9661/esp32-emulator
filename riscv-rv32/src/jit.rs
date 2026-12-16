@@ -15,13 +15,20 @@
 //! - Integer, multiply/divide, bit-manipulation and control-transfer instructions are host code
 //!   (`mulhsu`, `cpop` and `orc.b` excepted).
 //!   Loads and stores call `h_load`/`h_store`, which make the interpreter's bus access and trap
-//!   exactly; everything else calls `h_exec` (`exec::exec_insn`). The region ends
+//!   exactly — except where the x86-64 backend inlines a plain-memory access from the
+//!   dispatch's `Bus::inline_mem` snapshot (gate/alignment/range checks in generated code,
+//!   host load/store, code-version bump as the bus's store makes; any miss falls through
+//!   to the same helpers, DEFER protocol included: the helpers clear the dispatch gate on
+//!   any access that invalidates the snapshot, and `h_exec` always does). Everything else
+//!   calls `h_exec` (`exec::exec_insn`). The region ends
 //!   after a helper as the loop would end it: on a trap, on `block_break`, after a hardware-loop
 //!   instruction, and (checked in the compiled code) after a store that moved its block's code
 //!   versions with instructions left in the block.
 //! - Counters (`insn_count`, `cycle_count`, `retired_count`) are added per block, before
-//!   `h_exec` (which may read them) and at every exit. `note_pc` is made before every access (in
-//!   the helpers) and for the last instruction at exit (`Ctx::last_pc`).
+//!   `h_exec` (which may read them) and at every exit; an inline access retires directly
+//!   in generated code. `note_pc` is made before every helper access and for the last
+//!   instruction at exit (`Ctx::last_pc`); inline plain accesses do not note it (the
+//!   publisher's contract is that nothing observes it for them).
 //!
 //! Backends: AArch64 on macOS and Linux, x86-64 on Linux, WebAssembly with the
 //! `wasm-jit-host` feature (the page compiles the modules). Elsewhere [`AVAILABLE`]
@@ -71,10 +78,21 @@ pub struct Ctx {
     /// the bus's code versions (`Bus::page_versions`)
     pub pv: *const u32,
     pub trap: Option<Trap>,
+    /// Inline-access gate for this dispatch: bit 0 loads, bit 1 stores. Seeded from the
+    /// snapshot's conditions; helpers clear it on any access `Bus::inline_access_ok`
+    /// rejects (and `h_exec` always), after which compiled code uses the helpers again.
+    pub inline_gate: u8,
+    pub _pad: [u8; 7],
+    /// the plain-memory snapshot for this dispatch (`Bus::inline_mem`, taken at entry)
+    pub inline: emu_core::bus::InlineMem,
 }
 
 impl Ctx {
-    pub fn new<B: Bus>(bus: &B) -> Ctx { Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), trap: None } }
+    pub fn new<B: Bus>(bus: &mut B) -> Ctx {
+        let inline = bus.inline_mem();
+        let gate = inline.loads_ok | (inline.stores_ok << 1);
+        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), trap: None, inline_gate: gate, _pad: [0; 7], inline }
+    }
 }
 
 // ---------------------------------------------------------------- helpers called from compiled code
@@ -85,6 +103,7 @@ extern "C" fn h_exec<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, i: *cons
     // SAFETY: compiled code passes the exclusive pointers `run` received, and the instruction
     // table the region was compiled with, which lives as long as its code.
     let (cpu, bus, ctx, i) = unsafe { (&mut *cpu, &mut *bus, &mut *ctx, &*i) };
+    ctx.inline_gate = 0; // an Exec instruction may change anything an inline snapshot premises
     bus.note_pc(pc);
     if let Err(t) = crate::exec::exec_insn(cpu, bus, i, pc) { ctx.trap = Some(t); return TRAP; }
     cpu.retired_count += 1;
@@ -110,7 +129,10 @@ extern "C" fn h_load<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32,
         _ => bus.read16(va).map(|v| v as u32),
     };
     match r {
-        Ok(v) => { cpu.retired_count += 1; v as u64 | if bus.block_break() { (STOP as u64) << 32 } else { 0 } }
+        Ok(v) => {
+            if !bus.inline_access_ok(va, false) { ctx.inline_gate = 0; }
+            cpu.retired_count += 1; v as u64 | if bus.block_break() { (STOP as u64) << 32 } else { 0 }
+        }
         Err(_) => {
             let c = exc::LOAD_ACCESS_FAULT;
             cpu.trap(c, va, pc); ctx.trap = Some(Trap::Exception(c)); (TRAP as u64) << 32
@@ -129,6 +151,7 @@ extern "C" fn h_store<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32
         let c = exc::STORE_ACCESS_FAULT;
         cpu.trap(c, va, pc); ctx.trap = Some(Trap::Exception(c)); return TRAP;
     }
+    if !bus.inline_access_ok(va, true) { ctx.inline_gate = 0; }
     cpu.retired_count += 1;
     if bus.block_break() { STOP } else { END }
 }
@@ -740,7 +763,7 @@ mod x86_64 {
         /// order). Entries are byte offsets on this backend.
         pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
-            let (bytes, entries) = emit(r, &tables);
+            let (bytes, entries) = emit(r, &tables, B::HAS_INLINE_MEM);
             let off = self.write(&bytes).ok_or(NoCode::Full)?;
             self.tables.extend(tables);
             Ok(entries.into_iter().map(|e| off + e as u32).collect())
@@ -834,6 +857,49 @@ mod x86_64 {
             if base & 7 == 4 { self.b8(0x24); }
             self.b8(disp as u8);
         }
+        /// `movzx dst32, byte [base+disp32]`
+        fn movzx8_disp(&mut self, dst: u8, base: u8, disp: u32) {
+            self.rex(false, dst, 0, base); self.b8(0x0f); self.b8(0xb6); self.mem_disp(dst, base, disp as i32);
+        }
+        /// `test reg32, imm32`
+        fn test_imm32(&mut self, reg: u8, imm: i32) {
+            self.rex(false, 0, 0, reg); self.b8(0xf7); self.modrm(3, 0, reg); self.b32(imm as u32);
+        }
+        /// `inc reg32`
+        fn inc32(&mut self, reg: u8) {
+            self.rex(false, 0, 0, reg); self.b8(0xff); self.modrm(3, 0, reg);
+        }
+        /// SIB byte for `[base + index<<scale]` (mod=00, no disp).
+        fn sib(&mut self, scale: u8, index: u8, base: u8) { self.b8((scale << 6) | ((index & 7) << 3) | (base & 7)); }
+        /// `movzx/movsx dst32, size [base+index]`; kind: 0 byte zx, 1 byte sx, 2 word zx, 3 word sx, 4 dword.
+        fn load_bi(&mut self, dst: u8, base: u8, index: u8, kind: u8) {
+            self.rex(false, dst, index, base);
+            match kind {
+                0 => { self.b8(0x0f); self.b8(0xb6); }
+                1 => { self.b8(0x0f); self.b8(0xbe); }
+                2 => { self.b8(0x0f); self.b8(0xb7); }
+                3 => { self.b8(0x0f); self.b8(0xbf); }
+                _ => { self.b8(0x8b); }
+            }
+            self.modrm(0, dst, 4); self.sib(0, index, base);
+        }
+        /// `mov size [base+index], src32`; size: 1, 2 or 4 bytes.
+        fn store_bi(&mut self, src: u8, base: u8, index: u8, size: u8) {
+            if size == 2 { self.b8(0x66); }
+            self.rex(false, src, index, base); self.b8(0x89); self.modrm(0, src, 4); self.sib(0, index, base);
+        }
+        /// byte store `mov [base+index], src8`
+        fn store8_bi(&mut self, src: u8, base: u8, index: u8) {
+            self.rex(false, src, index, base); self.b8(0x88); self.modrm(0, src, 4); self.sib(0, index, base);
+        }
+        /// `mov dst32, dword [base+index*4]`
+        fn load_idx4(&mut self, dst: u8, base: u8, index: u8) {
+            self.rex(false, dst, index, base); self.b8(0x8b); self.modrm(0, dst, 4); self.sib(2, index, base);
+        }
+        /// `mov dword [base+index*4], src32`
+        fn store_idx4(&mut self, src: u8, base: u8, index: u8) {
+            self.rex(false, src, index, base); self.b8(0x89); self.modrm(0, src, 4); self.sib(2, index, base);
+        }
         fn push(&mut self, r: u8) { if r >= 8 { self.b8(0x41); } self.b8(0x50 + (r & 7)); }
         fn pop(&mut self, r: u8) { if r >= 8 { self.b8(0x41); } self.b8(0x58 + (r & 7)); }
         fn ret(&mut self) { self.b8(0xc3); }
@@ -887,7 +953,95 @@ mod x86_64 {
         }
     }
 
-    fn emit(r: &Region, tables: &[Box<[Insn]>]) -> (Vec<u8>, Vec<usize>) {
+    /// `cpu.retired_count += 1` in generated code (the inline paths' retire, where the
+    /// helper path's is theirs; pending counts stay as the slow path leaves them).
+    fn inc_retired(a: &mut Asm) {
+        let off = offset_of!(Cpu, retired_count) as u32;
+        a.ld64(T, CPU, off);
+        a.rex(true, 0, 0, T); a.b8(0x83); a.modrm(3, 0, T); a.b8(1);
+        a.st64(T, CPU, off);
+    }
+
+    fn range_off(ri: usize, field: u32) -> u32 {
+        offset_of!(Ctx, inline) as u32 + (ri * std::mem::size_of::<emu_core::bus::InlineRange>()) as u32 + field
+    }
+
+    /// Inline plain-memory attempt for a load: A := rs1+imm, then gate + alignment +
+    /// per-range span checks on the snapshot in `Ctx` (`B`=rcx, `C`=rdx, `T`=r8,
+    /// `STATUS`=r10 scratch). A hit loads from the host range, writes rd, retires
+    /// directly and jumps to `done`; any miss falls through to the slow helper code
+    /// bound at `slow`. Only naturally aligned accesses inline (the helper path keeps
+    /// its exact fault behaviour for the rest).
+    fn emit_inline_load(a: &mut Asm, i: &Insn, w: u32, slow: usize, done: usize) {
+        let (size, mask, lk): (i32, i32, u8) = [(1, 0, 1u8), (2, 1, 3), (4, 3, 4), (1, 0, 0), (2, 1, 2)][w as usize];
+        ld(a, A, i.rs1);
+        if i.imm != 0 { a.add_imm32(A, i.imm); }
+        a.movzx8_disp(STATUS, CTX, offset_of!(Ctx, inline_gate) as u32);
+        a.and_imm32(STATUS, 1); a.cmp_imm32(STATUS, 0); a.jcc(CC_E, slow);
+        if mask != 0 { a.test_imm32(A, mask); a.jcc(CC_NE, slow); }
+        for ri in 0..emu_core::bus::INLINE_RANGES {
+            let next = a.label();
+            a.ld32(B, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, lo) as u32));
+            a.mov_rr32(C, A); a.sub32(C, B);
+            a.ld32(T, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, span_r) as u32));
+            a.cmp_imm32(T, size); a.jcc(CC_B, next);
+            if size > 1 { a.sub_imm32(T, size - 1); }
+            a.cmp32(C, T); a.jcc(CC_A, next);
+            a.ld64(B, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, base) as u32));
+            a.load_bi(A, B, C, lk);
+            st(a, A, i.rd);
+            inc_retired(a);
+            a.jmp(done);
+            a.bind(next);
+        }
+    }
+
+    /// Inline plain-memory attempt for a store (value in r9): as `emit_inline_load`, plus
+    /// the code-version bump the bus's store makes (the written page, and the page before
+    /// when the write reaches into its first three bytes) before jumping to `after`
+    /// (the stale-code check the slow path also falls through).
+    fn emit_inline_store(a: &mut Asm, i: &Insn, w: u32, slow: usize, after: usize) {
+        let (size, mask): (i32, i32) = [(1, 0), (2, 1), (4, 3)][w as usize];
+        ld(a, A, i.rs1);
+        if i.imm != 0 { a.add_imm32(A, i.imm); }
+        ld(a, 9, i.rs2);
+        a.movzx8_disp(STATUS, CTX, offset_of!(Ctx, inline_gate) as u32);
+        a.and_imm32(STATUS, 2); a.cmp_imm32(STATUS, 0); a.jcc(CC_E, slow);
+        if mask != 0 { a.test_imm32(A, mask); a.jcc(CC_NE, slow); }
+        for ri in 0..emu_core::bus::INLINE_RANGES {
+            let next = a.label();
+            a.ld32(B, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, lo) as u32));
+            a.mov_rr32(C, A); a.sub32(C, B);
+            a.ld32(T, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, span_w) as u32));
+            a.cmp_imm32(T, size); a.jcc(CC_B, next);
+            if size > 1 { a.sub_imm32(T, size - 1); }
+            a.cmp32(C, T); a.jcc(CC_A, next);
+            a.ld64(B, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, base) as u32));
+            match size { 1 => a.store8_bi(9, B, C), 2 => a.store_bi(9, B, C, 2), _ => a.store_bi(9, B, C, 4) }
+            // move the code versions, as the bus's store does
+            let bump_done = a.label();
+            a.ld64(T, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, ver) as u32));
+            a.rr(0x85, true, T, T); a.jcc(CC_E, bump_done); // test r8, r8
+            a.ld32(A, CTX, range_off(ri, offset_of!(emu_core::bus::InlineRange, ver_per_page) as u32));
+            a.test_imm32(A, 1);
+            let per_page = a.label();
+            a.jcc(CC_NE, per_page);
+            a.ld32(A, T, 0); a.inc32(A); a.st32(A, T, 0); a.jmp(bump_done);
+            a.bind(per_page);
+            a.mov_rr32(B, C); a.shift_imm32(5, B, 8);
+            a.load_idx4(A, T, B); a.inc32(A); a.store_idx4(A, T, B);
+            a.mov_rr32(STATUS, C); a.and_imm32(STATUS, 0xff); a.cmp_imm32(STATUS, 3); a.jcc(CC_AE, bump_done);
+            a.cmp_imm32(C, 256); a.jcc(CC_B, bump_done);
+            a.sub_imm32(B, 1);
+            a.load_idx4(A, T, B); a.inc32(A); a.store_idx4(A, T, B);
+            a.bind(bump_done);
+            inc_retired(a);
+            a.jmp(after);
+            a.bind(next);
+        }
+    }
+
+    fn emit(r: &Region, tables: &[Box<[Insn]>], has_inline: bool) -> (Vec<u8>, Vec<usize>) {
         let mut a = Asm::new();
         let epilogue = a.label();
         let labels: Vec<usize> = r.blocks.iter().map(|_| a.label()).collect();
@@ -909,7 +1063,7 @@ mod x86_64 {
         let mut exits: Vec<Exit> = Vec::new();
         for (bi, b) in r.blocks.iter().enumerate() {
             a.bind(labels[bi]);
-            block(&mut a, r, b, &tables[bi], &labels, &mut exits, epilogue);
+            block(&mut a, r, b, &tables[bi], &labels, &mut exits, epilogue, has_inline);
         }
         for e in exits {
             a.bind(e.at);
@@ -938,7 +1092,8 @@ mod x86_64 {
         a.ld32(A, RSP, 16); a.sub_imm32(A, n as i32); a.st32(A, RSP, 16);
     }
 
-    fn block(a: &mut Asm, r: &Region, b: &RBlock, table: &[Insn], labels: &[usize], exits: &mut Vec<Exit>, epilogue: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn block(a: &mut Asm, r: &Region, b: &RBlock, table: &[Insn], labels: &[usize], exits: &mut Vec<Exit>, epilogue: usize, has_inline: bool) {
         let pc_off = offset_of!(Cpu, pc) as u32;
         let mut p = Pending::default();
         let mut pc = b.pc;
@@ -951,6 +1106,13 @@ mod x86_64 {
                 Kind::Native => { p.insns += 1; p.retired += 1; native(a, i, pc, next, pc_off); }
                 Kind::Load(w) => {
                     p.insns += 1;
+                    let mut done = None;
+                    if has_inline {
+                        let slow = a.label(); let d = a.label();
+                        emit_inline_load(a, i, w, slow, d);
+                        a.bind(slow);
+                        done = Some(d);
+                    }
                     ld(a, A, i.rs1);
                     if i.imm != 0 { a.add_imm32(A, i.imm); }
                     a.mov_rr64(7, CPU); a.mov_rr64(6, BUS); a.mov_rr64(2, CTX);
@@ -967,9 +1129,17 @@ mod x86_64 {
                     let out = a.label();
                     a.cmp_imm32(STATUS, 0); a.jcc(CC_NE, out);
                     exits.push(Exit { at: out, done: k32 + 1, pc, pend: p, set_pc: Some(next), status: None, dyn_status: true });
+                    if let Some(d) = done { a.bind(d); }
                 }
                 Kind::Store(w) => {
                     p.insns += 1;
+                    let mut after = None;
+                    if has_inline {
+                        let slow = a.label(); let aft = a.label();
+                        emit_inline_store(a, i, w, slow, aft);
+                        a.bind(slow);
+                        after = Some(aft);
+                    }
                     ld(a, A, i.rs1);
                     if i.imm != 0 { a.add_imm32(A, i.imm); }
                     ld(a, T, i.rs2);
@@ -988,6 +1158,7 @@ mod x86_64 {
                     let out = a.label();
                     a.cmp_imm32(STATUS, 0); a.jcc(CC_NE, out);
                     exits.push(Exit { at: out, done: k32 + 1, pc, pend: p, set_pc: Some(next), status: None, dyn_status: true });
+                    if let Some(aft) = after { a.bind(aft); }
                     if more {
                         let stale = a.label();
                         check_versions(a, b, stale);
