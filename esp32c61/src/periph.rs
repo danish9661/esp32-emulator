@@ -12,7 +12,7 @@ use crate::wifi::{ModemBb, WifiMac};
 use emu_core::{ClockDomain, ClockTree};
 use esp_periph::{device_set, mmio, Device, DeviceSet, Dispatch, Misc, RegRam, WriteEffect, NO_SOURCE};
 use esp_periph::{Aes, Efuse, Etm, EtmLayout, EtmTask, FlashEncrypt, Gpio, GpioLayout, GpSpi, Ledc, LedcLayout, Mcpwm, Rsa, Sha, SpiMem, Systimer, TimerGroup, Uart, UartLayout, UsbSerialJtag};
-use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_4BIT, XTS_LAYOUT_SPI_MEM};
+use esp_periph::{efuse_flash_encryption_enabled, efuse_secure_boot_aggressive_revoke_enabled, efuse_secure_boot_enabled, efuse_xts_key, EFUSE_SEC_LAYOUT_C61, XTS_LAYOUT_SPI_MEM};
 use esp_periph::{RST_POWERON, RST_SW_CPU, RST_SW_SYS};
 
 pub const CPU_HZ: u64 = 160_000_000;
@@ -287,12 +287,18 @@ impl Cache {
     pub fn new() -> Self { Cache { ram: RegRam::new() } }
     pub fn read(&self, off: u32) -> u32 {
         let v = self.ram.read(off);
+        // C61 offsets (IDF v5.5.4 cache_reg.h): FREEZE_CTRL +0x28 (:92, ENA bit16,
+        // DONE bit18), LOCK_CTRL +0x84 (:244, DONE bit2), SYNC_CTRL +0x94 (:319,
+        // DONE bit4), PRELOAD_CTRL +0xd4 (:414, DONE bit1), AUTOLOAD_CTRL +0x130
+        // (:474, DONE bit1). The C6-clone arms (+0x2c/+0x88/+0x98/+0xd8/+0x134)
+        // land on the neighbouring *_MAP/*_ADDR registers here, so the rev100
+        // ROM's Cache_Suspend_Autoload poll of AUTOLOAD_DONE never completes.
         match off {
-            0x02c => if v & (1 << 16) != 0 { v | (1 << 18) } else { v & !(1 << 18) },   // FREEZE_CTRL: DONE follows ENA
-            0x088 => v | (1 << 2),                 // LOCK_CTRL: LOCK_DONE
-            0x098 => v | (1 << 4),                 // SYNC_CTRL: SYNC_DONE
-            0x0d8 => v | (1 << 1),                 // PRELOAD_CTRL: PRELOAD_DONE
-            0x134 => v | (1 << 1),                 // AUTOLOAD_CTRL: AUTOLOAD_DONE
+            0x028 => if v & (1 << 16) != 0 { v | (1 << 18) } else { v & !(1 << 18) },   // FREEZE_CTRL: DONE follows ENA
+            0x084 => v | (1 << 2),                 // LOCK_CTRL: LOCK_DONE
+            0x094 => v | (1 << 4),                 // SYNC_CTRL: SYNC_DONE
+            0x0d4 => v | (1 << 1),                 // PRELOAD_CTRL: PRELOAD_DONE
+            0x130 => v | (1 << 1),                 // AUTOLOAD_CTRL: AUTOLOAD_DONE
             0x3fc => 36774432,                     // DATE (IDF v5.5.4 soc/esp32c61/register/soc/cache_reg.h:1220)
             _ => v,
         }
@@ -406,15 +412,17 @@ impl Device for LpSys {
 
 /// The PMU (`0x600B0000`, offsets in `pmu_reg.h`): only the pieces the LP core lives by are
 /// modelled — both interrupt sets, the LP CPU power registers and the HP<->LP trigger register
-/// (offset +0x184, HP_TRIGGER_LP bit 31 / LP_TRIGGER_HP bit 30, both write-only pulses).
-/// HP side (+0x15c INT_RAW, +0x160 ST, +0x164 ENA, +0x168 CLR): SW bit 29 is what an LP
-/// trigger raises; LP side (+0x16c, bit 31 HP_SW_TRIGGER) is what an HP trigger raises and
-/// also wakes a sleeping LP core when enabled in LP_CPU_PWR1.wakeup_en (+0x180, bit 0 = HP
+/// (offset +0x188, HP_TRIGGER_LP bit 31 / LP_TRIGGER_HP bit 30, both write-only pulses).
+/// HP side (+0x160 INT_RAW, +0x164 ST, +0x168 ENA, +0x16c CLR): SW bit 29 is what an LP
+/// trigger raises; LP side (+0x170, bit 31 HP_SW_TRIGGER) is what an HP trigger raises and
+/// also wakes a sleeping LP core when enabled in LP_CPU_PWR1.wakeup_en (+0x184, bit 0 = HP
 /// CPU, bit 4 = LP timer, matching `LP_CORE_LL_WAKEUP_SOURCE_*` in hal/lp_core_ll.h).
-/// LP_CPU_PWR0 (+0x17c): slp_stall_en bit 29 and slp_reset_en bit 30 gate the sleep_req
+/// LP_CPU_PWR0 (+0x180): slp_stall_en bit 29 and slp_reset_en bit 30 gate the sleep_req
 /// (PWR1 bit 31) behaviour; bits 0/1 are the RO WAITI_RDY / STALL_RDY status the bus pump
 /// maintains. Everything else (power-mode tables the sleep code writes) is register RAM.
-/// IDF v5.5.4 components/soc/esp32c61/register/soc/pmu_reg.h.
+/// IDF v5.5.4 components/soc/esp32c61/register/soc/pmu_reg.h (HP INT_RAW :2631,
+/// ST :2671, ENA :2711, CLR :2751; LP RAW :2791, ST :2880, ENA :2969, CLR :3058;
+/// LP_CPU_PWR0 :3147, PWR1 :3215, HP_LP_CPU_COMM :3234 — all +4 vs the C6 map).
 pub struct Pmu {
     ram: RegRam,
     pub hp_int_raw: u32,
@@ -442,24 +450,24 @@ impl Pmu {
     pub fn slp_reset_en(&self) -> bool { self.lp_pwr0 & (1 << 30) != 0 }
     pub fn read(&self, off: u32) -> u32 {
         match off {
-            0x15c => self.hp_int_raw, 0x160 => self.hp_int_raw & self.hp_int_ena, 0x164 => self.hp_int_ena,
-            0x168 | 0x178 | 0x184 => 0,   // INT_CLRs and the trigger register are write-only
-            0x16c => self.lp_int_raw, 0x170 => self.lp_st(), 0x174 => self.lp_int_ena,
-            0x17c => (self.lp_pwr0 & !3) | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1,
-            0x180 => self.lp_wakeup_en,
+            0x160 => self.hp_int_raw, 0x164 => self.hp_int_raw & self.hp_int_ena, 0x168 => self.hp_int_ena,
+            0x16c | 0x17c | 0x188 => 0,   // INT_CLRs and the trigger register are write-only
+            0x170 => self.lp_int_raw, 0x174 => self.lp_st(), 0x178 => self.lp_int_ena,
+            0x180 => (self.lp_pwr0 & !3) | u32::from(self.lp_waiti) | u32::from(self.lp_stall) << 1,
+            0x184 => self.lp_wakeup_en,
             _ => self.ram.read(off),
         }
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x164 => self.hp_int_ena = v & 0xf800_0000,
-            0x168 => self.hp_int_raw &= !v,
-            0x174 => self.lp_int_ena = v & 0xfff0_0000,
-            0x178 => self.lp_int_raw &= !v,
-            0x15c | 0x16c => {}   // INT_RAW latches are hardware-set; INT_CLR clears them
-            0x17c => self.lp_pwr0 = v,
-            0x180 => { self.lp_wakeup_en = v & 0xffff; if v & (1 << 31) != 0 { self.sleep_req = true; } }
-            0x184 => { if v & (1 << 31) != 0 { self.hp_trigger = true; }
+            0x168 => self.hp_int_ena = v & 0xf800_0000,
+            0x16c => self.hp_int_raw &= !v,
+            0x178 => self.lp_int_ena = v & 0xfff0_0000,
+            0x17c => self.lp_int_raw &= !v,
+            0x160 | 0x170 => {}   // INT_RAW latches are hardware-set; INT_CLR clears them
+            0x180 => self.lp_pwr0 = v,
+            0x184 => { self.lp_wakeup_en = v & 0xffff; if v & (1 << 31) != 0 { self.sleep_req = true; } }
+            0x188 => { if v & (1 << 31) != 0 { self.hp_trigger = true; }
                        if v & (1 << 30) != 0 { self.lp_trigger = true; } }
             _ => self.ram.write(off, v),
         }
@@ -536,13 +544,17 @@ impl Device for LpPeri {
 }
 
 /// The C61's SPI flash controller is the shared `SpiMem` plus a few status registers of its own:
-/// the ROM's `SPI_init` waits for the AXI FIFOs to report empty (AXI_ERR_ADDR, 0x170) before
-/// touching the flash.
+/// the ROM's `SPI_init` (esp32c61_rev100_rom.elf pc 0x40027db0) polls
+/// `SPI_SMEM_AXI_ADDR_CTRL` (+0x178, IDF v5.5.4 spi_mem_c_reg.h:2238) —
+/// SPI_MEM_ALL_FIFO_EMPTY bit26 with the AFIFO-empty bits at [30:26], all header
+/// default 1 — before touching the flash. (The C6 clone this was copied from reads
+/// these bits at +0x170; on the C61 +0x170 is SPI_MEM_AXI_ERR_ADDR, default 0,
+/// spi_mem_c_reg.h:2194. Same layout as the C5's SpiMemC5 arm.)
 pub struct SpiMemC61(pub SpiMem);
 impl Device for SpiMemC61 {
     fn read(&mut self, off: u32) -> u32 {
         match off {
-            0x170 => 0xfc00_0000,                  // ALL_AXI_TRANS_AFIFO_EMPTY and every AFIFO empty/idle bit
+            0x178 => 0xfc00_0000,                  // ALL_FIFO_EMPTY and every AFIFO empty/idle bit
             _ => Device::read(&mut self.0, off),
         }
     }
@@ -639,7 +651,9 @@ impl Device for AssistDebug {
 
 pub use esp_periph::rmt_compact::RmtCompact as RmtC61;
 
-/// The C61's GDMA: three channels in the AHB layout (`esp_periph::gdma::AhbLayout::C6`),
+/// The C61's GDMA: two channels in the AHB-GDMA v2 layout (`AhbLayout::C61`:
+/// LINK_ADDR + low LINK control bits, DONE_DES_ADDR in-block; `SOC_AHB_GDMA_VERSION 2`,
+/// `SOC_GDMA_PAIRS_PER_GROUP_MAX 2`, IDF v5.5.4 soc/esp32c61 ahb_dma_reg.h),
 /// descriptors in SRAM.
 pub use esp_periph::gdma::GdmaAhb as GdmaC61;
 
@@ -702,12 +716,15 @@ impl Device for Pcr {
 /// xorshift32 in `esp_periph::rng`; re-exported here so `esp32c61::periph::Rng` keeps working.
 pub use esp_periph::Rng;
 
-/// Seed the efuse block the way this C61 reads back (a Waveshare ESP32-C61-LCD-1.47, MAC
-/// dc:1e:d5:6e:8c:dc, `hw/c6-efuse.txt`): wafer v0.1, package 1, block revision v0.3, embedded
-/// flash present. BLK1 word 3 (bits 96..127) holds WAFER_VERSION_MINOR (bit 114, 4 bits),
-/// WAFER_VERSION_MAJOR (118), PKG_VERSION (120), BLK_VERSION_MINOR (123), BLK_VERSION_MAJOR (126);
-/// word 4 holds FLASH_CAP (128) and FLASH_VENDOR (133). The bootloader prints the wafer and block
-/// revisions on every boot and refuses an app whose `min_chip_rev` is above the wafer version.
+/// Seed the efuse block the way this C61 reads back: wafer v1.0, package 1, block
+/// revision v0.3, embedded flash present. On the C61 all of these live in
+/// EFUSE_RD_MAC_SYS2_REG (+0x4c, IDF v5.5.4 efuse_reg.h:605ff): WAFER_VERSION_MINOR
+/// [3:0], WAFER_VERSION_MAJOR [5:4], BLK_VERSION_MINOR [10:8], BLK_VERSION_MAJOR
+/// [12:11], FLASH_CAP [15:13], FLASH_VENDOR [18:16], PKG_VERSION [28:26]. (The
+/// C6-clone seeding put them in the +0x50/+0x54 words at C6 bit positions; the
+/// 2nd-stage bootloader's efuse_hal_chip_revision() reads SYS2, saw v0.0, and
+/// refused every IDF v5.5.4 app image — min_chip_rev_full = v1.0 — in a reset
+/// loop.)
 pub fn efuse_c61(mac: [u8; 6], rev_major: u32, rev_minor: u32, pkg: u32, blk_major: u32, blk_minor: u32) -> Efuse {
     let mut e = Efuse::new(mac);
     // EFUSE_STATUS.STATE (0x1d0 bits [3:0]): the controller FSM sits in IDLE
@@ -716,9 +733,9 @@ pub fn efuse_c61(mac: [u8; 6], rev_major: u32, rev_minor: u32, pkg: u32, blk_maj
     // sleep; reading the reset value (0) hung the guest there until the
     // interrupt watchdog panicked (native C61 repro, MEPC in pmu_sleep_finish).
     e.ram.write(0x1d0, 1);
-    e.write(0x48, (mac[0] as u32) << 8 | mac[1] as u32 | 0xfffe << 16);       // BLK1 word 1: MAC high, MAC_EXT ff:fe
-    e.write(0x50, (rev_minor & 0xf) << 18 | (rev_major & 3) << 22 | (pkg & 7) << 24 | (blk_minor & 7) << 27 | (blk_major & 3) << 30);
-    e.write(0x54, 1 | 1 << 5);                                                 // FLASH_CAP = 1 (4 MB), FLASH_VENDOR = 1
+    e.write(0x48, (mac[0] as u32) << 8 | mac[1] as u32 | 0xfffe << 16);       // RD_MAC_SYS1: MAC_1 high bytes, MAC_EXT ff:fe
+    e.write(0x4c, (rev_minor & 0xf) | (rev_major & 3) << 4 | (blk_minor & 7) << 8 | (blk_major & 3) << 11
+        | 1 << 13 | 1 << 16 | (pkg & 7) << 26);                              // RD_MAC_SYS2: wafer/blk rev, FLASH_CAP=1, FLASH_VENDOR=1, PKG_VERSION
     e.write(0x6c, 0);                                                          // (the S3 layout's BLK_VERSION_MAJOR lives elsewhere here)
     e
 }
@@ -761,8 +778,9 @@ pub struct Peripherals {
     pub radio: Ieee802154,
     /// the modem baseband block: the PHY library's channel-switch handshake (`wifi.rs`)
     pub modem_bb: ModemBb,
-    /// ECDSA register storage at 0x6008_E000 (engine not modelled, see C61-DELTA.md).
-    pub ecdsa: RegRam,
+    /// ECDSA accelerator at 0x6008_E000 (`ecdsa.rs`): HAL state FSM +
+    /// signature-verify engine over the parameter memories.
+    pub ecdsa: crate::ecdsa::Ecdsa,
     /// the 802.11 MAC, as far as the WiFi library has asked for it (`wifi.rs`)
     pub wifi_mac: WifiMac,
     pub intmtx: IntMatrix,
@@ -902,12 +920,15 @@ impl Peripherals {
             adc: esp_periph::sar_adc::SarAdc::new_c61(CPU_HZ),
             uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: Systimer::new(),
             // One timer per group on the C61 (soc_caps.h:373); WDT INT bit 1 as on C6.
-            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(30, GpioLayout::C61); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C6),
-            efuse: efuse_c61(mac, 0, 1, 1, 0, 3),
+            timg: [TimerGroup::with_timers_per_group(1, 1), TimerGroup::with_timers_per_group(1, 1)], gpio: { let mut g = Gpio::with_layout(30, GpioLayout::C61); g.etm = true; g.strap = strap_word_from_levels(g.input); g }, io_mux: RegRam::new(), i2c: esp_periph::i2c::I2c::new(), ledc: Ledc::new(LedcLayout::C6), mcpwm: Mcpwm::new(87, 8), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::C6), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false)], etm: Etm::new(EtmLayout::C61),
+            efuse: efuse_c61(mac, 1, 0, 1, 0, 3),
+            // No PSRAM fitted at power-on (`has_psram` false, empty backing in `SocBus::psram`):
+            // `SocBus::set_psram_size` flips presence on both engines with the array it fits.
+            // PSRAM on the C61: soc_caps.h:68,340 (IDF v5.5.4); see C61-DELTA.md.
             spi0: SpiMemC61({ let mut s = SpiMem::new(false); s.has_psram = false; s }),
-            spi1: SpiMemC61({ let mut s = SpiMem::new(true); s.has_psram = false; s }),   // no PSRAM on the C61
+            spi1: SpiMemC61({ let mut s = SpiMem::new(true); s.has_psram = false; s }),
             sha: Sha::new(), aes: Aes::new(), rsa: Rsa::new(),
-            rmt: RmtC61::new(CPU_HZ), gdma: GdmaC61::new(esp_periph::gdma::AhbLayout::C6, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), ecdsa: RegRam::new(), wifi_mac: WifiMac::new(),
+            rmt: RmtC61::new(CPU_HZ), gdma: GdmaC61::new(esp_periph::gdma::AhbLayout::C61, 0x4080_0000), spi2: GpSpi::new().diverting_dma_rx(), radio: Ieee802154::new(), modem_bb: ModemBb::new(), ecdsa: crate::ecdsa::Ecdsa::new(), wifi_mac: WifiMac::new(),
             intmtx: IntMatrix::new(), intpri: IntPri::new(), clic: Default::default(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lp_uart: LpUart::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::with_seed(mac_rng_seed(mac)), clint: ClintM::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
@@ -932,29 +953,36 @@ impl Peripherals {
         }
     }
 
-    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [20:18] in
-    /// RD_REPEAT_DATA1 (efuse +0x34) has odd parity (IDF v5.5.4
-    /// `soc/esp32c61/register/soc/efuse_reg.h:336-343`). Boot-path
-    /// enforcement itself is guest-ROM territory.
+    /// Flash encryption enabled: SPI_BOOT_CRYPT_CNT [25:23] in
+    /// RD_REPEAT_DATA0 (efuse +0x30) has odd parity (IDF v5.5.4
+    /// `soc/esp32c61/register/soc/efuse_reg.h:275-282`; word at `:162`).
+    /// Boot-path enforcement itself is guest-ROM territory.
     pub fn flash_encryption_enabled(&self) -> bool {
-        efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+        efuse_flash_encryption_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_C61)
     }
 
-    /// SECURE_BOOT_EN: RD_REPEAT_DATA2 (+0x38) bit 20 (`efuse_reg.h:436-442`).
+    /// SECURE_BOOT_EN: RD_REPEAT_DATA1 (+0x34) bit 26 (`efuse_reg.h:368-374`).
     /// On the C61 this is the Secure Boot V2 enable; there is no V1 field, so
     /// `secure_boot_v1_enabled` is permanently false (SBV1 digest derivation
     /// remains the library-level `esp_periph::sbv1_abstract` helper).
     pub fn secure_boot_v2_enabled(&self) -> bool {
-        efuse_secure_boot_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+        efuse_secure_boot_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_C61)
     }
 
     pub fn secure_boot_v1_enabled(&self) -> bool { false }
 
+    /// SECURE_BOOT_AGGRESSIVE_REVOKE: RD_REPEAT_DATA1 (+0x34) bit 27
+    /// (`efuse_reg.h:375-382`).
+    pub fn secure_boot_aggressive_revoke_enabled(&self) -> bool {
+        efuse_secure_boot_aggressive_revoke_enabled(&self.efuse, &EFUSE_SEC_LAYOUT_C61)
+    }
+
     /// Hardware XTS key from the purpose-XTS_AES_128_KEY block (the only FE
     /// key purpose the C61 defines, `esp_efuse_chip.h:66`); see
-    /// `esp_periph::efuse_xts_key`.
+    /// `esp_periph::efuse_xts_key`. KEY_PURPOSE_0 sits at RD_REPEAT_DATA1
+    /// [3:0] on the C61 (`efuse_reg.h:319-325`).
     pub fn xts_flash_key(&self) -> Option<Vec<u8>> {
-        efuse_xts_key(&self.efuse, &EFUSE_SEC_LAYOUT_4BIT)
+        efuse_xts_key(&self.efuse, &EFUSE_SEC_LAYOUT_C61)
     }
 
     pub fn uart_route(&self, port: usize) -> esp_soc::uart::UartRoute {
@@ -986,6 +1014,10 @@ impl Peripherals {
         if addr == PERIPH_BASE + 0x96034 && v & 2 != 0 { self.ledc = Ledc::new(LedcLayout::C6); }
         // (No PCR PWM_CONF on the C61 — the C6 MCPWM reset hook at +0x9c is gone with the device.)
         if addr == PERIPH_BASE + 0x9613c && v & 2 != 0 { self.etm.reset(); self.etm_drain_counters(); } // ETM_CONF +0x13c (pcr_reg.h:2122)
+        // PCR_ECDSA_CONF +0xbc, ECDSA_RST_EN bit 1 (pcr_reg.h:1380): the pulse
+        // ecdsa_ll_reset_register (ecdsa_ll.h:96-104) and the ROM's
+        // ets_ecdsa_verify both drive before polling STATE==IDLE.
+        if addr == PERIPH_BASE + 0x960bc && v & 2 != 0 { self.ecdsa.reset(); }
         let fx = mmio::write32(self, addr, v);
         if (0x6001_3000..=0x6001_3014).contains(&addr) { self.etm_drain_counters(); }
         // One test covers every effect, as the SPI test alone did before RX existed.
@@ -1074,32 +1106,34 @@ impl Peripherals {
 
     /// Fire every event the sources raised since the last dispatch, in source order: timer
     /// alarms (every autoreload match, counted in `Timer::alarm_fires`), systimer compares,
-    /// MCPWM timer/compare matches, then GPIO edges still queued for the pulse counter (peeked,
+    /// then GPIO edges still queued for the pulse counter (peeked,
     /// not drained — `bus.rs` drains them for PCNT right after). The bus calls this in the same
     /// tick round that delivered the events, and alarm deadlines bound that round, so a toggle
     /// lands at its alarm tick and a capture reads the count of that round.
     pub fn etm_dispatch(&mut self) -> bool {
         let mut changed = false;
         let on = self.etm.any_enabled();
+        // C61 ids (IDF v5.5.4 soc/esp32c61/include/soc/soc_etm_source.h):
+        // TG{g}_EVT_CNT_CMP_TIMER0 at 49 + 2g (:57-60; the TIMER1 ids 50/52 exist in
+        // the header but this chip has one timer per group — soc_caps.h:373 — and
+        // TIMER_LL_ETM_EVENT_TABLE is [2][1], hal/esp32c61/include/hal/timer_ll.h:45-52 —
+        // so t[1] stays drained), SYSTIMER cmp at 53 + c (:61-63).
         for g in 0..2 {
             let fires = std::mem::take(&mut self.timg[g].t[0].alarm_fires);
-            self.timg[g].t[1].alarm_fires = 0;   // timer 1 has no ETM event on this chip
-            if on { for _ in 0..fires { changed |= self.etm_fire((48 + g) as u16); } }
+            self.timg[g].t[1].alarm_fires = 0;   // timer 1 not modelled on this chip (see above)
+            if on { for _ in 0..fires { changed |= self.etm_fire((49 + 2 * g) as u16); } }
         }
         let sys = std::mem::take(&mut self.systimer.etm_fires);
-        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((50 + c) as u16); } } }
-        let mp = std::mem::take(&mut self.mcpwm.etm_fires);
-        if on {
-            for t in 0..3 {
-                for _ in 0..mp[t] { changed |= self.etm_fire((61 + t) as u16); }
-                for _ in 0..mp[3 + t] { changed |= self.etm_fire((64 + t) as u16); }
-                for oper in 0..3 { for cmp in 0..2 { for _ in 0..mp[6 + oper * 2 + cmp] { changed |= self.etm_fire((67 + oper + 3 * cmp) as u16); } } }
-            }
-        }
-        // SARADC DIGI monitor thresholds (89..92, soc_etm_source.h:96-99;
+        if on { for (c, &fires) in sys.iter().enumerate() { for _ in 0..fires { changed |= self.etm_fire((53 + c) as u16); } } }
+        // The C61 has no MCPWM ETM ids (soc_etm_source.h defines none; no
+        // SOC_MCPWM_SUPPORTED in soc_caps.h — see C61-DELTA.md), so the shared
+        // model's counters are drained without firing: ids 61.. on this chip are
+        // ADC/REGDMA events (:69-79), not C6 MCPWM TEZ/TEP/TEA/TEB.
+        let _ = std::mem::take(&mut self.mcpwm.etm_fires);
+        // SARADC DIGI monitor thresholds (57..60, soc_etm_source.h:65-68;
         // [above0, above1, below0, below1] from SarAdc::monitor_compare).
         let th = std::mem::take(&mut self.adc.etm_thres_fires);
-        if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((89 + i) as u16); } } }
+        if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((57 + i) as u16); } } }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {
@@ -1345,8 +1379,11 @@ mod etm_tests {
     }
 
     fn bind_gpio_task(p: &mut Peripherals, pin: u32) {
-        // GPIO_EXT_ETM_TASK_P0_CFG (GPIO + 0xfa0): pin's byte = en | channel 0 << 1.
-        p.write32(GPIO + 0xfa0, 1 << (8 * (pin % 4)));
+        // GPIO_EXT_ETM_TASK_Pn_CFG (DR_REG_GPIO_EXT_BASE 0x60091e00 + 0x158 + 4*(pin/5),
+        // gpio_ext_reg.h:209; IDF hal gpio_etm_ll.h): five pins per word, pin%5 in a
+        // 6-bit field — sel [2:0] at 6*k, enable at 6*k+5. Bind to channel 0.
+        let k = pin % 5;
+        p.write32(GPIO + 0xf58 + 4 * (pin / 5), 1 << (6 * k + 5));
         p.write32(GPIO + 0x24, 1 << pin);                    // ENABLE_W1TS
     }
 
@@ -1381,7 +1418,7 @@ mod etm_tests {
         let mut p = Peripherals::new([0; 6]);
         alarm_timer(&mut p);
         bind_gpio_task(&mut p, 1);
-        wire(&mut p, 0, 48, 17, true);                       // TG0 alarm -> GPIO toggle ch0
+        wire(&mut p, 0, 49, 17, true);                       // TG0 alarm (49, soc_etm_source.h:57) -> GPIO toggle ch0
         p.tick(16_000 * 3 + 8_000);                          // 350 steps: alarms at 100/200/300
         assert!(p.etm_dispatch());
         assert_eq!(p.read32(GPIO + 0x04) & 2, 2, "three toggles from low");
@@ -1391,11 +1428,56 @@ mod etm_tests {
     }
 
     #[test]
+    fn c61_gptimer_alarm_toggles_gpio_at_event_49() {
+        // C61 silicon: TG0_EVT_CNT_CMP_TIMER0 = 49 (IDF v5.5.4
+        // soc/esp32c61/include/soc/soc_etm_source.h:57), not the C6's 48.
+        let mut p = Peripherals::new([0; 6]);
+        alarm_timer(&mut p);
+        bind_gpio_task(&mut p, 1);
+        wire(&mut p, 0, 49, 17, true);                       // TG0 alarm -> GPIO toggle ch0
+        p.tick(16_000 * 3 + 8_000);                          // 350 steps: alarms at 100/200/300
+        assert!(p.etm_dispatch());
+        assert_eq!(p.read32(GPIO + 0x04) & 2, 2, "three toggles from low at C61 event 49");
+    }
+
+    #[test]
+    fn c61_systimer_cmp_sets_gpio_at_event_53() {
+        // C61 silicon: SYSTIMER_EVT_CNT_CMP0 = 53 (soc_etm_source.h:61), not the C6's 50.
+        let mut p = Peripherals::new([0; 6]);
+        bind_gpio_task(&mut p, 1);
+        wire(&mut p, 0, 53, 1, true);                        // SYSTIMER cmp0 -> GPIO set ch0
+        p.write32(SYSTIMER, (1 << 30) | (1 << 24));
+        p.write32(SYSTIMER + 0x20, 1600);
+        p.write32(SYSTIMER + 0x34, 0);
+        p.write32(SYSTIMER + 0x50, 1);                       // COMP0_LOAD
+        p.tick(16_000);                                      // 1600 systimer ticks at /10
+        p.etm_dispatch();
+        assert_eq!(p.read32(GPIO + 0x04) & 2, 2, "systimer cmp0 set GPIO at C61 event 53");
+    }
+
+    #[test]
+    fn c61_guest_gpio_ext_binding_toggles_pin20_at_event_49() {
+        // The c61-sec fixture's exact binding path (tools/c61-sec/main/main.c
+        // stage_etm, pin 20): IDF gpio_etm_task_add_gpio writes GPIO_EXT
+        // ETM_TASK_P4_CFG at 0x60091e00+0x168 (pin 20: group 4, field 0 —
+        // enable bit 5, sel channel bits [2:0], gpio_ext_reg.h:509ff /
+        // hal/esp32c61 gpio_etm_ll.h), NOT the canonical C6 word at GPIO+0xfa0.
+        let mut p = Peripherals::new([0; 6]);
+        alarm_timer(&mut p);
+        p.write32(0x6009_1e00 + 0x168, 1 << 5);              // pin20 -> task ch0, enabled
+        p.write32(GPIO + 0x24, 1 << 20);
+        wire(&mut p, 0, 49, 17, true);                       // TG0 alarm -> GPIO toggle ch0
+        p.tick(16_000 * 3 + 8_000);
+        assert!(p.etm_dispatch());
+        assert_eq!(p.read32(GPIO + 0x04) & (1 << 20), 1 << 20, "pin20 toggled via GPIO_EXT binding");
+    }
+
+    #[test]
     fn disabled_channel_does_not_fire() {
         let mut p = Peripherals::new([0; 6]);
         alarm_timer(&mut p);
         bind_gpio_task(&mut p, 1);
-        wire(&mut p, 0, 48, 17, true);
+        wire(&mut p, 0, 49, 17, true);
         p.write32(ETM + 0x08, 1);                            // CH_ENA_AD0_CLR ch0
         p.tick(32_000);
         p.etm_dispatch();
@@ -1408,8 +1490,8 @@ mod etm_tests {
         p.write32(TIMG0, (1 << 31) | (1 << 30) | (80 << 13));   // EN|INC, no alarm
         p.write32(TIMG0 + 0x18, 0);
         p.write32(TIMG0 + 0x20, 0);
-        p.write32(GPIO + 0xf60, 0x80);                       // event ch0 <- pin 0, enabled
-        wire(&mut p, 0, 1, 96, true);                        // rise ch0 -> TG0 capture
+        p.write32(GPIO + 0xf18, 0x80);                       // GPIO_EXT_ETM_EVENT_CH0_CFG (EXT+0x118, gpio_ext_reg.h:57): pin 0, enabled
+        wire(&mut p, 0, 1, 85, true);                        // rise ch0 -> TG0 capture (TG0_TASK_CNT_CAP_TIMER0=85, soc_etm_source.h:195)
         p.tick(16_000 * 5);                                  // 500 counter steps
         assert!(p.gpio.set_input(0, false));
         assert!(p.gpio.set_input(0, true));
@@ -1423,7 +1505,7 @@ mod etm_tests {
     fn systimer_compare_sets_gpio() {
         let mut p = Peripherals::new([0; 6]);
         bind_gpio_task(&mut p, 2);
-        wire(&mut p, 0, 50, 1, true);                        // SYSTIMER cmp0 -> GPIO set ch0
+        wire(&mut p, 0, 53, 1, true);                        // SYSTIMER cmp0 (53, soc_etm_source.h:61) -> GPIO set ch0
         p.write32(SYSTIMER, (1 << 30) | (1 << 24));
         p.write32(SYSTIMER + 0x20, 1600);
         p.write32(SYSTIMER + 0x34, 0);
@@ -1434,28 +1516,33 @@ mod etm_tests {
     }
 
     #[test]
-    fn mcpwm_tez_stops_gptimer() {
+    fn c61_mcpwm_counters_are_drained_not_fired() {
+        // C61 soc_etm_source.h defines no MCPWM ids (C6 TEZ was 61; here 61 is
+        // ADC_EVT_RESULT_DONE0, :69): a wrap counted by the shared model must not
+        // fire channel traffic, and the channel warns as unmodelled.
         let mut p = Peripherals::new([0; 6]);
         alarm_timer(&mut p);
+        bind_gpio_task(&mut p, 1);
         p.mcpwm.clock_enabled = true;
         p.mcpwm.source_hz = 80_000_000;
         Device::write(&mut p.mcpwm, 0, 15);
         Device::write(&mut p.mcpwm, 4, (99 << 8) | 9);
         Device::write(&mut p.mcpwm, 8, 2 | (1 << 3));
-        wire(&mut p, 0, 61, 92, true);                       // MCPWM TEZ t0 -> TG0 stop
+        wire(&mut p, 0, 61, 17, true);                       // old C6 TEZ id -> GPIO toggle ch0
+        assert_eq!(p.etm.warned & 1, 1, "event 61 unmodelled on C61");
         Device::tick(&mut p.mcpwm, 16_000);                  // one wrap
-        assert_ne!(p.timg[0].t[0].config & (1 << 31), 0, "still running before dispatch");
         p.etm_dispatch();
-        assert_eq!(p.timg[0].t[0].config & (1 << 31), 0, "TEZ stopped the timer at its tick");
+        assert_eq!(p.read32(GPIO + 0x04) & 2, 0, "no toggle from drained MCPWM counters");
+        assert_ne!(p.timg[0].t[0].config & (1 << 31), 0, "timer still running");
     }
 
     #[test]
     fn adc_monitor_above_thresh_sets_gpio() {
-        // ADC_EVT_EQ_ABOVE_THRESH0 (89) -> GPIO0 set: mon0 watches unit0 ch0
+        // ADC_EVT_EQ_ABOVE_THRESH0 (57, soc_etm_source.h:65) -> GPIO0 set: mon0 watches unit0 ch0
         // (channel field (0<<3)|0), HIGH 0x700; DIGI item0 converts ch0=0x800.
         let mut p = Peripherals::new([0; 6]);
         bind_gpio_task(&mut p, 0);
-        wire(&mut p, 0, 89, 1, true);
+        wire(&mut p, 0, 57, 1, true);
         Device::write(&mut p.adc, 0x18, 3 << 18); // item0: atten3 ch0 unit0
         p.adc.analog.set_raw(1, 0x800); // C61 ADC1 ch0 = GPIO1 (adc_channel.h:8-11)
         Device::write(&mut p.adc, 0x34, (0x700 << 5) | (0x100 << 18)); // THRES0_CTRL
@@ -1470,9 +1557,9 @@ mod etm_tests {
     #[test]
     fn unmodelled_enabled_channel_is_flagged() {
         let mut p = Peripherals::new([0; 6]);
-        wire(&mut p, 5, 25, 17, true);                       // LEDC duty-end event: unmodelled
+        wire(&mut p, 5, 25, 17, true);                       // ZERO_DET_POS0 event (25, soc_etm_source.h:33): unmodelled (no ana_cmpr model)
         assert_eq!(p.etm.warned >> 5 & 1, 1);
-        wire(&mut p, 6, 48, 17, true);                       // modelled pair stays quiet
+        wire(&mut p, 6, 49, 17, true);                       // modelled pair stays quiet
         assert_eq!(p.etm.warned >> 6 & 1, 0);
     }
 }
@@ -1499,11 +1586,11 @@ mod flash_encryption_tests {
             p.write32(EFUSE + 4 * i as u32, u32::from_le_bytes(*w));
         }
         p.write32(EFUSE + 0x1d4, (4 << 2) | 2); // PGM_CMD block 4 (KEY0)
-        p.write32(EFUSE + 8, (1 << 18) | (4 << 24)); // CNT=001, KEY_PURPOSE_0=XTS_AES_128_KEY
-        p.write32(EFUSE + 12, 1 << 20); // SECURE_BOOT_EN
+        p.write32(EFUSE + 4, 1 << 23); // PGM_DATA1 -> RD_REPEAT_DATA0 (+0x30): CNT=001 [25:23]
+        p.write32(EFUSE + 8, (1 << 26) | (1 << 27) | 4); // PGM_DATA2 -> RD_REPEAT_DATA1 (+0x34): SECURE_BOOT_EN|AGGRESSIVE|KP0=4
         p.write32(EFUSE + 0x1d4, 2); // PGM_CMD block 0
-        assert!(p.flash_encryption_enabled() && p.secure_boot_v2_enabled() && !p.secure_boot_v1_enabled());
-        assert_ne!(p.read32(EFUSE + 0x38) & (1 << 20), 0, "SECURE_BOOT_EN guest readback");
+        assert!(p.flash_encryption_enabled() && p.secure_boot_v2_enabled() && p.secure_boot_aggressive_revoke_enabled() && !p.secure_boot_v1_enabled());
+        assert_ne!(p.read32(EFUSE + 0x34) & (1 << 26), 0, "SECURE_BOOT_EN guest readback");
         assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>());
         // C61: no XTS_AES register block in the IDF v5.5.4 esp32c61 headers (no base macro,
         // no xts_aes_reg.h) — the flash_enc device is unmounted, so the mounted-cipher part
@@ -1513,8 +1600,37 @@ mod flash_encryption_tests {
         assert_eq!(p.read32(XTS + 0x3fc) & 0x7ff, 0x40, "SPI_MEM DATE at +0x3fc via spi0");
         // Even CNT parity refuses the helper-level enable.
         p.write32(EFUSE + 0x1d4, 1); // READ_CMD clears PGM window
-        p.write32(EFUSE + 8, 1 << 19);
+        p.write32(EFUSE + 4, 0b011 << 23); // CNT=011 after the OR-burn: even parity
         p.write32(EFUSE + 0x1d4, 2);
         assert!(!p.flash_encryption_enabled(), "even SPI_BOOT_CRYPT_CNT parity");
+    }
+
+    /// C61 silicon security-field positions (evidence E5): SPI_BOOT_CRYPT_CNT
+    /// [25:23] in RD_REPEAT_DATA0 (+0x30, IDF v5.5.4
+    /// soc/esp32c61/register/soc/efuse_reg.h:275-282), KEY_PURPOSE_0 [3:0] and
+    /// SECURE_BOOT_EN [26] in RD_REPEAT_DATA1 (+0x34, :319-325,368-374). At the
+    /// cloned C6 positions (CNT [20:18]@+0x34, SB_EN bit20@+0x38,
+    /// KP0 [27:24]@+0x34) none of these decode and this fails.
+    #[test]
+    fn c61_security_fields_decode_at_silicon_positions() {
+        let mut p = Peripherals::new([0; 6]);
+        assert!(!p.flash_encryption_enabled() && !p.secure_boot_v2_enabled());
+        assert_eq!(p.xts_flash_key(), None);
+        // KEY0 storage (keyfile 0x00..0x1f, reversed in storage) at 0x9c.
+        let storage: Vec<u8> = (0..32u8).collect::<Vec<_>>().into_iter().rev().collect();
+        for (i, w) in storage.as_chunks::<4>().0.iter().enumerate() {
+            p.efuse.ram.write(0x9c + 4 * i as u32, u32::from_le_bytes(*w));
+        }
+        p.efuse.ram.write(0x30, 1 << 23); // SPI_BOOT_CRYPT_CNT = 001 (odd parity)
+        p.efuse.ram.write(0x34, (1 << 26) | 4); // SECURE_BOOT_EN | KEY_PURPOSE_0=XTS_AES_128_KEY
+        assert!(p.flash_encryption_enabled(), "CNT=001 at +0x30[25:23] enables flash encryption");
+        assert!(p.secure_boot_v2_enabled(), "SECURE_BOOT_EN bit26 at +0x34");
+        assert!(!p.secure_boot_aggressive_revoke_enabled(), "AGGRESSIVE bit27 at +0x34 clear");
+        p.efuse.ram.write(0x34, (1 << 26) | (1 << 27) | 4);
+        assert!(p.secure_boot_aggressive_revoke_enabled(), "SECURE_BOOT_AGGRESSIVE_REVOKE bit27 at +0x34 (efuse_reg.h:375-382)");
+        assert_eq!(p.xts_flash_key().unwrap(), (0..32u8).collect::<Vec<_>>(), "KP0=4 at +0x34[3:0] selects KEY0");
+        // Even parity at the silicon position disables again.
+        p.efuse.ram.write(0x30, 0b011 << 23);
+        assert!(!p.flash_encryption_enabled(), "CNT=011 at +0x30[25:23] has even parity");
     }
 }

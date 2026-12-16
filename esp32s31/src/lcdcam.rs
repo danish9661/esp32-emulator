@@ -30,9 +30,14 @@
 //!   LCD_UNDERRUN and bit 5 CAM_OVERFLOW, and INT_RAW is RO/WTC (:1158+).
 //! - Clocks live in HP_SYS_CLKRST, not a SYSTEM word: LCDCAM_CTRL0 at BASE+0x14c
 //!   (APB_CLK_EN 0, APB_RST_EN 1, SYS_CLK_EN 2, RST_EN 3, FORCE_NORST 4;
-//!   `hp_sys_clkrst_reg.h:3347-3385`, BASE 0x2058_7000). The LCD/CAM source/divider
-//!   words at +0x150/+0x154/+0x158 (:3387-3505) stay plain bus storage here; the
-//!   divider fields also exist in LCD_CLOCK and drive the cadence calc.
+//!   `hp_sys_clkrst_reg.h:3347-3385`, BASE 0x2058_7000). The LCD source/divider
+//!   words at +0x150/+0x154 (:3387-3465) stay plain bus storage here; the
+//!   divider fields also exist in LCD_CLOCK and drive the cadence calc. The CAM
+//!   word at +0x158 (CAM_CLK_SRC_SEL[1:0] :3471, CAM_CLK_EN bit 2 :3478) is
+//!   modelled (`cam_clock_write`): on the S31 `cam_ll_enable_clk` /
+//!   `cam_ll_select_clk_src` write there (esp_hal_cam cam_ll.h:75-105), never
+//!   to CAM_CTRL[30:29], so the capture-active gate accepts CAM_CLK_EN here
+//!   as well as the S3-shaped CAM_CLK_SEL field below.
 //!
 //! IRQ source ETS_LCD_CAM_INTR_SOURCE = 13 (`include/soc/interrupts.h:32`, counted
 //! from ETS_SYS_ICM=0; UART0=9/TWAI0=18 cross-check the existing `src::` constants).
@@ -61,6 +66,7 @@ use std::collections::VecDeque;
 pub struct LcdCam {
     pub ram: RegRam,
     clock: u32,
+    cam_clk_word: u32,
     pub lcd_clock: u32,
     pub cam_ctrl: u32,
     pub cam_ctrl1: u32,
@@ -112,7 +118,7 @@ impl LcdCam {
         let mut ram = RegRam::new();
         ram.write(0xfc, 38_814_224); // LCDCAM_LC_DATE default (lcd_cam_reg.h:1300)
         Self {
-            ram, clock: 0, lcd_clock: 0, cam_ctrl: 0, cam_ctrl1: 0, lcd_user: 0, lcd_misc: 0,
+            ram, clock: 0, cam_clk_word: 0, lcd_clock: 0, cam_ctrl: 0, cam_ctrl1: 0, lcd_user: 0, lcd_misc: 0,
             lcd_vertical: 0, lcd_horizontal: 0, lcd_rgb_ctrl: 0, lcd_first_cmd: 0, lcd_latter_cmd: 0,
             int_raw: 0, int_ena: 0, running: false, cam_active: false, cam_clock_active: false,
             cam_frame: None, frame_cycles: crate::periph::CPU_HZ / 10, acc: 0, frames: 0, dropped: 0,
@@ -155,9 +161,24 @@ impl LcdCam {
         self.running
     }
 
-    /// Capture clocked and consuming: SYS_CLK on, CAM_CLK_SEL (CAM_CTRL[30:29])
-    /// non-zero (zero disables XCLK), and capture started or CAM_VSYNC interrupt
-    /// enabled — the S3 `refresh_cam_active` formula, field-identical here.
+    /// HP_SYS_CLKRST LCDCAM_CAM_CTRL0 (BASE+0x158): CAM_CLK_EN (bit 2) plus
+    /// CAM_CLK_SRC_SEL[1:0] (0 XTAL / 1 PLL160M / 2 APLL; hp_sys_clkrst_reg.h:3470-3478).
+    /// `cam_ll_enable_clk`/`cam_ll_select_clk_src` write this word on the S31
+    /// (esp_hal_cam cam_ll.h:75-105); the v6.1 DVP guest leaves CAM_CTRL[30:29]
+    /// at zero, so this enable is the sourced clock gate for capture.
+    pub fn cam_clock_write(&mut self, value: u32) {
+        self.cam_clk_word = value;
+        self.refresh_cam_active();
+    }
+
+    pub fn cam_clock_read(&self) -> u32 {
+        self.cam_clk_word
+    }
+
+    /// Capture clocked and consuming: SYS_CLK on, a CAM clock selected
+    /// (CAM_CTRL[30:29] non-zero — zero disables XCLK — or the HP_SYS CAM_CLK_EN
+    /// above, the path the v6.1 S31 guest actually programmes), and capture
+    /// started or CAM_VSYNC interrupt enabled.
     pub fn cam_active(&self) -> bool {
         self.cam_active
     }
@@ -170,6 +191,25 @@ impl LcdCam {
     }
 
     pub fn cam_frame(&self) -> Option<&std::sync::Arc<Vec<u8>>> { self.cam_frame.as_ref() }
+
+    /// Deterministic synthetic DVP frame of `len` bytes for a board with no
+    /// camera sensor model: pixel `p` (2 bytes, little-endian) carries the
+    /// value `p`, so every guest buffer checksum is reproducible. This is the
+    /// sourced fallback the S31 needs because its boards carry no SCCB sensor
+    /// (`BoardModel::camera_frame` = None) and the v6.1 DVP guest performs no
+    /// SCCB init — the S3 precedent is `HostFrameSource::frame` delivering a
+    /// black frame for a configured sensor with no host picture
+    /// (esp_soc::camera::HostFrameSource); here the frame length comes from
+    /// the guest's own GDMA IN descriptor chain capacity, which is exactly
+    /// the frame size the driver allocated (`fb_size_in_bytes`).
+    pub fn synthetic_cam_frame(len: usize) -> std::sync::Arc<Vec<u8>> {
+        let mut frame = vec![0u8; len];
+        for (i, b) in frame.iter_mut().enumerate() {
+            let p = (i / 2) as u32;
+            *b = if i % 2 == 0 { (p & 0xff) as u8 } else { ((p >> 8) & 0xff) as u8 };
+        }
+        std::sync::Arc::new(frame)
+    }
 
     /// Stage the board's next sensor frame; `SocBus::cam_step` then scatters
     /// it into the AXI-GDMA IN channel of trigger 0 (CAM0) at the DVP cadence.
@@ -187,7 +227,7 @@ impl LcdCam {
     }
 
     fn refresh_cam_active(&mut self) {
-        let clk = self.sys_on() && (self.cam_ctrl >> 29) & 3 != 0;
+        let clk = self.sys_on() && ((self.cam_ctrl >> 29) & 3 != 0 || self.cam_clk_word & (1 << 2) != 0);
         self.cam_active = clk && (self.running || self.int_ena & (1 << 2) != 0);
         self.cam_clock_active = clk && (self.cam_active || self.cam_frame.is_some());
     }
@@ -495,6 +535,27 @@ mod tests {
         assert!(cam.running(), "start latch survives clock gating");
         cam.clock_write(0b101);
         assert!(cam.cam_active(), "SYS_CLK back on reactivates");
+    }
+
+    /// The S31 HP_SYS CAM clock word (hp_sys_clkrst_reg.h:3470-3478,
+    /// esp_hal_cam cam_ll.h:75-105): CAM_CLK_EN (bit 2) at +0x158 sources the
+    /// capture clock even though the v6.1 guest leaves CAM_CTRL[30:29] at
+    /// zero (`no clock` in lcd_cam_reg.h:158-164) — the shape the camcap2
+    /// boot presents (CAM_CTRL=0x100 VS_EOF_EN only). Clearing CAM_CLK_EN
+    /// deactivates again; the word reads back verbatim.
+    #[test]
+    fn camera_hp_sys_cam_clock_enables_capture_without_cam_clk_sel() {
+        let mut cam = clocked();
+        cam.cam_clock_write((1 << 2) | 1); // CAM_CLK_EN | PLL160M sel
+        assert_eq!(cam.cam_clock_read(), 0b101);
+        assert!(!cam.cam_active(), "clock selected but not started");
+        cam.write(0x08, 1 << 29); // CAM_START
+        assert!(cam.running() && cam.cam_active() && cam.cam_clock_active(), "HP_SYS CAM clock sources capture");
+        cam.cam_clock_write(1); // sel kept, CAM_CLK_EN dropped
+        assert!(!cam.cam_active() && !cam.cam_clock_active(), "CAM_CLK_EN off gates capture");
+        assert!(cam.running(), "start latch survives clock deselect");
+        cam.cam_clock_write((1 << 2) | 3); // DEFAULT sel=3 as the guest writes it
+        assert!(cam.cam_active(), "guest DEFAULT select still clocks capture");
     }
 
     /// The HP_SYS_CLKRST LCDCAM_CTRL0 gate: unclocked MMIO reads zero and drops

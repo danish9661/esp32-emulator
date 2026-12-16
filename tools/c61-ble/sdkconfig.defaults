@@ -1,0 +1,15 @@
+# Pinned config for the ESP32-C61 NimBLE peripheral fixture (ESP-IDF
+# v5.5.4, target esp32c61). Base config mirrors the IDF v5.5.4
+# NimBLE_GATT_Server example (BT + NimBLE host, no 5.0 features); the
+# C61 controller is the embedded NimBLE controller
+# (SOC_ESP_NIMBLE_CONTROLLER=1, soc_caps.h:529), whose transport the
+# engine models natively (esp32c61/src/ble.rs). Flash size 4MB matches
+# the engine CLI default (--flash-mb 4).
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="c61-ble-1"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n

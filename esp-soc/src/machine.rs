@@ -77,8 +77,40 @@ pub struct HostIo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostEnd { ExitOn, Timeout }
 
+/// What one real-time pacing check decided.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RtPace {
+    /// Emulated time is ahead of the target instant: sleep this long.
+    Sleep(std::time::Duration),
+    /// Emulated time is behind: `lag` past the target in wall-equivalent seconds, `scaled` the
+    /// target instant itself (the resync origin), and `resync` when the lag is over half a second.
+    Behind { lag: std::time::Duration, scaled: std::time::Duration, resync: bool },
+    /// Inside the slack around the target instant: nothing to do.
+    OnTime,
+}
+
+/// The pacing comparison as a pure function of the emulated and wall clocks. The target instant is
+/// `emulated / requested`: by the time the wall clock reaches it, the guest must have produced
+/// exactly `emulated` seconds at the requested rate. The legacy 2 ms ahead-slack, 50 ms behind-report and 500 ms resync
+/// thresholds apply unchanged in that scaled domain — at `requested == 1.0` the scaled instant is
+/// the emulated clock itself (byte-identical legacy behaviour, via the shortcut below) and the
+/// resync fires past 500 ms of lag *at the requested rate*. An unusable rate (non-finite, <= 0)
+/// paces as 1.0, and the rate is clamped so the scaling can never overflow a `Duration`.
+pub fn rt_pace_decision(emulated: std::time::Duration, wall: std::time::Duration, requested: f64) -> RtPace {
+    let requested = if requested.is_finite() && requested > 0.0 { requested.clamp(1e-6, 1e9) } else { 1.0 };
+    let scaled = if requested == 1.0 { emulated } else { emulated.div_f64(requested) };
+    if scaled > wall + std::time::Duration::from_millis(2) { RtPace::Sleep(scaled - wall) }
+    else if wall > scaled + std::time::Duration::from_millis(50) {
+        RtPace::Behind { lag: wall - scaled, scaled, resync: wall > scaled + std::time::Duration::from_millis(500) }
+    } else { RtPace::OnTime }
+}
+
 pub struct Realtime {
     pub enabled: bool,
+    /// Requested pacing rate in emulated seconds per wall second (1.0 = real time). The achieved
+    /// rate is `min(requested_speed, uncapped engine throughput)`; `speed` below keeps measuring
+    /// the achieved rate over the last second or more.
+    pub requested_speed: f64,
     wall_start: Option<std::time::Instant>,
     last_check: u64,
     pub behind: f64,
@@ -226,7 +258,7 @@ impl<S: Soc> Machine<S> {
             script: Script { events: Vec::new(), pos: 0, log: true, knob_next: 0, uart0_seen: Vec::new(), wait_mark: None }, max_cycles: u64::MAX,
             console: Console { all: Vec::new(), usb: Vec::new(), uart0: Vec::new(), mask: 3, web_mask: 7, prefix: false, capture: false },
             camera_input: None, net_tap: None, web: None, host: HostIo::default(), ws: WebState { last_push_cycles: 0, push_interval: 0, audio_sent: 0, ring_updates: 0, grid_updates: Vec::new(), px_pending: 0, px_sent: 0, px_deferred: false, px_sent_extra: Vec::new(), panels_announced: 0, cam_pushed: u64::MAX, cam_sent: false, gpio_trace: None, trace_gen: 0, trace_sent: 0, trace_state: false },
-            rt: Realtime { enabled: false, wall_start: None, last_check: 0, behind: 0.0, resyncs: 0, speed: None, speed_mark: None, log: false, log_last: None, log_insns: (0, 0) },
+            rt: Realtime { enabled: false, requested_speed: 1.0, wall_start: None, last_check: 0, behind: 0.0, resyncs: 0, speed: None, speed_mark: None, log: false, log_last: None, log_insns: (0, 0) },
             debug_rom: false, cost: None, model_accesses: Vec::new(), approximate_jit_timing: None, approximate_jit_frontiers: false, model_ready_at: vec![0; S::CORES], model_stop: None, model_attach_error: None,
         }
     }
@@ -381,10 +413,15 @@ impl<S: Soc> Machine<S> {
             }
             if dbg { eprintln!("[emu] rom: back-filled {} initialiser blocks into ROM from table {:#x}..{:#x}", n, ds, de); }
         }
-        // C3 rev3 btdm_controller_rom_data_init (0x40002d20) copies this
-        // initializer through a ROM pointer, outside the reset-handler table.
-        // The ELF contains .data_btdm at its RAM address but omits that ROM copy.
-        if S::NAME == "esp32c3" {
+        // C3 rev3 btdm_controller_rom_data_init (0x40002d20) and classic
+        // esp32 btdm_r_data_init (rev300 ROM 0x4001002c: memcpy of
+        // _data_end_btdm-_data_start_btdm bytes from *_data_start_btdm_rom)
+        // copy this initializer through a ROM pointer, outside the
+        // reset-handler table. The ELF contains .data_btdm at its RAM
+        // address but omits that ROM copy; without the back-fill the copy
+        // zeroes the RAM image (unloaded ROM space reads 0), leaving
+        // r_modules_funcs_p NULL for btdm_rom_ref_init to store through.
+        if S::NAME == "esp32c3" || S::NAME == "esp32" {
             if let (Some(pointer), Some(section)) = (find("_data_start_btdm_rom"), e.sections.iter().find(|s| s.name == ".data_btdm")) {
                 let source = self.bus.read32_unpriced(pointer).map_err(|e| format!("BT initializer pointer: {e:?}"))?;
                 self.bus.load_bytes(source, &section.data)?;
@@ -1410,12 +1447,16 @@ impl<S: Soc> Machine<S> {
                 None => self.rt.speed_mark = Some((now, cycles)),
                 _ => {}
             }
-            if emulated > wall + std::time::Duration::from_millis(2) { std::thread::sleep(emulated - wall); self.rt.behind = 0.0; }
-            else if wall > emulated + std::time::Duration::from_millis(50) {
-                self.rt.behind = (wall - emulated).as_secs_f64();
-                // more than half a second behind: resynchronise (skip the lag) rather than flood the client while catching up
-                if wall > emulated + std::time::Duration::from_millis(500) { self.rt.resyncs += 1; self.rt.wall_start = Some(std::time::Instant::now() - emulated); }
-            } else { self.rt.behind = 0.0; }
+            match rt_pace_decision(emulated, wall, self.rt.requested_speed) {
+                RtPace::Sleep(d) => { std::thread::sleep(d); self.rt.behind = 0.0; }
+                RtPace::Behind { lag, scaled, resync } => {
+                    self.rt.behind = lag.as_secs_f64();
+                    // more than half a second behind (at the requested rate): resynchronise (skip
+                    // the lag) rather than flood the client while catching up
+                    if resync { self.rt.resyncs += 1; self.rt.wall_start = Some(std::time::Instant::now() - scaled); }
+                }
+                RtPace::OnTime => self.rt.behind = 0.0,
+            }
         }
     }
 
@@ -1594,5 +1635,57 @@ impl<S: Soc> Machine<S> {
         let mut out = String::new();
         for (i, c) in self.cores.iter().enumerate() { if i == 0 || !self.core_held[i] { out += &c.dump(i, &sym); } }
         out
+    }
+}
+
+#[cfg(test)]
+mod rt_pace_tests {
+    use super::{rt_pace_decision, RtPace};
+    use std::time::Duration;
+
+    fn ms(n: u64) -> Duration { Duration::from_millis(n) }
+
+    #[test]
+    fn pace_at_1x_matches_legacy_thresholds() {
+        // ahead of the wall clock by more than the 2 ms slack: sleep the excess
+        assert_eq!(rt_pace_decision(ms(100), ms(0), 1.0), RtPace::Sleep(ms(100)));
+        assert_eq!(rt_pace_decision(ms(3), ms(0), 1.0), RtPace::Sleep(ms(3)));
+        // exactly at the slack edge, and inside the 50 ms behind window: on time
+        assert_eq!(rt_pace_decision(ms(2), ms(0), 1.0), RtPace::OnTime);
+        assert_eq!(rt_pace_decision(ms(100), ms(149), 1.0), RtPace::OnTime);
+        // behind by over 50 ms: report the lag, no resync until 500 ms
+        assert_eq!(rt_pace_decision(ms(100), ms(151), 1.0), RtPace::Behind { lag: ms(51), scaled: ms(100), resync: false });
+        assert_eq!(rt_pace_decision(ms(100), ms(600), 1.0), RtPace::Behind { lag: ms(500), scaled: ms(100), resync: false });
+        assert_eq!(rt_pace_decision(ms(100), ms(601), 1.0), RtPace::Behind { lag: ms(501), scaled: ms(100), resync: true });
+    }
+
+    #[test]
+    fn pace_at_2x_and_4x_scales_the_target_instant() {
+        // the same 100 ms of emulated time is due after 50 ms (2x) / 25 ms (4x) of wall time
+        assert_eq!(rt_pace_decision(ms(100), ms(0), 2.0), RtPace::Sleep(ms(50)));
+        assert_eq!(rt_pace_decision(ms(100), ms(0), 4.0), RtPace::Sleep(ms(25)));
+        assert_eq!(rt_pace_decision(ms(100), ms(49), 2.0), RtPace::OnTime);
+        // slow motion: 100 ms of emulated time is due after 200 ms of wall time at 0.5x
+        assert_eq!(rt_pace_decision(ms(100), ms(0), 0.5), RtPace::Sleep(ms(200)));
+        // behind at 2x: lag measured against the scaled instant; a 600 ms wall lag resyncs,
+        // a 400 ms one (on time at 1x) only reports
+        assert_eq!(rt_pace_decision(ms(100), ms(120), 1.0), RtPace::OnTime);
+        assert_eq!(rt_pace_decision(ms(100), ms(120), 2.0), RtPace::Behind { lag: ms(70), scaled: ms(50), resync: false });
+        assert_eq!(rt_pace_decision(ms(100), ms(400), 2.0), RtPace::Behind { lag: ms(350), scaled: ms(50), resync: false });
+        assert_eq!(rt_pace_decision(ms(100), ms(700), 2.0), RtPace::Behind { lag: ms(650), scaled: ms(50), resync: true });
+        // at 4x a 500 ms wall lag over the scaled instant is still short of resync
+        assert_eq!(rt_pace_decision(ms(100), ms(525), 4.0), RtPace::Behind { lag: ms(500), scaled: ms(25), resync: false });
+        assert_eq!(rt_pace_decision(ms(100), ms(526), 4.0), RtPace::Behind { lag: ms(501), scaled: ms(25), resync: true });
+    }
+
+    #[test]
+    fn pace_sanitizes_an_unusable_requested_speed() {
+        // zero, negative, NaN and infinite rates pace exactly as 1.0 (and never panic)
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(rt_pace_decision(ms(100), ms(0), bad), RtPace::Sleep(ms(100)), "requested {bad}");
+        }
+        // absurd magnitudes clamp instead of overflowing the Duration scaling
+        assert!(matches!(rt_pace_decision(ms(1), ms(0), 1e-300), RtPace::Sleep(_)));
+        assert_eq!(rt_pace_decision(ms(1), ms(0), 1e300), RtPace::OnTime);
     }
 }

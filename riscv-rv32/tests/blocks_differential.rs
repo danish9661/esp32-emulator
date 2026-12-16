@@ -23,10 +23,10 @@ const DATA: u32 = RAM + 0x2000;
 /// RAM with a code version per 256-byte page, read-ahead, and a device page whose reads count
 /// and whose writes end the dispatch, as a SoC bus does; so does a read of its last register.
 #[derive(Clone)]
-struct TestBus { ram: Vec<u8>, ver: Vec<u32>, reads: u32, regs: [u32; 4], brk: bool, versions: bool, last_pc: u32, accesses: u64 }
+struct TestBus { ram: Vec<u8>, ver: Vec<u32>, reads: u32, regs: [u32; 4], brk: bool, versions: bool, last_pc: u32, accesses: u64, defer: bool, deferred: bool }
 
 impl TestBus {
-    fn new() -> Self { TestBus { ram: vec![0; RAM_SIZE], ver: vec![0; RAM_SIZE >> 8], reads: 0, regs: [0; 4], brk: false, versions: true, last_pc: 0, accesses: 0 } }
+    fn new() -> Self { TestBus { ram: vec![0; RAM_SIZE], ver: vec![0; RAM_SIZE >> 8], reads: 0, regs: [0; 4], brk: false, versions: true, last_pc: 0, accesses: 0, defer: false, deferred: false } }
     fn off(&self, a: u32, n: usize) -> Option<usize> {
         let o = a.wrapping_sub(RAM) as usize;
         (o.checked_add(n)? <= RAM_SIZE).then_some(o)
@@ -72,6 +72,11 @@ impl Bus for TestBus {
     fn page_versions(&self) -> &[u32] { if self.versions { &self.ver } else { &[] } }
     fn code_page(&mut self, pc: u32) -> u32 { match self.off(pc, 1) { Some(o) => (o >> 8) as u32, None => u32::MAX } }
     fn block_break(&self) -> bool { self.brk }
+    fn defer_armed(&self) -> bool { self.defer }
+    fn defer_access(&mut self, a: u32) -> bool {
+        if self.defer && Self::mmio(a, 4).is_some() { self.deferred = true; true } else { false }
+    }
+    fn deferred(&self) -> bool { self.deferred }
 }
 
 struct Rng(u64);
@@ -403,5 +408,134 @@ fn a_hardware_loop_runs_its_body_count_times_in_blocks() {
         assert_eq!((c.x[10], c.x[11], c.x[12], c.x[13]), (5, 10, 15, 7), "jit {jit}");
         assert_eq!((c.hwlp_count[0], c.pc, c.hwlp_state & 3), (0, CODE + 20, 3), "jit {jit}");
         assert_eq!(c.blocks.builds > 0, jit);
+    }
+}
+
+/// EX133: while deferral is armed a device load stops the run in front of the instruction —
+/// not executed, not counted — in the block loop and in the interpreter fallback alike; once
+/// disarmed the same instructions execute exactly as the oracle runs them.
+#[test]
+fn deferred_access_stops_in_front_of_the_instruction_and_counts_nothing() {
+    // lui s0, MMIO ; lw s1, 0(s0) ; sw s1, 4(s0) ; addi s2, zero, 7
+    let prog = [0x37 | (8 << 7) | (MMIO & 0xffff_f000), i_type(0x03, 2, 9, 8, 0), s_type(2, 8, 9, 4), i_type(0x13, 0, 18, 0, 7)];
+    for jit in [true, false] {
+        let mut bus = TestBus::new();
+        bus.regs[0] = 0x1234_5678;
+        for (k, w) in prog.iter().enumerate() { bus.ram[0x200 + 4 * k..][..4].copy_from_slice(&w.to_le_bytes()); }
+        let mut c = Cpu::new_esp32s31(); c.pc = CODE; c.set_jit(jit);
+        if jit { c.blocks.set_jit_hot(1); }
+        bus.defer = true;
+        let (used, trap) = c.run(&mut bus, 100);
+        assert_eq!((used, trap), (1, None), "only the lui runs while armed, jit {jit}");
+        assert!(bus.deferred, "jit {jit}");
+        assert_eq!((c.pc, c.x[8], c.x[9], c.insn_count), (CODE + 4, MMIO, 0, 1), "jit {jit}");
+        assert_eq!((bus.reads, bus.regs[1]), (0, 0), "neither device access executed, jit {jit}");
+        bus.defer = false; bus.deferred = false;
+        let (mut done, mut guard) = (0u32, 0);
+        while done < 3 && guard < 10 {
+            let (u, t) = c.run(&mut bus, 3 - done);
+            assert_eq!(t, None, "jit {jit}");
+            done += u; guard += 1;
+        }
+        assert_eq!(done, 3, "jit {jit}");
+        assert_eq!(c.x[9], 0x1234_5678 ^ 1, "the device read lands once, jit {jit}");
+        assert_eq!(bus.regs[1], c.x[9], "jit {jit}");
+        assert_eq!(c.x[18], 7, "jit {jit}");
+    }
+}
+
+/// Phase-2 x86 JIT probe: every Native op with edge operands, blocks (hot=1) vs interpreter.
+#[test]
+fn x86_native_ops_match_the_interpreter_on_edge_operands() {
+    let vals: [(u32, u32); 8] = [(0, 0), (1, 31), (0x8000_0000, 0xffff_ffff), (0x7fff_ffff, 2), (12345, 6789), (0xffff_ffff, 0xffffffff), (0x8000_0000, 0xffffffff), (5, 0)];
+    let check = |word: u32, rd: u8, setup: &[(u8, u32)], label: &str| {
+        let prog = [word, 0x0000_006f];
+        let (mut expect, mut got) = (0u32, 0u32);
+        for (n, jit) in [true, false].iter().enumerate() {
+            let mut bus = TestBus::new();
+            for (k, w) in prog.iter().enumerate() { bus.ram[0x200 + 4 * k..][..4].copy_from_slice(&w.to_le_bytes()); }
+            let mut c = Cpu::new();
+            c.pc = CODE;
+            for &(r, v) in setup { c.x[r as usize] = v; }
+            c.set_jit(*jit);
+            if *jit { c.blocks.set_jit_hot(1); }
+            let _ = c.run(&mut bus, 4);
+            if *jit { assert!(c.blocks.compiled() > 0, "{label}: probe never compiled"); }
+            if n == 0 { got = c.x[rd as usize]; } else { expect = c.x[rd as usize]; }
+        }
+        assert_eq!(got, expect, "{label}: word {word:08x} setup {setup:?}");
+    };
+    // M extension: funct7=1
+    for (f3, name) in [(0u32, "mul"), (1, "mulh"), (3, "mulhu"), (4, "div"), (5, "divu"), (6, "rem"), (7, "remu")] {
+        for (a, b) in vals { check(r_type(1, f3, 31, 5, 6), 31, &[(5, a), (6, b)], name); }
+    }
+    // base R-type
+    for (f7, f3, name) in [(0u32, 0u32, "add"), (0x20, 0, "sub"), (0, 1, "sll"), (0, 2, "slt"), (0, 3, "sltu"), (0, 4, "xor"), (0, 5, "srl"), (0x20, 5, "sra"), (0, 6, "or"), (0, 7, "and")] {
+        for (a, b) in vals { check(r_type(f7, f3, 31, 5, 6), 31, &[(5, a), (6, b)], name); }
+    }
+    // zb R-type
+    for (f7, f3, name) in [(0x10u32, 2u32, "sh1add"), (0x10, 4, "sh2add"), (0x10, 6, "sh3add"), (0x20, 7, "andn"), (0x20, 6, "orn"), (0x20, 4, "xnor"),
+                           (5, 4, "min"), (5, 5, "minu"), (5, 6, "max"), (5, 7, "maxu"),
+                           (0x30, 1, "rol"), (0x30, 5, "ror"), (0x24, 1, "bclr"), (0x24, 5, "bext"), (0x34, 1, "binv"), (0x14, 1, "bset")] {
+        for (a, b) in vals { check(r_type(f7, f3, 31, 5, 6), 31, &[(5, a), (6, b)], name); }
+    }
+    // I-type immediates and unary zb forms (imm12: funct6<<5 | rs2-field)
+    for (a, _) in vals {
+        check(i_type(0x13, 0, 31, 5, -123), 31, &[(5, a)], "addi");
+        check(i_type(0x13, 2, 31, 5, -7), 31, &[(5, a)], "slti");
+        check(i_type(0x13, 3, 31, 5, -7), 31, &[(5, a)], "sltiu");
+        check(i_type(0x13, 4, 31, 5, 0x5a5), 31, &[(5, a)], "xori");
+        check(i_type(0x13, 6, 31, 5, 0x123), 31, &[(5, a)], "ori");
+        check(i_type(0x13, 7, 31, 5, 0x1ff), 31, &[(5, a)], "andi");
+        check(i_type(0x13, 1, 31, 5, 17), 31, &[(5, a)], "slli");
+        check(i_type(0x13, 5, 31, 5, 9), 31, &[(5, a)], "srli");
+        check(i_type(0x13, 5, 31, 5, 0x400 | 9), 31, &[(5, a)], "srai");
+        check(i_type(0x13, 1, 31, 5, 0x600), 31, &[(5, a)], "clz");
+        check(i_type(0x13, 1, 31, 5, 0x601), 31, &[(5, a)], "ctz");
+        check(i_type(0x13, 1, 31, 5, 0x604), 31, &[(5, a)], "sext.b");
+        check(i_type(0x13, 1, 31, 5, 0x605), 31, &[(5, a)], "sext.h");
+        check(i_type(0x13, 5, 31, 5, 0x618), 31, &[(5, a)], "rev8");
+        check(i_type(0x13, 5, 31, 5, 0x600 | 13), 31, &[(5, a)], "rori");
+        check(i_type(0x13, 1, 31, 5, 0x480 | 7), 31, &[(5, a)], "bclri");
+        check(i_type(0x13, 1, 31, 5, 0x680 | 7), 31, &[(5, a)], "binvi");
+        check(i_type(0x13, 1, 31, 5, 0x280 | 7), 31, &[(5, a)], "bseti");
+        check(i_type(0x13, 5, 31, 5, 0x480 | 7), 31, &[(5, a)], "bexti");
+        check(r_type(0x04, 4, 31, 5, 0), 31, &[(5, a)], "zext.h");
+    }
+    for (a, _) in vals {
+        check(0x37 | (31 << 7) | (0xabcde << 12), 31, &[(5, a)], "lui");
+        check(0x17 | (31 << 7) | (0x12345 << 12), 31, &[(5, a)], "auipc");
+        check(0x37 | (31 << 7) | (0xfffff << 12), 31, &[(5, a)], "lui-neg");
+    }
+    // mul-group aliasing: rd==rs1, rd==rs2, rs1==rs2
+    for (a, b) in vals {
+        check(r_type(1, 0, 5, 5, 6), 5, &[(5, a), (6, b)], "mul rd=rs1");
+        check(r_type(1, 0, 6, 5, 6), 6, &[(5, a), (6, b)], "mul rd=rs2");
+        check(r_type(1, 0, 31, 5, 5), 31, &[(5, a)], "mul rs1=rs2");
+        check(r_type(1, 1, 5, 5, 6), 5, &[(5, a), (6, b)], "mulh rd=rs1");
+        check(r_type(1, 1, 6, 5, 6), 6, &[(5, a), (6, b)], "mulh rd=rs2");
+        check(r_type(1, 1, 31, 5, 5), 31, &[(5, a)], "mulh rs1=rs2");
+        check(r_type(1, 3, 5, 5, 6), 5, &[(5, a), (6, b)], "mulhu rd=rs1");
+        check(r_type(1, 3, 6, 5, 6), 6, &[(5, a), (6, b)], "mulhu rd=rs2");
+        check(r_type(1, 3, 31, 5, 5), 31, &[(5, a)], "mulhu rs1=rs2");
+        check(r_type(1, 4, 5, 5, 6), 5, &[(5, a), (6, b)], "div rd=rs1");
+        check(r_type(1, 4, 6, 5, 6), 6, &[(5, a), (6, b)], "div rd=rs2");
+        check(r_type(1, 6, 5, 5, 6), 5, &[(5, a), (6, b)], "rem rd=rs1");
+        check(r_type(1, 6, 6, 5, 6), 6, &[(5, a), (6, b)], "rem rd=rs2");
+    }
+    // jal link: jal x31, +8 lands on the jal . (second word) -- rd = pc+4
+    check(0x0000_00ef | (31 << 7) | (8 << 1), 31, &[], "jal-link");
+    // jalr x31, 0(x5) with x5 = CODE+8 (the jal .): link = pc+4, then jal . stops the run
+    check(i_type(0x67, 0, 31, 5, 0), 31, &[(5, CODE + 8)], "jalr-link");
+    check(i_type(0x67, 0, 31, 5, 1), 31, &[(5, CODE + 9)], "jalr-odd-clear");
+    // loads/stores through compiled helpers, incl. negative offsets and rd==rs1
+    for (a, _) in vals {
+        check(i_type(0x03, 2, 31, 5, 4), 31, &[(5, CODE)], "lw+4");
+        check(i_type(0x03, 2, 31, 5, -4), 31, &[(5, CODE + 8)], "lw-4");
+        check(i_type(0x03, 0, 31, 5, 1), 31, &[(5, CODE)], "lb+1");
+        check(i_type(0x03, 1, 31, 5, 2), 31, &[(5, CODE)], "lh+2");
+        check(i_type(0x03, 4, 31, 5, 3), 31, &[(5, CODE)], "lbu+3");
+        check(i_type(0x03, 5, 31, 5, 0), 31, &[(5, a & 0xfff | CODE)], "lhu-var");
+        check(i_type(0x03, 2, 5, 5, 4), 5, &[(5, CODE)], "lw-rd-eq-rs1");
     }
 }

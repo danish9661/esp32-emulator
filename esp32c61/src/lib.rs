@@ -28,3 +28,4 @@ pub use soc::{machine, Machine, C61};
 mod ble;
 
 mod ecc;
+mod ecdsa;

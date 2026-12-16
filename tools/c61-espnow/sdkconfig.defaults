@@ -1,0 +1,9 @@
+# Pinned config for the ESP32-C61 ESP-NOW fixture (ESP-IDF v5.5.4,
+# target esp32c61). Flash size 4MB matches the engine CLI default
+# (--flash-mb 4). In IDF v5.5.4 esp_now lives in the esp_wifi
+# component (esp_now.h); no extra component is needed.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="c61-espnow-1"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

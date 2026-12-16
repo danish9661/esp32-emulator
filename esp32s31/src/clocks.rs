@@ -104,10 +104,11 @@ impl Clocks {
     /// `SOC_MOD_CLK_RTC_FAST` query; esp_clk_tree_common.c), at the nominal
     /// `SOC_CLK_RC_FAST_FREQ_APPROX` 17.5 MHz of clk_tree_defs.h.
     pub fn calibration_hz(&self, source: u32) -> u64 {
-        let rates = self.rates();
+        // Only the SYS/APB/ROM sources need the full divider rates; the tick calls
+        // this every round, so the other sources must not pay for `rates()`.
         match source { 0 => self.mpll.output_hz().unwrap_or(0),
             2 if self.cpll_powered && self.locked => self.cpll_hz().unwrap_or(0),
-            4 => rates.sys_hz, 5 => rates.apb_hz, 6 => rates.mem_hz,
+            4 => self.rates().sys_hz, 5 => self.rates().apb_hz, 6 => self.rates().mem_hz,
             7 => self.rc_fast_hz(),
             8 => self.rtc_slow_hz(), 12 => 40_000_000, _ => 0 }
     }
@@ -128,6 +129,7 @@ impl Clocks {
     /// advances only after the actual start command with power and the supported320MHz
     /// configuration. Reads/RO writes cannot complete it or fabricate oscillator input.
     pub fn advance_calibration(&mut self, cycles: u32) {
+        if self.cal_left.is_none() { return; }
         if !self.cpll_powered || self.cal_stop || self.cpll_hz() != Some(320_000_000) { return; }
         if let Some(left) = self.cal_left {
             if cycles >= u32::from(left) { self.cal_left = None; self.cal_done = true; self.locked = true; }

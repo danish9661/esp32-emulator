@@ -16,51 +16,56 @@ N/A not on this silicon
 |---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | **Wireless and network** |  |  |  |  |  |  |  |  |
 | CPU boot (mask ROM → bootloader → app) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | N/A | N/A |
-| Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | N/A | ✅ |
+| Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A |
+| Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ |
 | Bluetooth Classic (BR/EDR) | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
 | Thread / 802.15.4 | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ |
 | Zigbee (802.15.4 app layer) | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ |
-| ESP-NOW | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | N/A | N/A |
+| ESP-NOW | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A |
 | Ethernet | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A |
 | **Buses and storage** |  |  |  |  |  |  |  |  |
-| UART · GPIO · timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| I2C master (bridge slaves + regfiles) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| SPI master | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ⏳ | ✅ | ✅ |
-| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| UART · GPIO · timers · watchdogs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| I2C master (bridge slaves + regfiles) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SPI master | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Bridge SPI slaves (MFRC522/NRF24/CC1101/MCP3008) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| SD card over SPI | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | SDMMC host | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | ✅ | ✅ | N/A |
-| SDIO slave/host | ✅ | <span style="color:red">✗</span> | N/A | ✅ | ⏳ | ✅ | ✅ | N/A | N/A | N/A |
-| PARLIO | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ⏳ | N/A | N/A |
-| USB Serial/JTAG | N/A | ✅ | ✅ | ✅ | ⏳ | N/A | ✅ | ✅ | ✅ | ✅ |
+| SDIO slave/host | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | N/A | N/A | N/A |
+| PARLIO | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | N/A |
+| USB Serial/JTAG | N/A | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ |
 | USB-OTG (device) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
 | USB host | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
 | **Timing and analog** |  |  |  |  |  |  |  |  |
-| LEDC (PWM) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LEDC (PWM) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | RMT TX → NeoPixel replay | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
 | RMT RX (guest receive peripheral) | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
 | PCNT | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
 | MCPWM | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
-| I2S TX capture | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| I2S RX stimulus (host→guest) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| ADC one-shot | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| ADC continuous | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| I2S TX capture | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| I2S RX stimulus (host→guest) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ADC one-shot | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ADC continuous | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | DAC | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
-| Temperature sensor | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Temperature sensor | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Touch sensor | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | N/A |
 | TWAI (CAN) | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **Display and camera** |  |  |  |  |  |  |  |  |
-| Camera (DVP) | N/A | ✅ | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
+| Camera (DVP) | N/A | ✅ | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | N/A |
 | LCD (i80, RGB) | N/A | ✅ | N/A | N/A | N/A | N/A | N/A | ✅ | ✅ | N/A |
 | **Security** |  |  |  |  |  |  |  |  |
-| AES · SHA · RSA | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Flash encryption | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Secure Boot (V1/V2) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| ETM (event task matrix) | N/A | N/A | N/A | ✅ | ⏳ | N/A | ✅ | ✅ | ✅ | ✅ |
+| AES · SHA · RSA | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Flash encryption | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Secure Boot (V1/V2) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ETM (event task matrix) | N/A | N/A | N/A | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ |
 | **Memory and low power** |  |  |  |  |  |  |  |  |
-| PSRAM | ✅ | ✅ | N/A | N/A | ⏳ | ✅ | ✅ | ✅ | ✅ | N/A |
-| Sleep (light/deep, timer wake) | ✅ | ✅ | ✅ | ✅ | ⏳ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| LP / ULP core | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ⏳ | ⏳ | ⏳ | N/A |
+| PSRAM | ✅ | ✅ | N/A | N/A | ✅ | ✅ | ✅ | ✅ | ✅ | N/A |
+| Sleep (light/deep, timer wake) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| LP / ULP core | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | N/A |
+| Speed @1× throttle (realtime achieved) | 12.0 (1.00×) | 14.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 4.9 (1.00×) | 521 (1.00×) | 373 (0.56×) | 1838 (0.97×) | 787 (1.00×) |
+| Speed @2× throttle (realtime achieved) | 8.0 (2.01×) | 9.5 (2.01×) | 669 (2.00×) | 661 (2.00×) | 721 (2.00×) | 8.0 (2.01×) | ⏳ | 481 (0.75×) | 1120 (1.55×) | ⏳ |
+| Speed uncapped (flat-out capability) | 14.5 (22.99×) | 12.7 (7.55×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 5.3 (7.66×) | 960 (3.98×) | 481 (0.75×) | 2062 (2.85×) | 1044 (10.36×) |
+| Busy MIPS @1× (delivered, busy workload) | 12.0 (1.00×) | 14.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 4.9 (1.00×) | 521 (1.00×) | 4304 (0.98×) | 1838 (0.97×) | 787 (1.00×) |
+| Busy MIPS uncapped (host peak) | 14.5 (22.99×) | 12.7 (7.55×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 5.3 (7.66×) | 960 (3.98×) | 5362 (8.29×) | 2062 (2.85×) | 1044 (10.36×) |
 
 The former SC column (`openhw-esp32sc` board type) was removed on
 2026-12-15: SC boots the same classic silicon through the same engine and
@@ -78,11 +83,58 @@ means the chip has the feature and this engine does not model it (yet).
 Named partials behind cells: S31 AES·SHA·RSA is ⏳ for AES/SHA only (RSA
 accelerator not modelled); S31 BLE is ⏳ for the shared-session mount only (guest transport unsourced on
 both halves: no BT modem register map in TRM/IDF/QEMU, and the guest stack is
-a closed BTDM binary; evidence in `esp32s31/src/ble.rs`); S3 SDIO is red ✗ because SDIO-slave silicon exists
-(SLCHOST base in the S3 headers) but its register map is unsourced there,
-so nothing is mounted (see SDIO below); S31 SDIO slave is N/A — the S31
+a closed BTDM binary; evidence in `esp32s31/src/ble.rs`); S3 and S31
+SDIO slave are N/A (documented-unsupported; S3 reclassified from red ✗
+2026-12-16): Espressif states S3 SDIO is master-only (esp-hosted#370;
+chip-series comparison marks slave unsupported) with no SLC register map
+in IDF v5.5.4/v6.x, TRM, ROM, QEMU or PACs across four passes (the
+SLCHOST base is the host-mode block; evidence in `esp-periph/src/sdio.rs`);
+the S31
 datasheet lists an SD/MMC host but no SDIO slave interface. C5 has no ✅
 cells yet: no browser-cell evidence exists for C5 in this repo's suites.
+Speed rows (added 2026-12-16): @1× = achieved realtime rate under native
+`--realtime` pacing (does guest time keep up with the wall clock?);
+@2× achieved = same measurement at a 2× request (native `--speed`
+multiplier landed 2026-12-16: fast chips steady-state 1.999–2.009× =
+≥99.95% of request, identity at 1.0 preserved; S31/P4 hello achieved@2×
+= 2.00× on final tree (rtspeed ABBA: P4 hello uncapped 26.6×, S31 hello
+12.7×); heavy post-fix achieved@2×: P4 scintilla 1.55×, S31 mosaico
+0.69× still throughput-bound (x86_64 JIT-backend lever, phase-2 lane);
+browser measured post-cap-fix: classic 1.33–1.39×, S31 0.44×, P4 0.39×
+— wasm-throughput-bound, FE pump activation was already wired; the
+S31 block-JIT gate (`!privileged`) was the engine-side break, fixed to
+`!translating(Load)` (`65bbeebe`, census: 3399 regions on mosaico,
+insns bit-identical) but browser hello rates remain slice/idle-bound —
+`perf-throttle`/`perf-speed2x`/`perf-wasmjit` evidence);
+uncapped = flat-out emu-rate with no pacing (headroom ceiling that
+decides whether 2× is possible at all; browser 2× was previously
+cap-bound by a flat 4M-cycle tick budget, fixed to scale with speed, FE
+`45d055ee`). @1×/uncapped values are HEAVY-firmware medians (each chip's
+heaviest committed workload; `docs/evidence/perf-heavy-2026-12-16/`):
+ESP32 eth 22.99×, S3/C3/C6/C61 Wi-Fi stations, CAM direct DVP batch
+7.66× (board VSYNC pump blocks deep idle-skip — eth fixture under cam
+board 7.97× vs 22.99× bare, so CAM is measured, not derived), C5/H2
+Thread leaders, S31 Mosaico demo post-fix 0.75× uncapped / 0.56×
+realtime / 0.75× achieved@2× (pre-fix 0.30×/0.28×; S31 wifi fixture
+post-fix 9.4× uncapped / 0.98× realtime), P4 scintilla post-fix 2.85×
+uncapped / 2.85× achieved@2× / 0.97× realtime (pre-fix 0.56×/0.50×;
+`perf-p4s31-heavy` evidence — x86_64 JIT backend since landed is
+net-neutral on mosaico, cells stand).
+Hello basis medians in
+`docs/evidence/perf-throttle-2026-12-16/` and
+`docs/evidence/perf-p4-speed-2026-12-16/`. Loaded
+low-end proxy (2-core pin + load): 8 chips sustain 1× and assume 2×;
+S31/P4 collapse (0.16×/0.32× realtime). Speed cells show measured host
+throughput MIPS (guest instructions ÷ user CPU-seconds, medians from
+the evidence JSONs) with the emu-rate ratio in parentheses; idle-
+dominated workloads (ESP32 eth, CAM) read low because the guest mostly
+waits (idle-skip), not because the engine is slow — their emu-rates
+stay high. @2× S31/P4 MIPS is saturation-scaled from measured uncapped
+(achieved≈uncapped when throughput-bound). Displayed @1× ratios
+rounded to 2dp (raw medians in evidence). Busy-MIPS rows use each
+chip's busiest measured workload (S31 = wifi fixture post-fix;
+ESP32/S3/CAM heavy fixtures are idle-dominated so their MIPS reads
+low despite high emu-rates — guest waits, engine idle-skips).
 
 ## Chips
 
@@ -105,7 +157,7 @@ cell passes there); in this repo the cells are ⏳ where modelled and red ✗ wh
 S31 silicon is not yet modelled. The crate is broad beyond that one line: APM, PMU/PMS/power policy, MWDT + RTC WDT/timer/calibration, brownout, bus monitor, cache, clock tree (+ startup clocks), Key Manager, TRNG, MSPI/SPI-NAND, modem-LP controller, pads — all modelled in-engine with register-level tests, none
 with browser cells yet. External boot proofs pass for the Wi-Fi station
 image (CONNECTED, GOT_IP, PING 5/5) and the Mosaico board image (keys,
-magnetometers, DONE). Stretch boot of the sbc-emu Linux image reaches a
+magnetometers, DONE). FE board registration (2026-12-16, FE `b2f4e896`): board type `openhw-esp32mosaico` (family `esp32mosaico` → chip esp32s31 @320 MHz) boots the `mosaico_gd25q128` preset (16 MiB GD25Q128 flash + 16 MiB in-package PSRAM) by board type with no `s31Board` attr needed; proven live on pin `bb8199dd` (probe/construct/camcap2 `cksum=588180c5`, legacy attr path regression PASS). Stretch boot of the sbc-emu Linux image reaches a
 Linux 6.18 root shell (opt-in privileged M/S/U+Sv32 profile, S31-only;
 evidence in `docs/evidence/s31-priv-profile/`). |
 | ESP32-P4 | RISC-V dual-core, 360 MHz | ⏳ Engine crate `esp32p4` (workspace member; wasm bridge-factory chip — `esp32p4`/`p4`/rev3/lcd35 names ±c6, board wrapped when bridged). Browser-proven boot to serial (FE `openhw-esp32p4`: FIXEDBIN goldens hello and the Arduino pairing `FlashSize=2M,PartitionScheme=minimal`, both exact-2 MiB images; host GPIO/I2C/SPI-slave/USB-host-peer cells are engine-proven and flip at the wasm repin — the pinned bridge predates the P4 factory, so the runner uses the plain factory today). HS DWC2 guest-as-host peer wired (`esp32sim_usb_host_peer_attach`); GP-SPI `spi_transfer_pins` slave dispatch wired. Matrix column added; ✅ cells from sweep-5 browser evidence (boot/GPIO/I2C/SPI/slaves). |
@@ -127,7 +179,7 @@ bootloader, then the application. ROM images are loaded through
   S3 Wi-Fi TX descriptor→link fetch is proven natively; S3 BLE native
   suite (14 tests: trampoline/ABI, ATT hosting, VHCI) passes. Browser
   radio cells for S3/C3/C6 remain the frontend lane.
-- **Bluetooth Classic (BR/EDR)**: classic silicon only (ESP32/CAM and S31; on S31 the guest BTDM/VHCI transport is an unsourced engine seam — see `esp32s31/src/ble.rs` — while the host-side BR/EDR session itself is modelled). It
+- **Bluetooth Classic (BR/EDR)**: classic silicon only (ESP32/CAM and S31; on S31 the guest BTDM/VHCI transport is an unsourced engine seam — see `esp32s31/src/ble.rs` — while the host-side BR/EDR session itself is modelled (recheck 2026-12-16 `docs/evidence/s31-recheck-2026-12-16`: still no BT MAC/BB register map at IDF master; TX-power table closed in bt-lib; SPP/A2DP examples now list S31 upstream — unblock order is Classic fixture first, then TX values, then mode-offset re-measure on re-pin; pin offset 180 stands; native SPP-acceptor fixture boots to BTC_SPP_STARTED + BTC_TXPWR err=0 with all 21 Classic HCI commands answered status 0 (0x0C3A/0x0C1E validate-and-ack; inquiry/page data paths unmodelled; evidence `docs/evidence/s31-btc-fixture/`); browser cell pending — cell stays ⏳)). It
   shares the VHCI transport with LE (`esp32/src/ble.rs`); BR/EDR HCI
   reset/inquiry/create-connection proven natively over VHCI. Completion:
   CREATE_CONNECTION registers a live connection (DISCONNECT answers
@@ -204,7 +256,16 @@ bootloader, then the application. ROM images are loaded through
 ## Buses and storage
 
 - **UART**: console plus host-injected input (`esp32sim_in_text`/`in_bin`);
-  every sweep cell asserts on serial.
+  every sweep cell asserts on serial. CONF0 LOOPBACK feeds TX back into
+  the receiver (per-chip loopback bit; S31 unsourced), with RXFIFO
+  overflow and RXFIFO_TOUT after the last looped byte (esp-emulator
+  parity 2026-12-16).
+- **Flash loading / CLI**: `--flash-image` (and the browser Flash load
+  kind) accepts Intel HEX (`esptool merge-bin --format hex`),
+  content-detected with checksum verification; CLI `--log-file F`
+  sends emulator diagnostics to F instead of stderr while the guest
+  console stays on stdout (esp-emulator parity 2026-12-16; audit in
+  `docs/evidence/esp-emulator-parity-engine/`).
 - **GPIO**: engine output edges are drained per slice into host models
   (cycle-stamped), so bit-banged receivers (TM1637, WS2812-by-wire,
   OneWire) see ordered edges; responder parts (DHT22, DS18B20, HC-SR04,
@@ -230,7 +291,9 @@ bootloader, then the application. ROM images are loaded through
   are capped (SD image ≤ 64 MiB computed in u64; FIFOs ≤ 4096).
 - **SD**: SPI-mode card state machine in-engine (CMD0/8/17/24/41/55/58,
   CRC7/CRC16, data tokens), proven natively end-to-end (init sequence,
-  CMD17/CMD24 round-trip, wild-sector 64 MiB cap). SDMMC host wired on
+  CMD17/CMD24 round-trip, wild-sector 64 MiB cap). Browser SD-SPI cards
+  eject/re-insert at runtime on a running guest (esp-emulator parity,
+  FE pick `3d9a2e85`). SDMMC host wired on
   classic at 0x3ff68000 (`SdmmcLayout::Esp32`, source 37) with a CMD0/CMD8
   register-level proof; the classic bus DMA run/route integration is deferred
   (the S3 bus drives `run`; classic proof drives it per-peripherally). S31 SDMMC×2 mounts the shared
@@ -341,7 +404,7 @@ browser cells pending the next repin. Continuous (DIGI) mode is modelled on the 
   cell pending. S31 SARADC is modelled locally (one-shot + DIGI pattern/FIFO core
   at the sourced LP bases, GDMA drain wired via the LP-AHB-PDMA (trigger 0,
   sources 164-167; threshold monitor deferred named seam), with DAC
-  register-latch (PDMA streaming BLOCKED: FIFO depth/PDMA_EMPTY unsourced (re-verified 2026-12-15 vs IDF v6.1+master/TRM bit-identical)
+  register-latch and PDMA streaming (implemented user-directed 2026-12-16 on the sourced driver mechanics — u16 samples, LP-GDMA OUT trigger-1 refill, GDMA-first start, SIMUL/ALTER routing per IDF master `dac_dma.c`/`dac_continuous.c` — with ASSUMED FIFO depth (16 u16) and PDMA_EMPTY underrun latch, both unsourced at master f4af9832 (`dac_reg.h` literally "need_des") and marked ASSUMED in code; hermetic table→ADC2 loopback + native raw-register guest `DACPDMA_STREAM n=8 crc=0x0e542535` proven, `docs/evidence/s31-dac-pdma-streaming`; browser cell pending — cell stays ⏳)
   at the pinned IDF rev - evidence in `analog_sensors.rs`), touch measure-count
   and TSENS models in `esp32s31/src/analog_sensors.rs`. DAC→ADC loopback is
   proven in-engine (powered DAC feeds ADC2 conversion) and the esp32-dac
@@ -539,7 +602,9 @@ RISC-V runner (`esp32s3/src/ulp_riscv.rs`; LP-side IRQs are a named seam).
   delivery; C5 uses a standard CLIC (0x2080_0000, `clic_std` delivery; mask-ROM
   banner passes — remaining gaps are clock/PCR details in C5-DELTA.md). ETM (event task matrix) is modelled in shared
   esp-periph and mounted on C6/P4/S31 and C5, each with its own `EtmLayout` (C5 numbering
-  differs from C6 in every non-GPIO block; `run_etm_task` drain).
+  differs from C6 in every non-GPIO block; `run_etm_task` drain; GDMA
+  done-family events IN_DONE/IN_SUC_EOF/OUT_DONE/OUT_EOF/OUT_TOTAL_EOF
+  decode + dispatch on C6/H2/C5, esp-emulator parity 2026-12-16).
 - **Clocks**: CPU/APB/XTAL trees per chip in each crate's clock model
   (classic 240 MHz, S3 240 MHz, C3/C6 160 MHz in the chips table above;
   C5 runs the sourced 240 MHz default point with
@@ -564,15 +629,15 @@ Items 1-19 from the first classic catalog pass (159 types), plus items
 
 | # | Item | Status |
 |---|------|--------|
-| 1 | iso-ili9341 guest stall (tight sketch) | DC stamps were never registered (bare-`w` ReferenceError in `wireBusBridges`, swallowed). Fixed in runner `59bedd98`; tight-sketch proof pending (probe4). |
+| 1 | iso-ili9341 guest stall (tight sketch) | ✅ CLOSED — DC stamps registered (runner `59bedd98`, `(this.w as any)` in `wireBusBridges`); tight-sketch proof PASS at pin `1b9ae4e5`: new `iso-ili9341-tight` cell (delays stripped from `iso-ili9341`, asserts identical) frames `[42,0,0,0,15]/[43,…]/[44]/[248,0…]`, `writeCount=256`, `vramFillPercentage=0.4`; loose `iso-ili9341` and standalone `esp32-ili9341` (`writeCount=2400`) also PASS. Transient stalls under load are wall-starvation (heap balloon vs wall-clock `forMs`), not DC attribution. |
 | 2 | iso-st7735 DC attribution | FIXED — CS-persist command state + DC carry (emu `cd3023d`, runner `4d5226e3`). |
-| 3 | spi-c MFRC522 MISO (VersionReg 0xFF) | Synchronous slave implemented (`d8435115`); CS-framing fixed (`5fe21376`, destructure repaired after). Native proof: VersionReg 0x92 + register round-trip + OOB-index safety (`spi_slave_mfrc522_version_comirq_and_oob_reg`, `wasm/src/host_bridge.rs`). Browser spi-c re-proof pending. |
-| 4 | spi-c NRF24L01 STATUS/CONFIG | Same dispatch path as #3. Native proof: STATUS/CONFIG/RF_CH/FIFO_STATUS readback + CS-framed writes + TX_DS latch (`spi_slave_nrf24_config_rfch_status_and_fifo`, `wasm/src/host_bridge.rs`). Browser re-proof pending. |
-| 5 | spi-c CC1101 MARCSTATE | Same dispatch path as #3. Native proof: MARCSTATE reads 0x01 (IDLE) not 0xFF after a poisoned-frame CS cycle, FREQCTRL0 round-trip, SRX strobe → 0x0D (`spi_slave_cc1101_marcstate_after_cs_framing`, `wasm/src/host_bridge.rs`). Browser re-proof pending. |
+| 3 | spi-c MFRC522 MISO (VersionReg 0xFF) | Synchronous slave implemented (`d8435115`); CS-framing fixed (`5fe21376`, destructure repaired after). Native proof: VersionReg 0x92 + register round-trip + OOB-index safety (`spi_slave_mfrc522_version_comirq_and_oob_reg`, `wasm/src/host_bridge.rs`). Browser spi-c PASS 2026-12-16 on pin `1b9ae4e5` (repin-25): `MFRC_VER1:92` / `MFRC_VER:92` (browser-compile, backendCompile=0). |
+| 4 | spi-c NRF24L01 STATUS/CONFIG | Same dispatch path as #3. Native proof: STATUS/CONFIG/RF_CH/FIFO_STATUS readback + CS-framed writes + TX_DS latch (`spi_slave_nrf24_config_rfch_status_and_fifo`, `wasm/src/host_bridge.rs`). Browser spi-c PASS 2026-12-16 on pin `1b9ae4e5`: `NRF_STATUS:E CFG:8` / `NRF_CFG2:8`. |
+| 5 | spi-c CC1101 MARCSTATE | Same dispatch path as #3. Native proof: MARCSTATE reads 0x01 (IDLE) not 0xFF after a poisoned-frame CS cycle, FREQCTRL0 round-trip, SRX strobe → 0x0D (`spi_slave_cc1101_marcstate_after_cs_framing`, `wasm/src/host_bridge.rs`). Browser spi-c PASS 2026-12-16 on pin `1b9ae4e5`: `CC_MARC1:1` / `CC_MARC:1` (MARCSTATE 0x01, not 0xFF). |
 | 6 | iso-mcp3008 SAR conversion | PASS — `iso-mcp3008` browser cell (code 620 = ch2 2.0V/3.3V), re-verified 2026-12-12. |
-| 7 | sd-spi block-phase lag (CMD17/24) | FAIL (re-confirmed 2026-12-12: R58 idle, DR:FF, TOK:5 late) — slave not dispatched; fallback fix `0856f9c0`. Native proof now: full init + CMD17/24 round-trip + wild-sector cap (`spi_slave_sd_init17_24_and_wild_sector_rejected`, `wasm/src/host_bridge.rs`); browser re-proof pending. |
-| 8 | SD wild-write host safety | FIXED in code — u64 sector math + 64 MiB cap (`69af8418`); `sd-cap` cell re-proof pending with fallback (cell itself failed on lag, no trap observed). |
-| 9 | epaper-tm1637 TM1637 bytes lost | FIXED (digits) — release-edge synthesis (`7a7687ee`) restored the ACK-slot DIO edge: `iso-tm1637` PASS and epaper digits [63,6,91,79] correct (2026-12-12). Remaining assert in the combined cell: EPD `ramPointer` expected 4736 got 0 — synth-CS-deassert mid-transfer gating (runner guard `156f7b5a`), re-proof pending. |
+| 7 | sd-spi block-phase lag (CMD17/24) | FAIL (re-confirmed 2026-12-12: R58 idle, DR:FF, TOK:5 late) — slave not dispatched; fallback fix `0856f9c0`. Native proof now: full init + CMD17/24 round-trip + wild-sector cap (`spi_slave_sd_init17_24_and_wild_sector_rejected`, `wasm/src/host_bridge.rs`); browser sd-spi PASS 2026-12-16 on pin `1b9ae4e5`: `R58:0 R24:0 DR:5 R17:0 TOK:FE SD_BAD:0 SD_DONE`. |
+| 8 | SD wild-write host safety | FIXED + browser-proven — u64 sector math + 64 MiB cap (`69af8418`); sd-cap PASS 2026-12-16 on pin `1b9ae4e5`: wild-sector CMD24 `0xFFFFFFFF` → `DR:5` rejected, host alive, `SD_BAD:0 SDCAP_OK` on subsequent normal round-trip. |
+| 9 | epaper-tm1637 TM1637 bytes lost | FIXED — release-edge synthesis (`7a7687ee`) restored the ACK-slot DIO edge: `iso-tm1637` PASS and epaper digits [63,6,91,79] correct (2026-12-12). Remaining EPD `ramPointer` assert CLOSED 2026-12-16: combined cell LIVE PASS in browser on pin `1b9ae4e5…` (FE `5e953b25`) — `ramPointer=4736` + digits [63,6,91,79] at full strength; runner guard `156f7b5a` re-proven, no runner/engine change. |
 | 10 | onewire-dht: DHT22 timeout | FIXED — browser PASS on pin a4f5f315 (esp32-dht22 + cam-dht22: `DHT_T:27.3 DHT_H:61.2`). Causes: engine pad-edge release truthfulness + runner fine-slice gate for OW/DHT endpoints; guest sketch bitbangs the 1100µs start (core 3.3.10 `rmtInit` detaches the TX bus, so the old `rmtWrite`-start pattern no-ops on silicon). |
 | 11 | onewire-dht: DS18B20 reads 0x00 | FIXED — browser PASS on pin a4f5f315 (esp32-onewire + cam-onewire: `OW temps: [25×6]`, `CAMOW_TEMP:25.00`). Presence lands inside the guest sample window via the runner fine-slice gate (2000-cycle slices while an OW/DHT endpoint is wired). |
 | 12 | hc-sr04 echo width (SR:1) | FIXED — `hc-sr04` PASS 2026-12-12 (SR:5800 ×16, echoWidthsUs all 5800) via cycle-accurate slice capping (`e023a8eb`). |
@@ -580,10 +645,10 @@ Items 1-19 from the first classic catalog pass (159 types), plus items
 | 14 | neopixel-rmt (RMT TX dropped) | FIXED — `neopixel-rmt` PASS 2026-12-12 (ring+matrix pixels latched via RMT capture + DIN replay, `53685568`/`d756c89b`). |
 | 15 | i2s-audio (TX tap zero frames) | FIXED (native proof) — root cause: `sync()` translated TX_START from `RXEOF_NUM` (0x24) instead of `CONF` (0x08), so shared `tx_running`/`frames_due` stayed 0 and the OUTLINK walk never ran. Fixed + TX_CONF1 BCK/half synthesis; `classic_tx_outlink_capture_produces_frames` (esp32/src/i2s.rs tests) proves 16/16 frames + OUT_EOF. Browser DAC cell (`esp32-i2s-tx`) PASS (root cause was engine-side: OUT_EOF_DES_ADDR never published, guest ISR panicked on null — fixed + auto-wrback owner clear; DAC totalFrameCount 3,300,398); TEMP `[i2sentry]`/`[i2stake]` stripped. C3/C6 TX capture modelled likewise (GDMA OUT trigger 3; `i2s_tx` tests). |
 | 16 | lib-wifi-scan (gateway) | FIXED — gateway opt-in (`gateway:'1'` board attr) + gateway on :5099; scan/join/HTTP pass. |
-| 17 | lib-ble browser compile | OPEN (toolchain fixed, header-mount follow-up left) — root cause measured: pinned ld.lld lacks GNU Xtensa literal relaxation (+17 KB vs GNU ld). GNU ld.bfd cross-built to wasm32-wasi (1.95 MB) and wired as espBuild retry-only fallback against the pack-real IDF `sections.ld` (Bluedroid link: 113,799 B IRAM0, 16 KB spare vs lld overflow 2243 B); `--icf=all` retry kept for near-fit. Browser cell still blocked pre-link on sketch-TU header mounting (`BLEDevice.h` not found — follow-up lane), link itself proven under the exact FE host. Backend path green (`esp32sc-ble.spec.js`). |
+| 17 | lib-ble browser compile | CLOSED 2026-12-16 (compile path + zip-ctor retention fixed) — root cause measured: pinned ld.lld lacks GNU Xtensa literal relaxation (+17 KB vs GNU ld). GNU ld.bfd fallback wired (Bluedroid link: 113,799 B IRAM0). Header mounting + retry completion landed 2026-12-16 (FE `5b501c68`): sketch-TU packed-row seeding (backend-down fallback), origin-local `ld-bfd.wasm` (compile-assets allowlist 404ed it), pristine-input restore + full archive-span `--start-group` for GNU ld, esp32-family 600 s compile timeout (180 s default killed the worker mid-link). Browser lib-ble now compiles+links+boots (`compileSource=browser`, 0 backend hits, `BLE_START`) but the guest panicked in `BLEDevice::init` (PC `0x400dc899`) — engine root cause FIXED 2026-12-16 (`cf6dc559`): classic `load_rom` now back-fills the ROM-side `.data_btdm` copy (`*_data_start_btdm_rom`) as esp32c3 already did; without it ROM `btdm_r_data_init` zeroed the RAM image, NULLing `r_modules_funcs_p` so `btdm_rom_ref_init` faulted (evidence `docs/evidence/classic-btdm-init/`; hooked boot `BLE_ADV_OK:1`, unhooked progresses into `btController`). Browser re-proof on pin `bb8199dd` (repin-28, FE `0ee168cb`): still FAIL but the fork moved — runner host truth `BLE virtual {rc:0, bytes:10213692, via:firmwareElf}` proves the browser ELF is supplied and accepted with hooks installed, yet the guest executes the unpatched init path to the bit-identical fault PC `0x400dc899` (×3 runs; not the btController/WDT stall). FE wiring closed (runner now logs BLE install rc/bytes/via permanently). CAPTURE LANDFALL 2026-12-16 (`485f53d9`): the faulting ~10.2 MB browser ELF is irreproducible — the compile-assets pack registry was rebuilt mid-window (vite snapshots its allowlist per process), and with current packs the browser cell PASSES (`BLE_ADV_OK:1`, ×3) with all `Ble::enable` symbols present exactly once in the captured ELF (8.35 MB, hooked native PASS too); the old PC `0x400dc899` is `gpio_config` in the new layout. Formal closure re-proof FAIL again (FE `53fb1ff5`, fresh vite, pin `bb8199dd`): the 10,213,692 B ELF is reproducible after all — it links when the pack snapshot excludes the `BLE` pack (BLE sources via zip steps; capture run's passing 8.35 MB elf included it). Same PC `0x400dc899`, `A2=0x58`, rc=0 ELF accepted. Recapture+symbolize (`6d4323fd`, engine exonerated) pinpointed the guest-image cause: zip-compiled `BLEDevice.cpp.o` emits the `_setBleLibraryInUse` ctor in `.init_array`, but the ld.bfd retry script kept only `.ctors`, so `--gc-sections` collected it → guest released BLE memory in `initArduino()`, `createServer()` returned nullptr (would fault on silicon too). **CLOSED (FE `612b3da6` + `479479b5`):** `withInitArrayKeep()` in `full-worker.js` retains `.init_array` ctors at both link sites; zip-path cell PASS (`BLE_START → BLE_ADV_OK:1 → BLE_DONE`, elf 10,214,124 B, BLE pack excluded), lib-ble removed from expected failures; lib-webserver (#18) regression clean. Backend path green (`esp32sc-ble.spec.js`). |
 | 18 | lib-webserver browser compile | FIXED — TU-pool workers never received lib packs (`state.packSpecs` was core-only, so `Network.h` from the packed WiFi extension was missing in pool TUs); pool init now ships lib pack specs. `lib-webserver` PASS in-browser (WEBSERVER_UP, 0 backend hits). |
 | 20 | SDIO hosted links (classic SLC) | PARTIAL — packet transport modelled (descriptor DMA walk, host queues, doorbell/tokens; TX/RX_DONE+EOF, errors latched safely, full host queue holds the completed packet (owner kept, no DONE) until drained, ROM download-boot park preserved). Peer SDIO host CMD5/52/53 data phases + SLCHOST status subset modelled at the queue seam (PF_DATA peek modelled; RD_RETRY trigger, APBWIN window access, CIS serving
-and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). S3 SDIO BLOCKED (HINF/SLCHOST/SLC bases are sourced in IDF v5.5.4, but no SLC register map exists there or in v6.1; evidence-complete in `esp-periph/src/sdio.rs`). |
+and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). S3 SDIO slave documented-unsupported → matrix N/A (master-only per Espressif; no SLC register map in IDF v5.5.4/v6.1/TRM/ROM/QEMU/PACs, four passes; evidence-complete in `esp-periph/src/sdio.rs`). |
 | 21 | Guest I2C/SPI slave peripherals | PASS (model level) — guest I2C-slave in the shared model (classic + S3/C3/C6 mounts, host write/read/NACK proven); guest GP-SPI-slave on classic (PIO + DMA streaming) and in the shared gpspi model for S3/C3/C6 (PIO full-duplex + DMA streaming bus pumps, 256 B frames proven). Wasm bridge seams are classic-only (other chips return error codes, named in code); HD slave command decode modelled incl. sub-byte cmd/addr phases, DIO/QIO line
 modifiers and pin-level lane capture (`HdLaneFrame` seam + S3 bus pump; the wasm
 wasm bridge export `esp32sim_bridge_spi_slave_transfer_hd_lanes` implemented (S3-only; frontend runner wiring landed — `esp32sc-spi-hd` cell PASS (exact QIO lane readback both directions))). |

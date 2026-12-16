@@ -241,6 +241,11 @@ pub struct SocBus {
     /// LP instructions the pump has retired (the end-of-run report's LP figure;
     /// `Machine` counts only the HP cores).
     pub lp_steps: u64,
+    /// EX133 virtual-quanta deferral: armed by the machine across a multi-quantum run; a
+    /// non-plain access then stops the executor in front of the instruction instead of
+    /// executing at stale device time.
+    pub(crate) defer_mmio: bool,
+    pub(crate) mmio_deferred: bool,
 }
 
 impl SocBus {
@@ -254,14 +259,29 @@ impl SocBus {
             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], sleep_mode: 0,
             lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0,
+            defer_mmio: false, mmio_deferred: false,
         }
     }
 
     /// Where the LP core starts: LP_SYSTEM_LP_CORE_BOOT_ADDR (+0x18) when firmware
     /// programmed it (the LP-ROM path programs LP ROM base, the
-    /// `skip_lp_rom_boot` path `LP_RESET_VECTOR`), else the reset vector.
+    /// `skip_lp_rom_boot` path `LP_RESET_VECTOR`), else the reset vector. A boot
+    /// address inside the LP ROM whose word is zero means no LP ROM was loaded
+    /// (the rev300 ROM ELF carries no LP-ROM segment): the LP-ROM bootloader is
+    /// then trampolined to the app boot address firmware left in
+    /// LP_SYSTEM_BOOT_ADDR_HP_LP_REG (+0x28, `lp_core_ll_set_app_boot_address`),
+    /// its documented jump target (IDF v5.5.4 lp_core.c:73-89, lp_core_ll.h:134-142).
+    /// A loaded (nonzero) LP ROM word executes in place.
     fn lp_boot_addr(&self) -> u32 {
         let boot = self.periph.lp.lp_boot_addr();
+        if (LP_ROM_LOW..LP_ROM_HIGH).contains(&boot) {
+            let off = (boot - LP_ROM_LOW) as usize;
+            let word = self.lp_rom.get(off..off + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+            if word == 0 {
+                let app = self.periph.lp.lp_app_boot_addr();
+                return if app != 0 { app } else { LP_RESET_VECTOR };
+            }
+        }
         if boot != 0 { boot } else { LP_RESET_VECTOR }
     }
 
@@ -444,6 +464,37 @@ impl SocBus {
             Some((b, o, Some(code))) if o + N <= b.len() => { b[o..o + N].copy_from_slice(&v); bump(&mut self.code_ver, code, o, N); Ok(()) }
             _ => { self.last_fault = Some((addr, true)); Err(Fault::Prohibited) }
         }
+    }
+
+    /// Plain memory for EX133 deferral: the `resolve` ranges (the uncached alias
+    /// unsigned first). Their contents do not depend on device time, except written by a
+    /// progress device, which `progress_active` covers.
+    #[inline]
+    fn plain_memory(addr: u32) -> bool {
+        let a = if (0x8000_0000..0x9000_0000).contains(&addr) { addr - UNCACHED_OFFSET } else { addr };
+        matches!(a, L2MEM_LOW..=0x4FFB_FFFF | FLASH_LOW..=0x43FF_FFFF | PSRAM_LOW..=0x4BFF_FFFF
+            | ROM_LOW..=0x4FC1_FFFF | TCM_LOW..=0x3010_1FFF | LP_RAM_LOW..=0x5010_FFFF | LP_ROM_LOW..=0x5010_3FFF)
+    }
+
+    /// A device whose progress inside `tick`/`devices` can change memory or a register the
+    /// guest may read next without an MMIO access of its own (the `devices()` gates): while
+    /// one is active, even plain accesses defer, so a multi-quantum run cannot span its
+    /// completion unseen.
+    #[inline]
+    fn progress_active(&self) -> bool {
+        self.periph.spi_exec
+            || self.uart_busy
+            || !self.periph.rmt.rmt.done.is_empty()
+            || (self.periph.adc.digi_fifo_len() != 0 && self.periph.ahb_dma.gdma.adc_in_armed())
+            || self.periph.spi2.dma_tx_pending.is_some()
+            || self.periph.aes.dma_pending
+            || self.periph.emac.active()
+            || self.periph.i2s0.active()
+            || self.periph.i2s1.active()
+            || self.periph.usb_otg.pending()
+            || self.periph.sdmmc.timed
+            || self.periph.etm.any_enabled()
+            || (self.lp_cpu.is_some() && !self.lp_asleep)
     }
 
     /// The CPU-subsystem window (CLIC, debug), the CPU peripherals (cache, ASSIST_DEBUG) and the
@@ -991,7 +1042,11 @@ impl SocBus {
         // routed matrix input (RMT_SIG_PAD_IN0 = 246, gpio_sig_map.h:461) over the ticks
         // Dispatch::tick is about to advance. Gated on rx_active, so idle rounds pay one test.
         if self.periph.rmt.rmt.rx_active() { let levels = self.periph.rmt_rx_levels(); self.periph.rmt.set_rx_levels(levels); }
-        self.periph.tick(cycles as u64);
+        // Dispatch already compares clocked sources before/after ticking (including
+        // optional devices); preserve it in irq_dirty so the machine refreshes the
+        // lines only when a source can have moved (the C6 bus's pattern). Every
+        // other step below sets irq_dirty itself when it may move a line.
+        self.irq_dirty |= self.periph.tick(cycles as u64);
         if !self.periph.rmt.rmt.done.is_empty() { self.deliver_rmt_frames(); }
         // DIGI conversions queued by this tick move into L2MEM in the same round (empty FIFO:
         // one length test), as on the C6 bus.
@@ -1109,8 +1164,23 @@ impl Bus for SocBus {
         // in `devices` are visible to it, and anything it raises reaches the HP cores
         // through the irq_dirty return below).
         self.pump_lp(cycles as u64);
-        1
+        // Only when a line may have moved: an unconditional 1 made the machine
+        // re-derive every interrupt line after every round (the C6 pattern).
+        // `devices` and the LP pump set `irq_dirty` for every change they make
+        // (an LP peripheral write ends in `periph_write`'s dirty flag, a sleep
+        // wake in `wake`), and the clocked tick's own result is folded in above.
+        u32::from(self.irq_dirty)
     }
+    #[inline(always)]
+    fn defer_armed(&self) -> bool { self.defer_mmio }
+    fn defer_access(&mut self, addr: u32) -> bool {
+        if !self.defer_mmio { return false; }
+        if Self::plain_memory(addr) && !self.progress_active() { return false; }
+        self.mmio_deferred = true;
+        true
+    }
+    #[inline(always)]
+    fn deferred(&self) -> bool { self.mmio_deferred }
     #[inline(always)]
     fn note_pc(&mut self, pc: u32) { self.periph.misc.cur_pc = pc; }
     #[inline(always)]
@@ -1120,6 +1190,27 @@ impl Bus for SocBus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// EX133 deferral on the P4 bus: while armed, a peripheral access defers (and is
+    /// remembered); plain memory does not, unless a progress device is in flight;
+    /// disarmed, nothing defers.
+    #[test]
+    fn defer_access_armed_periph_and_progress_device() {
+        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+        assert!(!b.defer_access(0x2f80_0000));   // CPU-subsystem periph window, disarmed
+        b.defer_mmio = true;
+        assert!(b.defer_access(0x2f80_0000));    // periph: defers
+        assert!(b.deferred());
+        b.mmio_deferred = false;
+        assert!(!b.defer_access(L2MEM_LOW));     // plain L2MEM, no progress device
+        assert!(!b.defer_access(L2MEM_LOW + UNCACHED_OFFSET)); // uncached alias of L2MEM
+        assert!(!b.deferred());
+        b.periph.aes.dma_pending = true;         // a progress device in flight
+        assert!(b.defer_access(L2MEM_LOW));      // plain now defers too
+        b.periph.aes.dma_pending = false;
+        assert!(!b.defer_access(FLASH_LOW + UNCACHED_OFFSET)); // uncached alias of flash: plain
+        assert!(b.defer_access(0xffff_0000));    // unmapped hole: defers (safe)
+    }
 
     /// I2S1's transmit chain read from a guest-chosen descriptor address: one at the top of the
     /// address space reads unmapped words, an OUT_DSCR_ERR, not an overflow (a panic in a debug

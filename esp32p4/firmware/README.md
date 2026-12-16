@@ -9,3 +9,11 @@
   image (ECO5 ROM / rev>=3 model required; the rev<3 ROM faults in
   the bootloader). Native boot proof and hashes:
   `docs/evidence/eth-fixtures/README.md`.
+- `lp-p4.bin`, `lp-p4-merged.bin`: ESP-IDF v5.5.4
+  `examples/system/ulp/lp_core/lp_timer_interrupt` adapted
+  (`tools/lp-p4`), built by `tools/build-lp-fixtures.sh` (offsets from
+  `flasher_args.json`: 0x2000/0x8000/0x10000). IDF-default rev>=3.1
+  image: boots on the rev300 ROM to `LP5_BOOT_P4` + banner, but the LP
+  timer count never increments in the engine (guest-path
+  BLOCKED-engine, 0 counts in 30 s emulated).
+  `docs/evidence/lp-fixtures/README.md`.

@@ -50,6 +50,13 @@ pub const EMAC_CLOCK: u32 = 0x2058_70c8;
 /// LCDCAM_APB_CLK_EN bit 0, LCDCAM_SYS_CLK_EN bit 2, :3351-3371): gates the
 /// LCD_CAM register file (see `lcdcam.rs`).
 pub const LCDCAM_CLOCK: u32 = 0x2058_714c;
+/// HP_SYS_CLKRST LCDCAM_CAM_CTRL0 (IDF v6.1 hp_sys_clkrst_reg.h:3470 BASE+0x158;
+/// CAM_CLK_SRC_SEL bits[1:0] :3471-3477, CAM_CLK_EN bit 2 :3478): the CAM
+/// clock source select/enable `cam_ll_enable_clk`/`cam_ll_select_clk_src`
+/// write on the S31 (cam_ll.h:75-105) in place of the S3 CAM_CTRL[30:29]
+/// field; the real v6.1 DVP guest never sets CAM_CLK_SEL, so the modelled
+/// capture-active gate consumes this word (see `lcdcam.rs`).
+pub const LCDCAM_CAM_CLOCK: u32 = 0x2058_7158;
 
 pub mod src {
     pub const USB_SERIAL_JTAG: usize = 2;
@@ -233,6 +240,19 @@ pub struct TimgS31 {
     wdt_frac: u64,
 }
 
+/// `cycles` at `hz` over `cpu_hz`, carrying the fraction in `frac`: the exact
+/// u64 form of `owed = cycles*hz + frac; frac = owed % cpu_hz; ticks = owed / cpu_hz`
+/// when the product fits, else the u128 original.
+fn owed_ticks(cycles: u64, hz: u64, frac: &mut u64, cpu_hz: u64) -> u64 {
+    if let Some(owed) = cycles.checked_mul(hz).and_then(|o| o.checked_add(*frac)) {
+        *frac = owed % cpu_hz;
+        return owed / cpu_hz;
+    }
+    let owed = u128::from(cycles) * u128::from(hz) + u128::from(*frac);
+    *frac = (owed % u128::from(cpu_hz)) as u64;
+    (owed / u128::from(cpu_hz)).min(u128::from(u64::MAX)) as u64
+}
+
 impl TimgS31 {
     pub fn irq_wdt(&self) -> bool {
         self.wdt.irq()
@@ -290,9 +310,7 @@ impl TimgS31 {
         let mut fired = false;
         if cpu_hz != 0 && self.wdt.enabled() {
             let before = (self.wdt.irq(), self.wdt.reset.is_some());
-            let owed = u128::from(cycles) * 40_000_000 + u128::from(self.wdt_frac);
-            self.wdt_frac = (owed % u128::from(cpu_hz)) as u64;
-            let ticks = (owed / u128::from(cpu_hz)).min(u128::from(u64::MAX)) as u64;
+            let ticks = owed_ticks(cycles, 40_000_000, &mut self.wdt_frac, cpu_hz);
             if ticks != 0 { let _ = self.wdt.advance_xtal(ticks); }
             fired |= before != (self.wdt.irq(), self.wdt.reset.is_some());
         }
@@ -300,9 +318,7 @@ impl TimgS31 {
             if self.timers.t[t].config >> 31 == 0 { continue; }
             let hz = self.source_hz(t, rc_fast_hz);
             if hz == 0 { continue; }
-            let owed = u128::from(cycles) * u128::from(hz) + u128::from(self.frac[t]);
-            self.frac[t] = (owed % u128::from(cpu_hz)) as u64;
-            let ticks = (owed / u128::from(cpu_hz)).min(u128::from(u64::MAX)) as u64;
+            let ticks = owed_ticks(cycles, hz, &mut self.frac[t], cpu_hz);
             let raw = &mut self.timers.int_raw;
             self.timers.t[t].step(ticks, (1 << 54) - 1, || { *raw |= 1 << t; fired = true; });
         }
@@ -314,6 +330,9 @@ impl TimgS31 {
     pub fn cycles_until_wdt_stage(&self, cpu_hz: u64) -> Option<u64> {
         let ticks = self.wdt.xtal_ticks_until_stage()?;
         if cpu_hz == 0 { return None; }
+        if let Some(prod) = ticks.checked_mul(cpu_hz) {
+            return Some(prod.saturating_sub(self.wdt_frac).div_ceil(40_000_000));
+        }
         let need = (u128::from(ticks) * u128::from(cpu_hz)).saturating_sub(u128::from(self.wdt_frac));
         Some(need.div_ceil(40_000_000).min(u128::from(u64::MAX)) as u64)
     }
@@ -324,7 +343,11 @@ impl TimgS31 {
         (0..2).filter_map(|t| {
             let hz = self.source_hz(t, rc_fast_hz);
             if hz == 0 { return None; }
-            let need = (u128::from(self.timers.t[t].deadline()?) * u128::from(cpu_hz)).saturating_sub(u128::from(self.frac[t]));
+            let ticks = self.timers.t[t].deadline()?;
+            if let Some(prod) = ticks.checked_mul(cpu_hz) {
+                return Some(prod.saturating_sub(self.frac[t]).div_ceil(hz));
+            }
+            let need = (u128::from(ticks) * u128::from(cpu_hz)).saturating_sub(u128::from(self.frac[t]));
             Some(need.div_ceil(u128::from(hz)).min(u128::from(u64::MAX)) as u64)
         }).min()
     }
@@ -647,6 +670,7 @@ fn new_uart() -> Uart {
     let mut uart = Uart::new(UartLayout {
         thrhd_mask: 0xff,
         rxfifo_rst: 1 << 22,
+        loopback: 0, // no cited LOOPBACK bit for the S31 in the on-disk header trees
         rxfifo_cnt_mask: 0xff,
         // ROM UART download mode is not modelled on the S31 yet.
         autobaud_en: 0,

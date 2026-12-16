@@ -1,0 +1,1054 @@
+{
+ "trees": {
+  "baseline": {
+   "desc": "md f74e2897 (pre-fix), branch agent/p4-s31-heavy-verify HEAD, clean tree build",
+   "bins": {
+    "esp32sim-p4": "c4fc7bbf1d302b89bf95cc319992e64cbea57f57626c6770cedb1ef80c735ca9",
+    "esp32sim-s31": "1516d4be3d449171c7a4b4af2edc699bcb405d8a5d76d227b83d9ef0a97e93b8"
+   }
+  },
+  "fixed-mosaico": {
+   "desc": "md f74e2897 + cherry-pick fcdf60be (agent/s31-mosaico-speed), --no-commit staged in wt-esp32-p4s31speed",
+   "bins": {
+    "esp32sim-s31": "38afc1471c975c22d7874001b25cab0cf7f5dd02ea26cd86b10a90f4c62b74d2"
+   }
+  },
+  "fixed-p4speed": {
+   "desc": "md f74e2897 + cherry-picks b04b8a19,89497cd0,785dd947 (agent/p4-engine-speed), --no-commit staged",
+   "bins": {
+    "esp32sim-p4": "1be198d45a57ae0ee3f868258b30b02b3164ed3ecb721ffa636fb2e07205a2f9",
+    "esp32sim-s31": "70757f0ac08758449c8c3fc853cf7feb0c87c4f5fd69a93b6e513c63723fd6cd"
+   }
+  },
+  "combined": {
+   "desc": "md f74e2897 + p4speed picks b04b8a19,89497cd0,785dd947 + mosaico fcdf60be on top (auto-merged soc.rs/cli lib.rs, no conflicts), --no-commit staged",
+   "bins": {
+    "esp32sim-p4": "d2f17f1baa18c4cbb5fa76e3dd021afadbf44110d00d1c0d7b033f4f03a9f32a",
+    "esp32sim-s31": "59f57ccb74dfdccf8379dd29cb1a342bc1841c25db26dab97b6fd1ac2b4065c2"
+   }
+  },
+  "mdtip": {
+   "desc": "md 51b3fec4 detached scratch worktree wt-esp32-p4s31speed-mdtip (includes main picks ec46d43c,0e80f0db,644e3c2d,e60d7d47,0760fb2c + --speed 52d9f88a)",
+   "bins": {
+    "esp32sim-p4": "3958e4683971b463bcfad81aaabd6b35d6327fb837932dac7914ccd756fdc90b",
+    "esp32sim-s31": "71739e4cc464bab755070e9bc20c55c0f80c1795dfc3dd778d12619f34d8343a"
+   }
+  }
+ },
+ "batches": {
+  "baseline-p4-scintilla:p4-scintilla": {
+   "gate_ok": false,
+   "binaries": {
+    "esp32sim-p4": {
+     "sha256": "c4fc7bbf1d302b89bf95cc319992e64cbea57f57626c6770cedb1ef80c735ca9",
+     "bytes": 46631712
+    }
+   },
+   "firmware": {
+    "p4-scintilla-lcd35-bootloader.bin": {
+     "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82",
+     "bytes": 23072
+    },
+    "p4-scintilla-lcd35-ptable.bin": {
+     "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835",
+     "bytes": 3072
+    },
+    "p4-scintilla-lcd35.bin": {
+     "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041",
+     "bytes": 1425840
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.4091,
+    "range": [
+     0.3902,
+     0.4183
+    ],
+    "median_wall_s": 73.33,
+    "median_user_s": 72.53,
+    "median_rss_mb": 64.8,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     0.4091,
+     0.4183,
+     0.3902
+    ],
+    "users": [
+     72.53,
+     71.32,
+     72.87
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.4618,
+    "range": [
+     0.446,
+     0.4776
+    ],
+    "median_wall_s": 65.045,
+    "median_user_s": 64.675,
+    "median_rss_mb": 64.55,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     0.446,
+     0.4776
+    ],
+    "users": [
+     66.78,
+     62.57
+    ]
+   },
+   "gate_first_sample": {
+    "t": "09:58:50",
+    "mem_available_mib": 6538.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 14.93603515625
+   },
+   "gate_last_sample": {
+    "t": "10:08:50",
+    "mem_available_mib": 6990.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 14.6240234375
+   },
+   "end_sample": {
+    "t": "10:14:50",
+    "mem_available_mib": 6534.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 15.6376953125
+   },
+   "gate_n_samples": 31
+  },
+  "baseline-s31-mosaico:s31-mosaico": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "1516d4be3d449171c7a4b4af2edc699bcb405d8a5d76d227b83d9ef0a97e93b8",
+     "bytes": 46631720
+    }
+   },
+   "firmware": {
+    "s31-mosaico-demo-bootloader.bin": {
+     "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830",
+     "bytes": 22160
+    },
+    "s31-mosaico-demo-ptable.bin": {
+     "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+     "bytes": 3072
+    },
+    "s31-mosaico-demo.bin": {
+     "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d",
+     "bytes": 870816
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.2487,
+    "range": [
+     0.2,
+     0.2838
+    ],
+    "median_wall_s": 120.64,
+    "median_user_s": 119.79,
+    "median_rss_mb": 74.4,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.2838,
+     0.2487,
+     0.2
+    ],
+    "users": [
+     105.43,
+     119.79,
+     148.22
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.1782,
+    "range": [
+     0.175,
+     0.1814
+    ],
+    "median_wall_s": 168.42000000000002,
+    "median_user_s": 166.69,
+    "median_rss_mb": 73.95,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.1814,
+     0.175
+    ],
+    "users": [
+     163.52,
+     169.86
+    ]
+   },
+   "gate_first_sample": {
+    "t": "10:16:46",
+    "mem_available_mib": 5281.7,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 15.28857421875
+   },
+   "gate_last_sample": {
+    "t": "10:22:06",
+    "mem_available_mib": 6540.7,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 9.95068359375
+   },
+   "end_sample": {
+    "t": "10:34:07",
+    "mem_available_mib": 5680.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 21.357421875
+   },
+   "gate_n_samples": 17
+  },
+  "baseline-s31-wifi:s31-wifi": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "1516d4be3d449171c7a4b4af2edc699bcb405d8a5d76d227b83d9ef0a97e93b8",
+     "bytes": 46631720
+    }
+   },
+   "firmware": {
+    "s31-wifi-bootloader.bin": {
+     "sha256": "3d4dbd111b594348ac8e284a646d4a6930aaa239fbdecf65157ae14d99211b66",
+     "bytes": 22240
+    },
+    "s31-wifi-ptable.bin": {
+     "sha256": "5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a",
+     "bytes": 3072
+    },
+    "s31-wifi_station.bin": {
+     "sha256": "e0e0fcfa27528765915a337f1da904c99cf7fe2b63a88042d48e3d839c8fb0c3",
+     "bytes": 838080
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.3092,
+    "range": [
+     0.2572,
+     0.3515
+    ],
+    "median_wall_s": 97.00999999999999,
+    "median_user_s": 95.36,
+    "median_rss_mb": 73.4,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     0.3092,
+     0.2572,
+     0.3515
+    ],
+    "users": [
+     95.36,
+     109.66,
+     83.65
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.3449,
+    "range": [
+     0.3368,
+     0.353
+    ],
+    "median_wall_s": 87.03,
+    "median_user_s": 85.63499999999999,
+    "median_rss_mb": 73.65,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     0.353,
+     0.3368
+    ],
+    "users": [
+     83.92,
+     87.35
+    ]
+   },
+   "gate_first_sample": {
+    "t": "10:34:45",
+    "mem_available_mib": 5501.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 22.80517578125
+   },
+   "gate_last_sample": {
+    "t": "10:38:25",
+    "mem_available_mib": 5899.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 10.70361328125
+   },
+   "end_sample": {
+    "t": "10:46:26",
+    "mem_available_mib": 7536.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 18.7265625
+   },
+   "gate_n_samples": 12
+  },
+  "combined-p4-scintilla:p4-scintilla": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-p4": {
+     "sha256": "d2f17f1baa18c4cbb5fa76e3dd021afadbf44110d00d1c0d7b033f4f03a9f32a",
+     "bytes": 46696584
+    }
+   },
+   "firmware": {
+    "p4-scintilla-lcd35-bootloader.bin": {
+     "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82",
+     "bytes": 23072
+    },
+    "p4-scintilla-lcd35-ptable.bin": {
+     "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835",
+     "bytes": 3072
+    },
+    "p4-scintilla-lcd35.bin": {
+     "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041",
+     "bytes": 1425840
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.8032,
+    "range": [
+     0.7175,
+     0.8269
+    ],
+    "median_wall_s": 37.35,
+    "median_user_s": 36.95,
+    "median_rss_mb": 64.7,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     0.8269,
+     0.8032,
+     0.7175
+    ],
+    "users": [
+     35.63,
+     36.95,
+     41.29
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.799,
+    "range": [
+     0.7536,
+     0.8444
+    ],
+    "median_wall_s": 37.67,
+    "median_user_s": 36.17,
+    "median_rss_mb": 64.45,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     0.7536,
+     0.8444
+    ],
+    "users": [
+     39.17,
+     33.17
+    ]
+   },
+   "gate_first_sample": {
+    "t": "11:21:53",
+    "mem_available_mib": 6245.8,
+    "psi_mem_full_avg10": 0.05,
+    "load1": 2.677734375
+   },
+   "gate_last_sample": {
+    "t": "11:22:13",
+    "mem_available_mib": 4976.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.02734375
+   },
+   "end_sample": {
+    "t": "11:25:28",
+    "mem_available_mib": 2328.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 17.57763671875
+   },
+   "gate_n_samples": 2
+  },
+  "combined-s31-mosaico:s31-mosaico": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "59f57ccb74dfdccf8379dd29cb1a342bc1841c25db26dab97b6fd1ac2b4065c2",
+     "bytes": 46696600
+    }
+   },
+   "firmware": {
+    "s31-mosaico-demo-bootloader.bin": {
+     "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830",
+     "bytes": 22160
+    },
+    "s31-mosaico-demo-ptable.bin": {
+     "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+     "bytes": 3072
+    },
+    "s31-mosaico-demo.bin": {
+     "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d",
+     "bytes": 870816
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.7847,
+    "range": [
+     0.7732,
+     0.7951
+    ],
+    "median_wall_s": 38.23,
+    "median_user_s": 38.1,
+    "median_rss_mb": 74.2,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.7847,
+     0.7732,
+     0.7951
+    ],
+    "users": [
+     38.1,
+     38.67,
+     37.61
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.5667,
+    "range": [
+     0.542,
+     0.5914
+    ],
+    "median_wall_s": 53.04,
+    "median_user_s": 51.165000000000006,
+    "median_rss_mb": 74.0,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.5914,
+     0.542
+    ],
+    "users": [
+     48.88,
+     53.45
+    ]
+   },
+   "gate_first_sample": {
+    "t": "11:25:29",
+    "mem_available_mib": 2715.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 17.57763671875
+   },
+   "gate_last_sample": {
+    "t": "11:28:49",
+    "mem_available_mib": 5007.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.2548828125
+   },
+   "end_sample": {
+    "t": "11:32:32",
+    "mem_available_mib": 3925.0,
+    "psi_mem_full_avg10": 0.01,
+    "load1": 6.52880859375
+   },
+   "gate_n_samples": 11
+  },
+  "combined-s31-wifi:s31-wifi": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "59f57ccb74dfdccf8379dd29cb1a342bc1841c25db26dab97b6fd1ac2b4065c2",
+     "bytes": 46696600
+    }
+   },
+   "firmware": {
+    "s31-wifi-bootloader.bin": {
+     "sha256": "3d4dbd111b594348ac8e284a646d4a6930aaa239fbdecf65157ae14d99211b66",
+     "bytes": 22240
+    },
+    "s31-wifi-ptable.bin": {
+     "sha256": "5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a",
+     "bytes": 3072
+    },
+    "s31-wifi_station.bin": {
+     "sha256": "e0e0fcfa27528765915a337f1da904c99cf7fe2b63a88042d48e3d839c8fb0c3",
+     "bytes": 838080
+    }
+   },
+   "uncapped": {
+    "median_rate": 9.434,
+    "range": [
+     9.3458,
+     9.4937
+    ],
+    "median_wall_s": 3.18,
+    "median_user_s": 3.14,
+    "median_rss_mb": 73.9,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     9.4937,
+     9.434,
+     9.3458
+    ],
+    "users": [
+     3.12,
+     3.14,
+     3.18
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.9983,
+    "range": [
+     0.9983,
+     0.9983
+    ],
+    "median_wall_s": 30.05,
+    "median_user_s": 4.055,
+    "median_rss_mb": 73.85,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     0.9983,
+     0.9983
+    ],
+    "users": [
+     4.0,
+     4.11
+    ]
+   },
+   "gate_first_sample": {
+    "t": "11:32:32",
+    "mem_available_mib": 3910.5,
+    "psi_mem_full_avg10": 0.01,
+    "load1": 6.52880859375
+   },
+   "gate_last_sample": {
+    "t": "11:33:12",
+    "mem_available_mib": 6768.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.037109375
+   },
+   "end_sample": {
+    "t": "11:34:22",
+    "mem_available_mib": 6108.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.48876953125
+   },
+   "gate_n_samples": 3
+  },
+  "fixed-mosaico-s31-mosaico:s31-mosaico": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "38afc1471c975c22d7874001b25cab0cf7f5dd02ea26cd86b10a90f4c62b74d2",
+     "bytes": 46689648
+    }
+   },
+   "firmware": {
+    "s31-mosaico-demo-bootloader.bin": {
+     "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830",
+     "bytes": 22160
+    },
+    "s31-mosaico-demo-ptable.bin": {
+     "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+     "bytes": 3072
+    },
+    "s31-mosaico-demo.bin": {
+     "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d",
+     "bytes": 870816
+    }
+   },
+   "uncapped": {
+    "median_rate": 0.4445,
+    "range": [
+     0.3855,
+     0.4472
+    ],
+    "median_wall_s": 67.49,
+    "median_user_s": 66.75,
+    "median_rss_mb": 75.9,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.4445,
+     0.3855,
+     0.4472
+    ],
+    "users": [
+     66.75,
+     76.84,
+     66.62
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.44075,
+    "range": [
+     0.3381,
+     0.5434
+    ],
+    "median_wall_s": 71.97,
+    "median_user_s": 69.925,
+    "median_rss_mb": 75.85,
+    "insns": [
+     19185595456
+    ],
+    "stdout_sha256": [
+     "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+    ],
+    "identical": true,
+    "rates": [
+     0.3381,
+     0.5434
+    ],
+    "users": [
+     86.34,
+     53.51
+    ]
+   },
+   "gate_first_sample": {
+    "t": "10:49:34",
+    "mem_available_mib": 5219.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 11.38525390625
+   },
+   "gate_last_sample": {
+    "t": "10:49:54",
+    "mem_available_mib": 4291.7,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 11.31201171875
+   },
+   "end_sample": {
+    "t": "10:55:54",
+    "mem_available_mib": 7550.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 10.38720703125
+   },
+   "gate_n_samples": 2
+  },
+  "fixed-mosaico-s31-wifi:s31-wifi": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-s31": {
+     "sha256": "38afc1471c975c22d7874001b25cab0cf7f5dd02ea26cd86b10a90f4c62b74d2",
+     "bytes": 46689648
+    }
+   },
+   "firmware": {
+    "s31-wifi-bootloader.bin": {
+     "sha256": "3d4dbd111b594348ac8e284a646d4a6930aaa239fbdecf65157ae14d99211b66",
+     "bytes": 22240
+    },
+    "s31-wifi-ptable.bin": {
+     "sha256": "5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a",
+     "bytes": 3072
+    },
+    "s31-wifi_station.bin": {
+     "sha256": "e0e0fcfa27528765915a337f1da904c99cf7fe2b63a88042d48e3d839c8fb0c3",
+     "bytes": 838080
+    }
+   },
+   "uncapped": {
+    "median_rate": 6.8493,
+    "range": [
+     6.5646,
+     7.0588
+    ],
+    "median_wall_s": 4.38,
+    "median_user_s": 4.33,
+    "median_rss_mb": 74.5,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     7.0588,
+     6.8493,
+     6.5646
+    ],
+    "users": [
+     4.21,
+     4.33,
+     4.53
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.9814,
+    "range": [
+     0.9814,
+     0.9814
+    ],
+    "median_wall_s": 30.57,
+    "median_user_s": 7.025,
+    "median_rss_mb": 74.95,
+    "insns": [
+     19194028608
+    ],
+    "stdout_sha256": [
+     "faa363b16512b720b6564ad91128084c8fdfd7f743f7ef061b46cf5d9e091224"
+    ],
+    "identical": true,
+    "rates": [
+     0.9814,
+     0.9814
+    ],
+    "users": [
+     7.63,
+     6.42
+    ]
+   },
+   "gate_first_sample": {
+    "t": "10:55:55",
+    "mem_available_mib": 7544.7,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 10.38720703125
+   },
+   "gate_last_sample": {
+    "t": "10:56:15",
+    "mem_available_mib": 7403.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 8.93115234375
+   },
+   "end_sample": {
+    "t": "10:57:30",
+    "mem_available_mib": 6101.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 7.84765625
+   },
+   "gate_n_samples": 2
+  },
+  "fixed-p4speed-p4-scintilla:p4-scintilla": {
+   "gate_ok": true,
+   "binaries": {
+    "esp32sim-p4": {
+     "sha256": "1be198d45a57ae0ee3f868258b30b02b3164ed3ecb721ffa636fb2e07205a2f9",
+     "bytes": 46638664
+    }
+   },
+   "firmware": {
+    "p4-scintilla-lcd35-bootloader.bin": {
+     "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82",
+     "bytes": 23072
+    },
+    "p4-scintilla-lcd35-ptable.bin": {
+     "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835",
+     "bytes": 3072
+    },
+    "p4-scintilla-lcd35.bin": {
+     "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041",
+     "bytes": 1425840
+    }
+   },
+   "uncapped": {
+    "median_rate": 1.1623,
+    "range": [
+     1.1481,
+     1.2937
+    ],
+    "median_wall_s": 25.81,
+    "median_user_s": 25.72,
+    "median_rss_mb": 66.3,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     1.1481,
+     1.2937,
+     1.1623
+    ],
+    "users": [
+     25.99,
+     23.11,
+     25.72
+    ]
+   },
+   "realtime": {
+    "median_rate": 0.8806499999999999,
+    "range": [
+     0.853,
+     0.9083
+    ],
+    "median_wall_s": 34.1,
+    "median_user_s": 32.69,
+    "median_rss_mb": 66.4,
+    "insns": [
+     21581153280
+    ],
+    "stdout_sha256": [
+     "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+    ],
+    "identical": true,
+    "rates": [
+     0.9083,
+     0.853
+    ],
+    "users": [
+     30.61,
+     34.77
+    ]
+   },
+   "gate_first_sample": {
+    "t": "11:01:33",
+    "mem_available_mib": 6181.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 10.64794921875
+   },
+   "gate_last_sample": {
+    "t": "11:01:53",
+    "mem_available_mib": 7160.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 9.3720703125
+   },
+   "end_sample": {
+    "t": "11:04:21",
+    "mem_available_mib": 4845.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 6.68212890625
+   },
+   "gate_n_samples": 2
+  }
+ },
+ "singles": {
+  "p4-scintilla ABBA singles (order baseline,p4speed,combined,combined,p4speed,baseline; contexts in log order)": [
+   {
+    "context": "baseline 11:34:48 load=6.13",
+    "wall_s": 48.95,
+    "user_s": 48.73,
+    "rate": 0.6129,
+    "insns": 21581153280
+   },
+   {
+    "context": "p4speed 11:35:37 load=6.40",
+    "wall_s": 22.3,
+    "user_s": 22.18,
+    "rate": 1.3453,
+    "insns": 21581153280
+   },
+   {
+    "context": "combined 11:36:00 load=6.19",
+    "wall_s": 23.33,
+    "user_s": 23.26,
+    "rate": 1.2859,
+    "insns": 21581153280
+   },
+   {
+    "context": "combined 11:36:23 load=5.92",
+    "wall_s": 23.36,
+    "user_s": 23.29,
+    "rate": 1.2842,
+    "insns": 21581153280
+   },
+   {
+    "context": "p4speed 11:36:47 load=5.92",
+    "wall_s": 22.01,
+    "user_s": 21.94,
+    "rate": 1.363,
+    "insns": 21581153280
+   },
+   {
+    "context": "baseline 11:37:09 load=5.96",
+    "wall_s": 45.54,
+    "user_s": 45.42,
+    "rate": 0.6588,
+    "insns": 21581153280
+   }
+  ],
+  "mdtip/combined singles (contexts carry bin path+workload+rt flag)": [
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip p4-scintilla rt=0 11:42:14 load=7.06 memMiB=5542",
+    "wall_s": 11.04,
+    "user_s": 10.98,
+    "rate": 2.7174,
+    "insns": 21581153280
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-combined p4-scintilla rt=0 11:42:25 load=6.99 memMiB=5390",
+    "wall_s": 25.41,
+    "user_s": 25.28,
+    "rate": 1.1806,
+    "insns": 21581153280
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-combined p4-scintilla rt=0 11:42:51 load=7.13 memMiB=3708",
+    "wall_s": 23.65,
+    "user_s": 23.56,
+    "rate": 1.2685,
+    "insns": 21581153280
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip p4-scintilla rt=0 11:43:14 load=6.94 memMiB=5908",
+    "wall_s": 10.04,
+    "user_s": 10.0,
+    "rate": 2.988,
+    "insns": 21581153280
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip p4-scintilla rt=1 11:43:24 load=6.72 memMiB=4202",
+    "wall_s": 31.02,
+    "user_s": 11.74,
+    "rate": 0.9671,
+    "insns": 21581153280
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-mosaico rt=0 11:43:56 load=6.14 memMiB=3717",
+    "wall_s": 39.58,
+    "user_s": 39.41,
+    "rate": 0.758,
+    "insns": 19185595456
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-mosaico rt=0 11:44:35 load=6.42 memMiB=3751",
+    "wall_s": 40.86,
+    "user_s": 40.66,
+    "rate": 0.7342,
+    "insns": 19185595456
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-mosaico rt=0 11:45:16 load=6.57 memMiB=3794",
+    "wall_s": 40.21,
+    "user_s": 39.86,
+    "rate": 0.7461,
+    "insns": 19185595456
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-mosaico rt=1 11:45:57 load=6.43 memMiB=3653",
+    "wall_s": 53.44,
+    "user_s": 51.42,
+    "rate": 0.5614,
+    "insns": 19185595456
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-wifi rt=0 11:46:50 load=6.65 memMiB=3106",
+    "wall_s": 3.62,
+    "user_s": 3.58,
+    "rate": 8.2873,
+    "insns": 19194028608
+   },
+   {
+    "context": "/home/danish1075/Documents/simulator/wt-esp32-p4s31speed/.tmp-vitest/perf-bins-mdtip s31-wifi rt=1 11:46:54 load=6.65 memMiB=2989",
+    "wall_s": 30.56,
+    "user_s": 4.46,
+    "rate": 0.9817,
+    "insns": 19194028608
+   }
+  ]
+ },
+ "loaded": {
+  "p4-scintilla mdtip loaded (taskset 0,1 + 12 nice workers cores2-15)": {
+   "rate_uncapped": 1.1619,
+   "wall_s": 25.82,
+   "user_s": 25.25,
+   "rss_mb": 65,
+   "insns": [
+    10800000000,
+    10781153280
+   ],
+   "stdout_sha256_prefix16": "1f817a6f1a154b12",
+   "pre_mem_mib": 4778,
+   "load1_pre": 5.82
+  },
+  "s31-mosaico mdtip loaded": {
+   "rate_uncapped": 0.2954,
+   "wall_s": 101.56,
+   "user_s": 97.26,
+   "rss_mb": 75,
+   "insns": [
+    9600000000,
+    9585595456
+   ],
+   "stdout_sha256_prefix16": "c36e03e763bc5820",
+   "pre_mem_mib": 3950,
+   "load1_pre": 10.57
+  }
+ },
+ "verify": {
+  "combined_tree_lib_tests_release": {
+   "esp32p4": "98 passed; 0 failed",
+   "esp32s31": "342 passed; 0 failed"
+  },
+  "clippy_-D_warnings": "clean: esp32p4,esp32s31,esp-periph,riscv-rv32,emu-core,esp32s3 --all-targets --release (combined staged tree)",
+  "esp-soc_ble_tests": "not run: combined tree does not touch esp-soc (md-tip drift does, main lane's tree)"
+ },
+ "harvest": {
+  "at_resume_0954": "both lanes uncommitted",
+  "mosaico_landed": "fcdf60be on agent/s31-mosaico-speed ~10:36 IST (main pick ec46d43c)",
+  "p4speed_landed": "b04b8a19,89497cd0,785dd947 on agent/p4-engine-speed ~10:42 IST (main picks 0e80f0db,644e3c2d,e60d7d47; plus 0760fb2c idle-chunk-512 from lane WIP)",
+  "combined_pick": "clean auto-merge (cli/src/lib.rs, esp32s31/src/soc.rs), no conflicts",
+  "mdtip_tree": "51b3fec4 detached scratch worktree, built and measured, worktree removed after"
+ }
+}

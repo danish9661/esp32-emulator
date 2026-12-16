@@ -40,8 +40,11 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("                        SPI     SCLK:MOSI:CS:DC:st7735|ili9341|ili9486|ili9488  a bit-banged DCS panel");
     eprintln!("                        SPI     SCLK:MOSI:CS:RS:nt7534|st7565  a 128x64 monochrome panel");
     eprintln!("                        QSPI    HOST:WIDTH:HEIGHT:XOFF:co5300  a panel on a GP-SPI host");
-    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C5, C6, H2 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
+    eprintln!("  --flash-mb N, --psram-mb N   memory sizes (S3 default 8 / 2, C3, C5, C6, C61, H2 and classic 4 / 0, P4 16 / 0, S31 2, mosaico 16 / 16)");
     eprintln!("  --max-seconds S       stop after S emulated seconds (always give one: the run returns)");
+    eprintln!("  --speed X             pace at X emulated seconds per wall second (2 = 2x fast-forward, 0.5 = slow motion);");
+    eprintln!("                        implies --realtime. Achieved speed is min(requested, uncapped engine throughput):");
+    eprintln!("                        a chip that cannot reach X runs at its own top speed, never faster");
     eprintln!("  --console usb|uart0|both|none   which consoles to print (uart0 shows the ROM and bootloader)");
     eprintln!("  --imu-motion N        scripted sensor motion: 0 at rest, 1 the 30 s tilt/flip/shake script");
     eprintln!("                        (amoled18-v2, mosaico; on --board custom it drives lsm6ds3 and mpu6500/mpu6886/mpu9250 and drifts aht20)");
@@ -55,6 +58,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
     eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");
     eprintln!("  --timeout DUR         end the run after DUR of wall-clock time (5s, 500ms), status 124");
+    eprintln!("  --log-file F          append emulator diagnostics to F instead of stderr (console stays on stdout)");
     eprintln!("  --inject DATA, --inject-on TEXT   DATA (\\n, \\r escapes) into UART0, at the start or once UART0 printed TEXT");
     eprintln!("  --uart-tcp H:P        UART0 bytes over TCP: esptool --port socket://H:P (with --strap for download mode);");
     eprintln!("                        --uart1-tcp H:P the same for UART1");
@@ -231,7 +235,9 @@ pub struct Opts {
     pub exit_on: Option<String>, pub timeout: Option<std::time::Duration>, pub injects: Vec<String>, pub inject_ons: Vec<String>,
     /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
     pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
-    pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
+    /// `--log-file F`: emulator diagnostics (our `[emu]` lines) append to F instead of stderr
+    pub log_file: Option<String>,
+    pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub speed: Option<f64>, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
     pub i2s_tone: Vec<String>,
     pub mic_wav: Vec<String>,
     pub wav: Option<String>, pub tft_png: Option<String>, pub gram_png: Option<String>, pub dump: bool,
@@ -312,10 +318,12 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--inject" => o.injects.push(unescape(&next()).unwrap_or_else(|e| usage_error(&format!("--inject: {e}")))),
             "--inject-on" => o.inject_ons.push(next()),
             "--uart-tcp" => o.uart_tcp = Some(next()),
+            "--log-file" => o.log_file = Some(next()),
             "--uart1-tcp" => o.uart1_tcp = Some(next()),
             "--console" => o.console = Some(next()),
             "--console-prefix" => o.console_prefix = true,
             "--realtime" => o.realtime = true,
+            "--speed" => { let v: f64 = next().parse().unwrap_or_else(|_| usage_error("--speed: expected a number such as 2 or 0.5")); if !(v > 0.0 && v.is_finite()) { usage_error("--speed: must be positive and finite"); } o.speed = Some(v); },
             "--web" => o.web_port = Some(next().parse().expect("port")),
             "--web-dir" => o.web_dir = Some(next()),
             "--pcap" => o.pcap = Some(next()),
@@ -432,6 +440,25 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
 /// ESP32SIM_ROM_DIR, then `~/.espressif/tools/esp-rom-elfs/*/<name>` (newest first); the tests use the same lookup.
 fn find_rom(name: &str) -> Option<PathBuf> { esp_soc::rom::find(name) }
 
+/// `--log-file`: point fd 2 at the file (created if needed, appended to) for the
+/// rest of the run, so every diagnostic the CLI prints with eprintln lands there
+/// while the guest console stays on stdout. Called only after argument
+/// validation, so usage errors stay on stderr; the one divergence from upstream
+/// esp-emu is that fatal mid-run diagnostics also land in the file (their
+/// banner and fatals stay on stderr).
+#[cfg(unix)]
+fn redirect_stderr_to(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" { fn dup2(oldfd: i32, newfd: i32) -> i32; }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    if unsafe { dup2(file.as_raw_fd(), 2) } < 0 { return Err(std::io::Error::last_os_error()) }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn redirect_stderr_to(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "--log-file needs a POSIX stderr"))
+}
+
 pub fn run_cli(default_chip: &str) {
     let args: Vec<String> = std::env::args().collect();
     let mut o = parse(&args, default_chip);
@@ -445,6 +472,7 @@ pub fn run_cli(default_chip: &str) {
     if (o.cooja || o.coproc.is_some()) && (o.exit_on.is_some() || o.timeout.is_some() || !o.injects.is_empty() || o.uart_tcp.is_some() || o.uart1_tcp.is_some()) {
         usage_error("--exit-on, --timeout, --inject, --uart-tcp and --uart1-tcp are not available with --cooja or --coproc");
     }
+    if let Some(p) = &o.log_file { redirect_stderr_to(std::path::Path::new(p)).unwrap_or_else(|e| usage_error(&format!("--log-file {p}: {e}"))); }
     if o.cooja { return run_cooja(&mut o); }
     if o.coproc.is_some() { return run_cosim(&o); }
     match o.chip.as_str() {
@@ -990,12 +1018,14 @@ fn setup_h2(o: &Opts) -> esp32h2::Machine {
 
 /// The ESP32-C61: cloned from the C6 setup (see esp32c61/C61-DELTA.md for what is and is not
 /// yet verified on the C61). No socket-board routing here, mirroring the C5 setup. Wi-Fi/BLE
-/// attach as on the C6 (the C61 has both); PSRAM exists in silicon (soc_caps.h:68) but is not
-/// modelled yet, so `--psram-mb` is refused.
+/// attach as on the C6 (the C61 has both); PSRAM is quad-mode silicon (soc_caps.h:68,340;
+/// esp_psram/esp32c61/Kconfig.spiram) modelled like the C5's: `--psram-mb` sizes the backing
+/// behind the MMU's SPIRAM entries and SPI1 CS1.
 fn setup_c61(o: &Opts) -> esp32c61::Machine {
     let mut m = esp32c61::machine(o.mac.unwrap_or([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdf]), o.flash_mb.unwrap_or(4) << 20);
     m.bus.set_flash_size(o.flash_mb.unwrap_or(4) << 20);   // the JEDEC capacity follows the size
-    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--psram-mb", o.psram_mb.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
+    if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e)); }
+    for (flag, on) in [("--cam-image", o.cam_image.is_some()), ("--cam-stream", o.cam_stream.is_some()), ("--cam-size", o.cam_size.is_some()), ("--flash-octal", o.flash_octal), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the C61", flag); std::process::exit(2); }
     }
     if let Some(p) = &o.efuse_regs {
@@ -1094,6 +1124,13 @@ fn setup_h4(o: &Opts) -> esp32h4::Machine {
 fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4<R>> {
     let flash = o.flash_mb.unwrap_or(16) << 20;
     let mut m = esp32p4::machine_rev::<R>(o.mac.unwrap_or([0x30, 0xed, 0xa0, 0x00, 0x11, 0x22]), flash);
+    // EX133/EX177: the P4 executor stops in front of a deferred device access, so
+    // multi-quantum runs (virtual quanta, round batching) are bit-exact here; enable
+    // them by default on the P4 (an explicit ESP32SIM_VQ/BB still wins).
+    if m.bus.can_defer() {
+        if std::env::var_os("ESP32SIM_VQ").is_none() { m.vq_max = m.vq_max.max(1024); }
+        if std::env::var_os("ESP32SIM_BB").is_none() { m.bb_max = m.bb_max.max(128); }
+    }
     m.bus.set_flash_size(flash);   // the JEDEC capacity follows the size
     if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap(); }
     if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
@@ -1112,6 +1149,13 @@ fn setup_p4<R: esp32p4::Revision>(o: &Opts) -> esp_soc::Machine<esp32p4::Esp32p4
 fn setup_s31(o: &Opts) -> esp32s31::Machine {
     let flash = o.flash_mb.unwrap_or(if o.board == "mosaico" || o.board == "coreboard1" { 16 } else { 2 }) << 20;
     let mut m = esp32s31::machine(o.mac.unwrap_or([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]), flash);
+    // EX133/EX177: the S31 executor stops in front of a deferred device access, so
+    // multi-quantum runs (virtual quanta, round batching) are bit-exact here; enable
+    // them by default on the S31 (an explicit ESP32SIM_VQ/BB still wins).
+    if m.bus.can_defer() {
+        if std::env::var_os("ESP32SIM_VQ").is_none() { m.vq_max = m.vq_max.max(1024); }
+        if std::env::var_os("ESP32SIM_BB").is_none() { m.bb_max = m.bb_max.max(128); }
+    }
     m.bus.set_flash_size(flash);
     // The Mosaico's own flash part, else a devkit W25Q whose JEDEC capacity follows --flash-mb.
     // Without board inputs the flash clock has no source and IDF aborts at start-up.
@@ -1387,7 +1431,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
             eprintln!("[emu] flash: {} has no image yet: seeded from --flash-image, written there at exit", path.display());
         }
     }
-    if let Some(p) = o.flash_image.as_ref().filter(|_| !flash_loaded) { let d = std::fs::read(p).expect("flash image"); refuse(p, esp_soc::load::check_flash_image::<S>(&d)); m.write_flash(0, &d).unwrap(); }
+    if let Some(p) = o.flash_image.as_ref().filter(|_| !flash_loaded) { let d = std::fs::read(p).expect("flash image"); let d = esp_soc::load::flash_bytes(&d).unwrap_or_else(|e| usage_error(&format!("--flash-image {p}: {e}"))); refuse(p, esp_soc::load::check_flash_image::<S>(&d)); m.write_flash(0, &d).unwrap(); }
     if let Some(p) = &o.bootloader { let d = std::fs::read(p).expect("bootloader"); refuse(p, S::check_image(&d)); m.write_flash(S::BOOTLOADER_OFFSET, &d).unwrap(); }
     if let Some(p) = &o.ptable { m.write_flash(0x8000, &std::fs::read(p).expect("ptable")).unwrap(); }
     if let Some(p) = &o.app { let d = std::fs::read(p).expect("app"); refuse(p, S::check_image(&d)); m.write_flash(0x10000, &d).unwrap(); }
@@ -1480,7 +1524,8 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
         });
         m.rt.enabled = true;
     }
-    if o.realtime { m.rt.enabled = true; }
+    if o.realtime || o.speed.is_some() { m.rt.enabled = true; }
+    if let Some(s) = o.speed { m.rt.requested_speed = s; }
     if o.profile { m.add_observer(Box::new(PcHist::new(12))); }
     if let Some(wa) = o.watch { let v = m.bus.read32_unpriced(wa).unwrap_or(0); m.add_observer(Box::new(Watch { addr: wa, value: v })); }
     if o.profile_blocks { m.add_observer(Box::new(BlockProfile::new(20))); }

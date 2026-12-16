@@ -46,6 +46,7 @@ impl emu_core::Core for Cpu {
         if self.blocks.on && self.blocks_allowed() && !bus.page_versions().is_empty() { return crate::block::run(self, bus, budget); }
         for i in 0..budget {
             if let Err(t) = crate::exec::step(self, bus) { return (i + 1, Some(t)); }
+            if bus.deferred() { return (i, None); }   // stopped in front of a deferred access (EX133)
             if bus.block_break() || (self.boundary_bloom != 0 && self.boundary_bloom & emu_core::core::pc_bit(self.pc) != 0) { return (i + 1, None); }
         }
         (budget, None)

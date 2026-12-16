@@ -129,13 +129,25 @@ pub fn xts_aes_crypt(key: &[u8], address: u32, data: &mut [u8], encrypt: bool) {
 /// crate mounts; offsets are device offsets, from the eFuse base).
 #[derive(Clone, Copy)]
 pub struct EfuseSecurityLayout {
-    /// SPI_BOOT_CRYPT_CNT shift in RD_REPEAT_DATA1 (+0x34); 3 bits, odd parity = enabled.
+    /// SPI_BOOT_CRYPT_CNT word offset (RD_REPEAT_DATA1 +0x34 on S3/C3/C6/C5,
+    /// RD_REPEAT_DATA0 +0x30 on C61); 3 bits at `crypt_cnt_shift`, odd parity
+    /// = enabled.
+    pub crypt_cnt_off: u32,
     pub crypt_cnt_shift: u32,
-    /// SECURE_BOOT_EN word offset (RD_REPEAT_DATA2, +0x38).
+    /// SECURE_BOOT_EN word offset (RD_REPEAT_DATA2, +0x38; C61:
+    /// RD_REPEAT_DATA1, +0x34).
     pub secure_boot_en_off: u32,
     pub secure_boot_en_bit: u32,
-    /// KEY_PURPOSE_n field width: 4 (S3/C3/C6) or 5 (C5) bits.
+    /// SECURE_BOOT_AGGRESSIVE_REVOKE (word, bit); offset `u32::MAX` where the
+    /// field does not exist.
+    pub secure_boot_aggressive_off: u32,
+    pub secure_boot_aggressive_bit: u32,
+    /// KEY_PURPOSE_n field width: 4 (S3/C3/C6/C61) or 5 (C5) bits.
     pub key_purpose_bits: u32,
+    /// KEY_PURPOSE_0..5 (word offset, shift) per slot: the packings differ
+    /// per chip (S3/C6 split DATA1/DATA2, C5 5-bit split, C61 all six packed
+    /// in DATA1), so the positions are table-driven, not one formula.
+    pub key_purpose_pos: [(u32, u32); 6],
     /// SECURE_BOOT_SHA384_EN (C5 RD_REPEAT_DATA3 +0x3c bit 31); offset
     /// `u32::MAX` where the field does not exist.
     pub secure_boot_sha384_off: u32,
@@ -149,10 +161,14 @@ pub struct EfuseSecurityLayout {
 /// RD_REPEAT_DATA1 [27:24] (`efuse_reg.h` S3 KEY_PURPOSE_0 block, C6
 /// `:368-371`), KEY_PURPOSE_2.. at RD_REPEAT_DATA2 [3:0]+4k (C6 `:386ff`).
 pub const EFUSE_SEC_LAYOUT_4BIT: EfuseSecurityLayout = EfuseSecurityLayout {
+    crypt_cnt_off: 0x34,
     crypt_cnt_shift: 18,
     secure_boot_en_off: 0x38,
     secure_boot_en_bit: 20,
+    secure_boot_aggressive_off: 0x38,
+    secure_boot_aggressive_bit: 21,
     key_purpose_bits: 4,
+    key_purpose_pos: [(0x34, 24), (0x34, 28), (0x38, 0), (0x38, 4), (0x38, 8), (0x38, 12)],
     secure_boot_sha384_off: u32::MAX,
     secure_boot_sha384_bit: 0,
 };
@@ -163,12 +179,35 @@ pub const EFUSE_SEC_LAYOUT_4BIT: EfuseSecurityLayout = EfuseSecurityLayout {
 /// [4:0] 5-bit in RD_REPEAT_DATA2 (`:512ff`), SECURE_BOOT_SHA384_EN bit 31 of
 /// RD_REPEAT_DATA3 (`:732-735`, word at `:596`).
 pub const EFUSE_SEC_LAYOUT_C5: EfuseSecurityLayout = EfuseSecurityLayout {
+    crypt_cnt_off: 0x34,
     crypt_cnt_shift: 16,
     secure_boot_en_off: 0x38,
     secure_boot_en_bit: 25,
+    secure_boot_aggressive_off: 0x38,
+    secure_boot_aggressive_bit: 26,
     key_purpose_bits: 5,
+    key_purpose_pos: [(0x34, 22), (0x34, 27), (0x38, 0), (0x38, 5), (0x38, 10), (0x38, 15)],
     secure_boot_sha384_off: 0x3c,
     secure_boot_sha384_bit: 31,
+};
+
+/// C61: SPI_BOOT_CRYPT_CNT [25:23] in RD_REPEAT_DATA0 (+0x30)
+/// (`soc/esp32c61/register/soc/efuse_reg.h:275-282`; word at `:162`),
+/// SECURE_BOOT_EN bit 26 of RD_REPEAT_DATA1 (+0x34) (`:368-374`; word at
+/// `:318`), SECURE_BOOT_AGGRESSIVE_REVOKE bit 27 of the same word
+/// (`:375-382`), KEY_PURPOSE_0..5 packed [3:0]+4k in RD_REPEAT_DATA1
+/// (`:319-360`). No SECURE_BOOT_SHA384_EN field exists on the C61.
+pub const EFUSE_SEC_LAYOUT_C61: EfuseSecurityLayout = EfuseSecurityLayout {
+    crypt_cnt_off: 0x30,
+    crypt_cnt_shift: 23,
+    secure_boot_en_off: 0x34,
+    secure_boot_en_bit: 26,
+    secure_boot_aggressive_off: 0x34,
+    secure_boot_aggressive_bit: 27,
+    key_purpose_bits: 4,
+    key_purpose_pos: [(0x34, 0), (0x34, 4), (0x34, 8), (0x34, 12), (0x34, 16), (0x34, 20)],
+    secure_boot_sha384_off: u32::MAX,
+    secure_boot_sha384_bit: 0,
 };
 
 /// KEY0..KEY5 read bases in the shared Efuse map (`S3_BLOCKS` in
@@ -183,9 +222,10 @@ pub const KEY_PURPOSE_XTS_AES_128: u32 = 4;
 pub const KEY_PURPOSE_XTS_AES_256_1: u32 = 2;
 pub const KEY_PURPOSE_XTS_AES_256_2: u32 = 3;
 
-/// SPI_BOOT_CRYPT_CNT at RD_REPEAT_DATA1 (+0x34), 3 bits.
+/// SPI_BOOT_CRYPT_CNT at the layout's crypt word (RD_REPEAT_DATA1 +0x34,
+/// C61 RD_REPEAT_DATA0 +0x30), 3 bits.
 pub fn efuse_flash_crypt_cnt(e: &Efuse, l: &EfuseSecurityLayout) -> u32 {
-    (e.ram.read(0x34) >> l.crypt_cnt_shift) & 0x7
+    (e.ram.read(l.crypt_cnt_off) >> l.crypt_cnt_shift) & 0x7
 }
 
 /// Flash encryption is enabled iff the CNT field has odd parity
@@ -200,21 +240,24 @@ pub fn efuse_secure_boot_enabled(e: &Efuse, l: &EfuseSecurityLayout) -> bool {
     e.ram.read(l.secure_boot_en_off) & (1 << l.secure_boot_en_bit) != 0
 }
 
+/// SECURE_BOOT_AGGRESSIVE_REVOKE where the layout has it (S3/C3/C6 +0x38
+/// bit 21, C5 +0x38 bit 26, C61 +0x34 bit 27).
+pub fn efuse_secure_boot_aggressive_revoke_enabled(e: &Efuse, l: &EfuseSecurityLayout) -> bool {
+    l.secure_boot_aggressive_off != u32::MAX && e.ram.read(l.secure_boot_aggressive_off) & (1 << l.secure_boot_aggressive_bit) != 0
+}
+
 /// SECURE_BOOT_SHA384_EN where the layout has it (C5 only).
 pub fn efuse_secure_boot_sha384_enabled(e: &Efuse, l: &EfuseSecurityLayout) -> bool {
     l.secure_boot_sha384_off != u32::MAX && e.ram.read(l.secure_boot_sha384_off) & (1 << l.secure_boot_sha384_bit) != 0
 }
 
-/// KEY_PURPOSE_n (n = 0..6). KEY0/KEY1 live in RD_REPEAT_DATA1, KEY2..5 in
-/// RD_REPEAT_DATA2, fields packed from bit 0 (or, for 4-bit, KEY0 at [27:24]
-/// and KEY1 at [31:28] — the same packing reads as shifts 24/28).
+/// KEY_PURPOSE_n (n = 0..6) at the layout's table position for the slot
+/// (S3/C6: KEY0/KEY1 in RD_REPEAT_DATA1 [27:24]/[31:28], KEY2..5 in
+/// RD_REPEAT_DATA2; C5: 5-bit split; C61: all six packed in
+/// RD_REPEAT_DATA1 — see each layout const). Slots past 5 read 0.
 pub fn efuse_key_purpose(e: &Efuse, l: &EfuseSecurityLayout, idx: usize) -> u32 {
     let w = l.key_purpose_bits;
-    let (word, shift) = if idx < 2 {
-        (0x34, if w == 4 { 24 + 4 * idx as u32 } else { 22 + 5 * idx as u32 })
-    } else {
-        (0x38, (idx as u32 - 2) * w)
-    };
+    let Some(&(word, shift)) = l.key_purpose_pos.get(idx) else { return 0 };
     (e.ram.read(word) >> shift) & ((1u32 << w) - 1)
 }
 
@@ -234,16 +277,16 @@ pub const EFUSE_KEY_PURPOSE_H_BITS: [(u32, u32); 6] = [(0x3c, 27), (0x3c, 28), (
 /// (IDF v5.5.4 `efuse/esp32p4/include/esp_efuse_chip.h:89-94`: purposes
 /// 16/17/18 exist only `#if !CONFIG_ESP32P4_SELECTS_REV_LESS_V3`, with
 /// `ESP_EFUSE_KEY_PURPOSE_MAX` 32 there vs 16 on rev < 3). Additive only:
-/// `efuse_key_purpose` above is unchanged, and for a non-4-bit layout
-/// (C5's packed 5-bit fields) this returns the plain decode, since the
-/// `_H` extension is defined against the 4-bit packing. Indices past
-/// slot 5 read 0 (the S31 `key_purpose` precedent).
+/// `efuse_key_purpose` above is unchanged, and for a layout without the
+/// 4BIT packing (C5's 5-bit fields, C61's DATA1-packed fields) this returns
+/// the plain decode, since the `_H` extension is defined against that
+/// packing. Indices past slot 5 read 0 (the S31 `key_purpose` precedent).
 pub fn efuse_key_purpose_rev3(e: &Efuse, l: &EfuseSecurityLayout, idx: usize) -> u32 {
     if idx >= 6 {
         return 0;
     }
     let low = efuse_key_purpose(e, l, idx);
-    if l.key_purpose_bits != 4 {
+    if l.key_purpose_bits != 4 || l.key_purpose_pos[0] != (0x34, 24) {
         return low;
     }
     let (word, bit) = EFUSE_KEY_PURPOSE_H_BITS[idx];
@@ -519,6 +562,32 @@ mod tests {
         c5.ram.write(0x3c, 1 << 31);
         assert!(efuse_secure_boot_sha384_enabled(&c5, &EFUSE_SEC_LAYOUT_C5));
         assert!(!efuse_secure_boot_sha384_enabled(&e, &EFUSE_SEC_LAYOUT_4BIT), "no such field on S3");
+        // C61 layout: CNT [25:23] of RD_REPEAT_DATA0 (+0x30), SB_EN bit26 and
+        // AGGRESSIVE bit27 of RD_REPEAT_DATA1 (+0x34), KP0..5 packed [3:0]+4k
+        // in +0x34 (efuse_reg.h:275-282,319-360,368-382). The cloned 4BIT
+        // positions must not decode here.
+        let mut c61 = Efuse::new([0; 6]);
+        c61.ram.write(0x34, (1 << 24) | (1 << 18)); // C6-clone KP0/CNT positions
+        c61.ram.write(0x38, 1 << 20); // C6-clone SB_EN position
+        assert!(!efuse_flash_encryption_enabled(&c61, &EFUSE_SEC_LAYOUT_C61), "clone CNT [20:18]@+0x34 is not C61 CNT");
+        assert!(!efuse_secure_boot_enabled(&c61, &EFUSE_SEC_LAYOUT_C61), "clone SB bit20@+0x38 is not C61 SB");
+        assert_eq!(efuse_key_purpose(&c61, &EFUSE_SEC_LAYOUT_C61, 0), 0, "KP0 is [3:0] on C61, not [27:24]");
+        c61.ram.write(0x30, 1 << 23); // CNT=001 (odd -> enabled)
+        c61.ram.write(0x34, (1 << 26) | (1 << 27) | 4 | (9 << 20)); // SB_EN|AGGRESSIVE|KP0=4|KP5=9
+        assert_eq!(efuse_flash_crypt_cnt(&c61, &EFUSE_SEC_LAYOUT_C61), 1);
+        assert!(efuse_flash_encryption_enabled(&c61, &EFUSE_SEC_LAYOUT_C61));
+        assert!(efuse_secure_boot_enabled(&c61, &EFUSE_SEC_LAYOUT_C61));
+        assert!(efuse_secure_boot_aggressive_revoke_enabled(&c61, &EFUSE_SEC_LAYOUT_C61));
+        assert_eq!(efuse_key_purpose(&c61, &EFUSE_SEC_LAYOUT_C61, 0), 4);
+        assert_eq!(efuse_key_purpose(&c61, &EFUSE_SEC_LAYOUT_C61, 5), 9);
+        assert!(!efuse_secure_boot_sha384_enabled(&c61, &EFUSE_SEC_LAYOUT_C61), "no SHA384 field on C61");
+        // Aggressive on the pre-existing layouts (same helper, other words).
+        let mut s3 = Efuse::new([0; 6]);
+        s3.ram.write(0x38, 1 << 21);
+        assert!(efuse_secure_boot_aggressive_revoke_enabled(&s3, &EFUSE_SEC_LAYOUT_4BIT));
+        let mut c5b = Efuse::new([0; 6]);
+        c5b.ram.write(0x38, 1 << 26);
+        assert!(efuse_secure_boot_aggressive_revoke_enabled(&c5b, &EFUSE_SEC_LAYOUT_C5));
     }
 
     #[test]

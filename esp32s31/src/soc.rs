@@ -53,7 +53,14 @@ impl Soc for S31 {
     const ROM_ELF: &'static str = "esp32s31_rev0_rom.elf";
     const CPU_HZ: u64 = CPU_HZ;
     const CORES: usize = 2;
-    const IDLE_CHUNK: u64 = 64;
+    /// Idle rounds are bounded by `next_deadline` (systimer/board/timed) and core wake
+    /// timers in `idle_budget`; this cap additionally bounds how late a progress-based
+    /// wakeup (GDMA/I2C completion, no deadline entry) can be presented: the chunk ends
+    /// at the cap, so such an IRQ lands up to a cap late. 64 made every idle round pay a
+    /// full device tick; the largest cap that keeps guest-visible timing bit-identical
+    /// on the mosaico demo (esp_timer ms stamps) is measured in its evidence receipt.
+    /// (P4 lane independently measured 512 safe — same cap, both chips.)
+    const IDLE_CHUNK: u64 = 512;
     const ROM_BOOT_DEFAULT: bool = true;
     /// 12-byte (dst_start, dst_end, rom_src) entries, as reconstructed by `rom::image`.
     const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
@@ -162,9 +169,16 @@ pub struct SocBus {
     /// Pins the GPIO matrix routes from an LEDC channel (`routed_signal` + `ledc_output`), kept
     /// at every pad write so an LEDC write re-evaluates only these.
     ledc_pins: u64,
-    /// Pad input levels sampled at the last matrix-edge step (`Pads::input_word`
-    /// banks), None until the first step establishes the baseline.
+    /// Pad input levels sampled at the last matrix-edge step (routed pins only), None until
+    /// the first step establishes the baseline.
     sampled: Option<[u32; 2]>,
+    /// Pins the GPIO matrix routes somewhere (FUNC_IN_SEL_CFG with its select bit), per bank:
+    /// the only pins the per-tick edge sampler must resolve. Unrouted pins cannot reach a
+    /// PCNT/RMT input, so their sampled bits stay at the previous word and replay no edges.
+    in_mask: [u32; 2],
+    /// A FUNC_IN_SEL_CFG write since the mask was built; the next sample rebuilds it (and
+    /// rebaselines newly routed pins so routing replays no edge).
+    in_mask_dirty: bool,
     /// Pins the GPIO matrix routes from an MCPWM generator (`mcpwm_pins` beside `ledc_pins`).
     mcpwm_pins: u64,
     /// Device state may differ from what the last interrupt refresh saw: set at every dispatch
@@ -174,6 +188,13 @@ pub struct SocBus {
     /// What the machine last presented to each core (`Soc::irqs` after `refresh_irq`), until a
     /// core reset drops it.
     presented: Option<[Option<u32>; 2]>,
+    /// EX133 virtual-quanta deferral: armed by the machine across a multi-quantum run; a
+    /// non-plain access then stops the executor in front of the instruction instead of
+    /// executing at stale device time. `vq_violations` counts modelled accesses that still
+    /// executed while armed (a missed instruction class), reported once.
+    defer_mmio: bool,
+    mmio_deferred: bool,
+    vq_violations: u64,
 }
 
 /// Explicit board-level inputs needed to run an IDF v6.1 image from the mask ROM. None of
@@ -318,7 +339,12 @@ impl SocBus {
             pin_levels: !0,
             ledc_pins: 0,
             sampled: None,
+            in_mask: [0; 2],
+            in_mask_dirty: true,
             mcpwm_pins: 0,
+            defer_mmio: false,
+            mmio_deferred: false,
+            vq_violations: 0,
         }
     }
 
@@ -576,7 +602,21 @@ impl SocBus {
                     if self.inner.camera_dma_in(ch, &[], None, true) { self.irq_dirty = true; }
                 }
             }
-            let frame = if self.inner.periph.lcdcam.cam_active() { self.board.camera_frame().map(|(_, _, f)| f) } else { None };
+            let mut frame = if self.inner.periph.lcdcam.cam_active() { self.board.camera_frame().map(|(_, _, f)| f) } else { None };
+            // Sourced fallback (S3 precedent: a configured sensor with no host
+            // picture still delivers frames, esp_soc::camera HostFrameSource):
+            // an S31 board carries no SCCB sensor model and the v6.1 DVP guest
+            // does no SCCB init, so without this the capture can never complete
+            // a frame. Stage the deterministic synthetic frame sized to the
+            // guest's armed IN descriptor chain; a board sensor frame, when
+            // present, always wins above.
+            if frame.is_none() && self.inner.periph.lcdcam.cam_active() {
+                if let Some(ch) = self.inner.axi_dma.gdma.in_channel_for(0) {
+                    if let Some(capacity) = self.inner.camera_in_capacity(ch) {
+                        frame = Some(crate::lcdcam::LcdCam::synthetic_cam_frame(capacity));
+                    }
+                }
+            }
             let cam = &mut self.inner.periph.lcdcam;
             cam.set_cam_frame(frame);
             cam.frame_dropped = false;
@@ -764,12 +804,64 @@ impl SocBus {
         self.inner.unmodelled.insert(TSF_LATCH + 0x10, (us >> 32) as u32);
     }
 
-    /// The pads' sampled input levels (both banks); a bank that cannot be
-    /// sampled (contention/unresolved) keeps its previous word, so it yields
-    /// no edges this step.
-    fn sampled_words(&self) -> [u32; 2] {
+    /// The FUNC_IN_SEL_CFG range (bus.rs's matrix_in trigger): a write there may have
+    /// routed a pin, so the sample mask is rebuilt before the next sample.
+    fn note_matrix_write(&mut self, address: u32) {
+        if (crate::pads::GPIO_BASE + 0x2f4..crate::pads::GPIO_BASE + 0x2f4 + 4 * 256).contains(&(address & !3)) { self.in_mask_dirty = true; }
+    }
+
+    /// Rebuild the routed-pin mask from FUNC_IN_SEL_CFG (the `route_level` decode: select
+    /// bit 9, pin in bits 7:0, constants 0x80/0xc0 are not pins). Pins newly routed are
+    /// rebaselined to their current level in the previous sample, so connecting one does
+    /// not replay its pre-existing level as an edge; pins unrouted keep their last bit but
+    /// are no longer sampled or replayed.
+    fn rebuild_in_mask(&mut self) {
+        self.in_mask_dirty = false;
+        let mut mask = [0u32; 2];
+        for sig in 0..256u32 {
+            let Some(&cfg) = self.inner.unmodelled.get(&(crate::pads::GPIO_BASE + 0x2f4 + 4 * sig)) else { continue };
+            if cfg & (1 << 9) == 0 { continue; }
+            let pin = cfg & 0xff;
+            if pin < 62 { mask[(pin / 32) as usize] |= 1 << (pin % 32); }
+        }
+        let added = [mask[0] & !self.in_mask[0], mask[1] & !self.in_mask[1]];
+        self.in_mask = mask;
+        if added == [0; 2] { return; }
+        if let Some(prev) = &mut self.sampled {
+            for bank in 0..2 {
+                let mut m = added[bank];
+                while m != 0 {
+                    let bit = m.trailing_zeros(); m &= m - 1;
+                    if let Ok(v) = self.inner.pads.sample(bank * 32 + bit as usize) {
+                        prev[bank] = (prev[bank] & !(1 << bit)) | ((v as u32) << bit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The routed pads' sampled input levels (both banks); unrouted pins keep their
+    /// previous bits, and a bank whose routed pin cannot be sampled
+    /// (contention/unresolved) keeps its previous word, so it yields no edges this step.
+    fn sampled_words(&mut self) -> [u32; 2] {
+        if self.in_mask_dirty { self.rebuild_in_mask(); }
         let prev = self.sampled.unwrap_or([0; 2]);
-        std::array::from_fn(|bank| self.inner.pads.input_word(bank).unwrap_or(prev[bank]))
+        let mut out = prev;
+        for bank in 0..2 {
+            let mut word = prev[bank] & !self.in_mask[bank];
+            let mut m = self.in_mask[bank];
+            let mut ok = true;
+            while m != 0 {
+                let bit = m.trailing_zeros(); m &= m - 1;
+                match self.inner.pads.sample(bank * 32 + bit as usize) {
+                    Ok(true) => word |= 1 << bit,
+                    Ok(false) => {}
+                    Err(_) => { ok = false; break; }
+                }
+            }
+            if ok { out[bank] = word; }
+        }
+        out
     }
     /// Replay pad-input changes since the last tick into the PCNT matrix
     /// inputs, in pin order, each edge seeing the other pins as of its replay
@@ -778,11 +870,14 @@ impl SocBus {
         let now = self.sampled_words();
         let Some(prev) = self.sampled else { self.sampled = Some(now); return };
         let mut at = prev;
-        for pin in 0..62usize {
-            let (bank, bit) = (pin / 32, 1u32 << (pin % 32));
-            if prev[bank] & bit == now[bank] & bit { continue; }
-            at[bank] = (at[bank] & !bit) | (now[bank] & bit);
-            if self.inner.pcnt_edge(pin as u8, now[bank] & bit != 0, &at) { self.irq_dirty = true; }
+        for bank in 0..2 {
+            let mut m = self.in_mask[bank] & (prev[bank] ^ now[bank]);
+            while m != 0 {
+                let bit = m.trailing_zeros(); m &= m - 1;
+                let mask = 1u32 << bit;
+                at[bank] = (at[bank] & !mask) | (now[bank] & mask);
+                if self.inner.pcnt_edge((bank * 32 + bit as usize) as u8, now[bank] & mask != 0, &at) { self.irq_dirty = true; }
+            }
         }
         self.sampled = Some(now);
     }
@@ -898,6 +993,17 @@ impl SocBus {
         address >> 24 != 0x20 && (bus::S31Bus::is_ram_or_rom(address) || crate::cache::Cache::is_memory(address))
     }
 
+    /// EX133 backstop: a modelled access executing while deferral is armed saw stale device
+    /// time. The executor stops in front of every load/store class, so this fires only on a
+    /// missed class; counted and reported once.
+    #[inline]
+    fn vq_backstop(&mut self, addr: u32) {
+        if self.defer_mmio {
+            self.vq_violations += 1;
+            if self.vq_violations == 1 { eprintln!("[emu] EX133: undeferred device access at {addr:#x}, pc {:#x}", self.misc.cur_pc); }
+        }
+    }
+
     fn refresh_clic_inputs(&mut self) {
         let irq = self.inner.peripheral_irqs();
         // Threshold 0: `clic_std` CPUs apply `mintthresh` themselves (same as P4 rev ≥ 3).
@@ -958,8 +1064,11 @@ impl esp_soc::SocBus for SocBus {
             (dt.div_ceil(1_000_000_000).min(u128::from(u64::MAX)) as u64).max(1)
         });
         // The next LEDC duty step (a change's end interrupt, or a pin's level) or TIMG T0/T1 alarm
-        // (esp-rtos sleeps in `wfi` until it, with SYSTIMER idle).
-        let timed = if self.timed != 0 { self.timed_deadline() } else { None };
+        // (esp-rtos sleeps in `wfi` until it, with SYSTIMER idle). Unconditional: the timed bits
+        // follow stores, but a timer keeps counting (and its alarm keeps waking the guest) also
+        // when its enable store preceded the last renewal; an idle skip must stop at that alarm
+        // exactly, or the guest's timers read late by up to a chunk.
+        let timed = self.timed_deadline();
         let board = match (board, timed) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
         let Some(ticks) = self.inner.periph.systimer.ticks_until_irq(stalled) else { return board };
         if ticks == 0 { return Some(1); }
@@ -970,7 +1079,10 @@ impl esp_soc::SocBus for SocBus {
         };
         // Inverse of Systimer::advance_cpu: ticks ≈ cycles * source * 2 / (cpu_hz * 5)
         // => cycles ≈ ticks * cpu_hz * 5 / (source * 2), ceil.
-        let cycles = (u128::from(ticks) * u128::from(hz) * 5).div_ceil(u128::from(source) * 2);
+        let cycles = match ticks.checked_mul(hz * 5) {
+            Some(num) => u128::from(num.div_ceil(source * 2)),
+            None => (u128::from(ticks) * u128::from(hz) * 5).div_ceil(u128::from(source) * 2),
+        };
         let timer = cycles.min(u128::from(u64::MAX)).max(1) as u64;
         Some(board.map_or(timer, |b| b.min(timer)))
     }
@@ -978,6 +1090,11 @@ impl esp_soc::SocBus for SocBus {
     fn irq_dirty(&mut self) -> &mut bool {
         &mut self.irq_dirty
     }
+    // EX133 virtual quanta: the RISC-V executor stops in front of a non-plain access
+    // while armed (exec::defer_stop), so a core runs across quanta at exact device time.
+    fn can_defer(&self) -> bool { true }
+    fn set_defer(&mut self, on: bool) { self.defer_mmio = on; self.mmio_deferred = false; }
+    fn take_deferred(&mut self) -> bool { std::mem::take(&mut self.mmio_deferred) }
     fn set_net_tap(&mut self, tap: esp_soc::netcap::NetTap) -> Result<(), String> {
         self.inner.wifi_mac.link.set_tap(tap);
         Ok(())
@@ -1462,7 +1579,7 @@ impl Bus for SocBus {
         self.inner.fetch_ahead(pc)
     }
     fn read8(&mut self, a: u32) -> Result<u8, Fault> {
-        if !Self::plain_memory(a) { self.dev_dirty = true; }
+        if !Self::plain_memory(a) { self.dev_dirty = true; self.vq_backstop(a); }
         match self.inner.read8(a) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -1473,7 +1590,7 @@ impl Bus for SocBus {
         }
     }
     fn read16(&mut self, a: u32) -> Result<u16, Fault> {
-        if !Self::plain_memory(a) { self.dev_dirty = true; }
+        if !Self::plain_memory(a) { self.dev_dirty = true; self.vq_backstop(a); }
         match self.inner.read16(a) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -1484,7 +1601,7 @@ impl Bus for SocBus {
         }
     }
     fn read32(&mut self, a: u32) -> Result<u32, Fault> {
-        if !Self::plain_memory(a) { self.dev_dirty = true; }
+        if !Self::plain_memory(a) { self.dev_dirty = true; self.vq_backstop(a); }
         match self.inner.read32(a) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -1495,6 +1612,7 @@ impl Bus for SocBus {
         }
     }
     fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> {
+        if !Self::plain_memory(a) { self.vq_backstop(a); }
         match self.inner.write8(a, v) {
             Ok(()) if Self::plain_memory(a) => {
                 self.memory_written();
@@ -1503,6 +1621,7 @@ impl Bus for SocBus {
             Ok(()) => {
                 self.deliver_board_events(a);
                 self.note_timed_write(a);
+                self.note_matrix_write(a);
                 self.irq_dirty = true;
                 self.dev_dirty = true;
                 Ok(())
@@ -1515,6 +1634,7 @@ impl Bus for SocBus {
         }
     }
     fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> {
+        if !Self::plain_memory(a) { self.vq_backstop(a); }
         match self.inner.write16(a, v) {
             Ok(()) if Self::plain_memory(a) => {
                 self.memory_written();
@@ -1523,6 +1643,7 @@ impl Bus for SocBus {
             Ok(()) => {
                 self.deliver_board_events(a);
                 self.note_timed_write(a);
+                self.note_matrix_write(a);
                 self.irq_dirty = true;
                 self.dev_dirty = true;
                 Ok(())
@@ -1535,6 +1656,7 @@ impl Bus for SocBus {
         }
     }
     fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> {
+        if !Self::plain_memory(a) { self.vq_backstop(a); }
         match self.inner.write32(a, v) {
             Ok(()) if Self::plain_memory(a) => {
                 self.memory_written();
@@ -1543,6 +1665,7 @@ impl Bus for SocBus {
             Ok(()) => {
                 self.deliver_board_events(a);
                 self.note_timed_write(a);
+                self.note_matrix_write(a);
                 self.irq_dirty = true;
                 self.dev_dirty = true;
                 Ok(())
@@ -1598,6 +1721,8 @@ impl Bus for SocBus {
         // DIGI words queued by this tick (or an earlier START pass) move into SRAM in the
         // same round when a trigger-0 LP-GDMA IN channel runs (empty FIFO: one length test).
         if self.inner.adc.digi_fifo_len() != 0 { self.inner.adc_dma_step(); }
+        // DAC PDMA timer pops (and GDMA refills) run while TIMER_EN+TRANS are up.
+        if self.inner.dac.timer_running() { self.inner.dac_step(u64::from(cycles)); self.irq_dirty = true; }
         if self.inner.spi2.dma_tx_pending.is_some() || self.inner.spi3.dma_tx_pending.is_some() { self.deliver_spi(); }
         for n in 0..2 {
             if self.inner.i2s[n].poll_active() {
@@ -1619,9 +1744,10 @@ impl Bus for SocBus {
             if std::array::from_fn(|n| self.inner.mcpwm[n].irq()) != before { self.irq_dirty = true; }
             if self.mcpwm_pins != 0 { self.deliver_mcpwm_levels(); }
         }
-        // Emulated time for the board (TE), in nanoseconds.
-        let t = u128::from(cycles) * 1_000_000_000 + u128::from(self.board_ns_frac);
-        self.board_ns += (t / u128::from(hz)) as u64; self.board_ns_frac = (t % u128::from(hz)) as u64;
+        // Emulated time for the board (TE), in nanoseconds. `cycles` is a u32
+        // and the fraction is below `hz`, so the scaled total fits a u64.
+        let t = u64::from(cycles) * 1_000_000_000 + self.board_ns_frac;
+        self.board_ns += t / hz; self.board_ns_frac = t % hz;
         self.board.advance_to(self.board_ns);
         let edges = self.board.take_edges();
         if !edges.is_empty() {
@@ -1713,6 +1839,13 @@ impl Bus for SocBus {
     fn block_break(&self) -> bool {
         self.irq_dirty
     }
+    // EX133: every non-plain access defers while armed (the executor stops in front of it).
+    fn defer_armed(&self) -> bool { self.defer_mmio }
+    fn defer_access(&mut self, addr: u32) -> bool {
+        // internal RAM/ROM is plain by construction: most guest accesses land there
+        if self.defer_mmio && !bus::S31Bus::is_ram_or_rom(addr) && !Self::plain_memory(addr) { self.mmio_deferred = true; true } else { false }
+    }
+    fn deferred(&self) -> bool { self.mmio_deferred }
 }
 
 #[cfg(test)]
@@ -2517,5 +2650,26 @@ mod tests {
         bus.write32(TSF_LATCH, 1).unwrap();
         assert_eq!(bus.read32(TSF_LATCH + 0xc).unwrap(), 5_000_000_000u64 as u32);
         assert_eq!(bus.read32(TSF_LATCH + 0x10).unwrap(), 1, "the high word carries");
+    }
+
+    /// The per-tick sampler resolves only matrix-routed pins: an unrouted pin keeps its
+    /// previous bit, and a pin routed while high is rebaselined, not replayed as an edge.
+    #[test]
+    fn matrix_sampling_covers_only_routed_pins_and_rebaselines_new_routes() {
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        for pin in [43usize, 44] {
+            bus.inner.pads.write(crate::pads::IO_MUX_BASE + pin as u32 * 4, 0x1200).unwrap();
+            bus.inner.pads.set_input(pin, Some(true)).unwrap();
+        }
+        let _ = bus.sampled_words();
+        assert_eq!(bus.in_mask, [0; 2], "nothing routed yet: no pin is sampled");
+        let cfg = crate::pads::GPIO_BASE + 0x2f4;
+        bus.inner.unmodelled.insert(cfg, 43 | (1 << 9));
+        bus.note_matrix_write(cfg);
+        bus.sampled = Some([0; 2]);
+        let now = bus.sampled_words();
+        assert_eq!(bus.in_mask[1], 1 << 11, "pin 43 routed (bank 1 bit 11)");
+        assert_eq!(now[1], 1 << 11, "routed pin sampled high; unrouted pin 44 keeps its previous (low) bit");
+        assert_eq!(bus.sampled.unwrap()[1], 1 << 11, "newly routed pin rebaselined: no edge replay");
     }
 }

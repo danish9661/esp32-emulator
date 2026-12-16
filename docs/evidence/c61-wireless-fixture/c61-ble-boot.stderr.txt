@@ -1,0 +1,15 @@
+[emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
+[emu] ROM boot from reset vector 0x40000000
+[ble] t=0.227811s advertising service=181a name="ESP32C61_BLE" data=02010603031a180d0945535033324336315f424c45020a8003190002021c00
+[emu] --exit-on "C61BLE_DONE" matched on uart0 at t=0.238s
+
+[emu] stop: Halted — 38076476 insns in 0.4s wall = 90.8 Minsn/s; emulated 0.238s (38076476 cycles); 0 exceptions, 68 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int2          1  sources [54]
+  core0 int3         47  sources [19]
+  core0 int4         20  sources [52]
+
+[emu] blocks: 17233 built (2 cache flushes) core0, 0 (0) core1; jit: 0 compiled, 0 KB code
+core0: pc=0x4080e5ae nimble_port_get_dflt_eventq+0xc50e  mtvec=0x40800003 mcause=0x80000013 mepc=0x40807cc8 mstatus=0x00001889 insns=38076476
+

@@ -5,7 +5,7 @@ use crate::trng::{Trng, TRNG_BASE, RNG_CTRL};
 use crate::rtc_wdt::{RtcWdt, BASE as RTC_WDT_BASE};
 use crate::cache::Cache;
 use crate::pads::Pads;
-use crate::periph::{Peripherals, EMAC_CLOCK, ETM_CLOCK, LCDCAM_CLOCK, PARLIO_TX_CLOCK, SDMMC_CLOCK, SYSTIMER_CLOCK, TWAI0_CLOCK, TWAI1_CLOCK, USB_CLOCK, TIMG0_CLOCK, TIMG1_CLOCK};
+use crate::periph::{Peripherals, EMAC_CLOCK, ETM_CLOCK, LCDCAM_CLOCK, LCDCAM_CAM_CLOCK, PARLIO_TX_CLOCK, SDMMC_CLOCK, SYSTIMER_CLOCK, TWAI0_CLOCK, TWAI1_CLOCK, USB_CLOCK, TIMG0_CLOCK, TIMG1_CLOCK};
 use crate::clocks::Clocks;
 use crate::startup_clocks::StartupClocks;
 use crate::bus_monitor::BusMonitor;
@@ -240,7 +240,7 @@ pub struct S31Bus {
     /// AHB-GDMA (IRQ sources 36-40 IN, 41-45 OUT): the I2S controllers' DMA.
     pub ahb_dma: esp_periph::gdma::AhbDmaV2,
     /// LP-AHB-GDMA (IRQ sources 164-165 IN, 166-167 OUT): the SARADC DIGI FIFO's
-    /// drain (IN trigger 0) and the DAC PDMA path (OUT trigger 1, not yet pumped).
+    /// drain (IN trigger 0) and the DAC PDMA refill (OUT trigger 1).
     pub lp_dma: esp_periph::gdma::AhbDmaV2,
     /// I2S0 and I2S1 (IRQ sources 6 and 7).
     pub i2s: [esp_periph::I2s; 2],
@@ -249,7 +249,7 @@ pub struct S31Bus {
     /// DIGI SARADC at DR_REG_ADC_BASE (LP_ADC source 144); host pin voltages enter
     /// through `adc.analog` (the shared AnalogInputs seam).
     pub adc: crate::analog_sensors::SarAdcS31,
-    /// LP DAC at DR_REG_LP_DAC_BASE (LP_DAC source 145), register-latch model.
+    /// LP DAC at DR_REG_LP_DAC_BASE (LP_DAC source 145), register-latch + PDMA streaming model.
     pub dac: crate::analog_sensors::DacS31,
     /// Touch sense: TOUCH_AON control + TOUCH_SENS results (LP_TOUCH source 149).
     pub touch: crate::analog_sensors::TouchS31,
@@ -547,6 +547,77 @@ impl S31Bus {
         self.lp_dma.gdma.inp[ch] = channel;
     }
 
+    /// Top the DAC PDMA FIFO up from the LP-AHB-GDMA OUT channel bound to
+    /// DAC0 trigger 1 (SOC_GDMA_TRIG_PERIPH_DAC0 = 1, esp_hal_dma esp32s31
+    /// gdma_channel.h:35, LP bus :66; generic/dac_dma.c:114 connects
+    /// GDMA_TRIG_PERIPH_DAC,0): walk descriptors (bounded by the shared
+    /// DescriptorWalk, as `lcd_dma_top`) taking at most the DAC FIFO's
+    /// byte capacity, closing finished descriptors with OUT_DONE (bit 0),
+    /// OUT_EOF (bit 1, SUC_EOF) and OUT_TOTAL_EOF (bit 3) at a null link,
+    /// with AUTO_WRBACK owner hand-back (conf0 bit 2). Unconsumed bytes
+    /// stay queued behind `buf_pos` for the next service; a cyclic chain
+    /// wraps through its links. If the FIFO cannot take a staged byte
+    /// the walk stops before it (capacity is precomputed, so staged
+    /// bytes always fit). No channel on trigger 1 or a full FIFO: no-op.
+    /// Runs from the LP-DMA/DAC write paths (the driver starts GDMA
+    /// before enabling the DAC timer, dac_dma.c:180-188) and the SoC tick.
+    pub(crate) fn dac_dma_step(&mut self) {
+        const TRIGGER: u32 = 1; // SOC_GDMA_TRIG_PERIPH_DAC0 (gdma_channel.h:35)
+        let mut need = self.dac.byte_capacity();
+        if need == 0 { return; }
+        let Some(ch) = self.lp_dma.gdma.out_channel_for(TRIGGER) else { return };
+        let mut staged: Vec<u8> = Vec::new();
+        {
+            let mut mem = Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache };
+            let mut walk = esp_periph::gdma::DescriptorWalk::new(esp_periph::gdma::GDMA_DESCRIPTOR_STEP_BUDGET);
+            let gdma = &mut self.lp_dma.gdma;
+            while need != 0 {
+                let c = gdma.out[ch];
+                if !c.running || c.desc == 0 { break; }
+                let read = walk.read_with(c.desc, |a| { let mut b = [0u8; 4]; esp_periph::sdmmc::SdmmcMemory::read(&mut mem, a, &mut b).map(|_| u32::from_le_bytes(b)) });
+                let (dw0, d) = match read {
+                    Ok(read) => read,
+                    Err(esp_periph::gdma::DmaDescriptorFault::StepBudgetExceeded { .. }) => break,
+                    Err(_) => { let c = &mut gdma.out[ch]; c.running = false; c.int_raw |= 1 << 2; break; }   // OUT_DSCR_ERR
+                };
+                let remaining = d.length.saturating_sub(c.buf_pos) as usize;
+                if remaining == 0 {
+                    if c.conf0 & (1 << 2) != 0 { let _ = esp_periph::sdmmc::SdmmcMemory::write(&mut mem, c.desc, &(dw0 & !(1 << 31)).to_le_bytes()); }   // AUTO_WRBACK: owner -> CPU
+                    let c = &mut gdma.out[ch];
+                    c.int_raw |= 1 << 0;                                                    // OUT_DONE
+                    if dw0 & (1 << 30) != 0 { c.int_raw |= 1 << 1; c.eof_desc = c.desc; }   // OUT_EOF (SUC_EOF)
+                    if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; break; }   // OUT_TOTAL_EOF
+                    c.desc = d.next; c.buf_pos = 0;
+                    continue;
+                }
+                let take = remaining.min(need);
+                let start = staged.len();
+                staged.resize(start + take, 0);
+                if esp_periph::sdmmc::SdmmcMemory::read(&mut mem, d.buf.wrapping_add(c.buf_pos), &mut staged[start..]).is_err() {
+                    staged.truncate(start);
+                    let c = &mut gdma.out[ch]; c.running = false; c.int_raw |= 1 << 2; break;   // OUT_DSCR_ERR
+                }
+                gdma.out[ch].buf_pos += take as u32;
+                need -= take;
+            }
+        }
+        // Capacity was precomputed from the FIFO, so every staged byte is
+        // consumed (pairing into u16 samples inside the DAC model).
+        let _ = self.dac.push_bytes(&staged);
+    }
+
+    /// One DAC PDMA service round: refill the FIFO from GDMA, run the
+    /// PDMA timer pops for `cycles`, refill the slots the pops freed,
+    /// and sync the SARADC loopback feed. Called from the SoC tick while
+    /// the PDMA timer runs; the write paths call `dac_dma_step` alone.
+    pub(crate) fn dac_step(&mut self, cycles: u64) {
+        self.dac_dma_step();
+        self.dac.tick(cycles);
+        self.dac_dma_step();
+        let feed = self.dac.adc_feed_volts();
+        self.adc.set_dac_feed(feed);
+    }
+
     /// Top the LCD_CAM FIFO up from the AXI-GDMA OUT channel bound to the LCD
     /// trigger (SOC_GDMA_TRIG_PERIPH_LCD0 = 0, bus AXI; esp_hal_dma esp32s31
     /// gdma_channel.h:26,58, IDF v6.1 fff9895c), mirroring the S3 trigger-5
@@ -612,6 +683,31 @@ impl S31Bus {
     /// through the shared `GdmaInCh::receive` scatter, as the S3
     /// `camera_dma_in` does on its trigger 5. True when an interrupt may have
     /// changed (a descriptor closed, SUC_EOF, or a fault raised DSCR_ERR).
+    /// Total byte capacity of the AXI-GDMA IN descriptor chain currently
+    /// armed on channel `ch` (head descriptor's already-filled prefix
+    /// excluded), walked with the shared budget-bounded reader. `None` when
+    /// no channel runs or the chain is unreadable/empty — the synthetic
+    /// source's frame length sources from here (the guest driver's
+    /// `fb_size_in_bytes` is exactly this sum for its desc-configured chain,
+    /// esp_cam_ctlr_dvp_gdma.c `esp_cam_ctlr_dvp_config_dma_desc`).
+    pub(crate) fn camera_in_capacity(&mut self, ch: usize) -> Option<usize> {
+        let channel = self.axi_dma.gdma.inp[ch];
+        if !channel.running || channel.desc == 0 { return None; }
+        let mut mem = DmaBus(Dma2dMem { mem: UsbDma { sram: &mut self.sram, lp: &mut self.lp, ver: &mut self.code_ver }, cache: &mut self.cache });
+        let mut walk = esp_periph::gdma::DescriptorWalk::new(esp_periph::gdma::GDMA_DESCRIPTOR_STEP_BUDGET);
+        let mut total = 0usize;
+        let mut addr = channel.desc;
+        let mut first = true;
+        while addr != 0 {
+            let (_, d) = walk.read(&mut mem, addr).ok()?;
+            if d.size == 0 { return None; }
+            total += (d.size - if first { channel.buf_pos.min(d.size) } else { 0 }) as usize;
+            first = false;
+            addr = d.next;
+        }
+        (total > 0).then_some(total)
+    }
+
     pub(crate) fn camera_dma_in(&mut self, ch: usize, bytes: &[u8], eof: Option<u32>, finish: bool) -> bool {
         let mut channel = self.axi_dma.gdma.inp[ch];
         let mut changed = false;
@@ -1479,6 +1575,10 @@ impl S31Bus {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             return Ok(self.periph.lcdcam.clock_read());
         }
+        if address & !3 == LCDCAM_CAM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            return Ok(self.periph.lcdcam.cam_clock_read());
+        }
         if address >> 12 == 0x20396 {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, false, false, Fault::Misaligned); }
             if !self.periph.lcdcam.clock_on() { return self.fault(address, bytes, false, false, Fault::Prohibited); }
@@ -1716,6 +1816,9 @@ impl S31Bus {
             // oneshot (ADC write), ETM-sample and paced conversions agree.
             let feed = self.dac.adc_feed_volts();
             self.adc.set_dac_feed(feed);
+            // A PDMA_CFG/TIMER write can be the driver's timer-enable step
+            // after gdma_start (dac_dma.c:180-188): fill the FIFO now.
+            self.dac_dma_step();
             return Ok(());
         }
         if let Some(off) = offset(address, crate::analog_sensors::TOUCH_AON_BASE, bytes, 0x100) {
@@ -1788,6 +1891,8 @@ impl S31Bus {
             esp_periph::Device::write(&mut self.lp_dma, off as u32, value);
             // Arming the ADC's IN channel can be the last step before queued DIGI words move.
             if self.adc.digi_fifo_len() != 0 { self.adc_dma_step(); }
+            // Arming the DAC's OUT channel (gdma_start) fills its FIFO first.
+            self.dac_dma_step();
             return Ok(());
         }
         if address & !3 == SDMMC_CLOCK {
@@ -1884,6 +1989,10 @@ impl S31Bus {
         if address & !3 == LCDCAM_CLOCK {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             self.periph.lcdcam.clock_write(value); return Ok(());
+        }
+        if address & !3 == LCDCAM_CAM_CLOCK {
+            if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            self.periph.lcdcam.cam_clock_write(value); return Ok(());
         }
         if address >> 12 == 0x20396 {
             if bytes != 4 || address & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }

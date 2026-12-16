@@ -270,6 +270,28 @@ fn lp_core_is_held_after_chip_reboot_until_retriggered() {
 }
 
 #[test]
+fn lp_core_boots_via_lp_rom_app_boot_addr_as_guest_programs_it() {
+    // The real guest path (ulp_lp_core_run, IDF v5.5.4 lp_core.c:73-89): the P4 has
+    // an LP ROM (ESP_ROM_HAS_LP_ROM 1, esp_rom_caps.h:22) and the fixture leaves
+    // skip_lp_rom_boot unset, so HP writes boot addr = SOC_LP_ROM_LOW (soc.h:178,
+    // LP_SYSTEM+0x18, lp_system_reg.h:199) and the app boot addr = reset vector
+    // (LP_SYSTEM+0x28, lp_system_reg.h:261) for the LP-ROM bootloader to jump to
+    // (lp_core_ll.h:134-142). The engine's LP ROM is unloaded (the rev300 ROM ELF
+    // carries no LP-ROM segment), so the pump must trampoline boot-in-ROM to the
+    // app address instead of executing zeros there. The other tests never write
+    // the boot regs, which is how this gap hid.
+    let mut m = machine_with_hp_spin(1024);
+    let prog = counter_program(CNT);
+    m.bus.load_bytes(LP_RESET_VECTOR, &to_bytes(&prog)).unwrap();
+    m.bus.write32(0x5011_0018, 0x5010_0000).unwrap(); // LP_CPU_BOOT_ADDR = SOC_LP_ROM_LOW
+    m.bus.write32(0x5011_0028, LP_RESET_VECTOR).unwrap(); // BOOT_ADDR_HP_LP = app entry
+    start_lp(&mut m.bus);
+    run_hp(&mut m, 200_000);
+    let n = lp_word(&m.bus, CNT);
+    assert!(n > 100, "LP app never ran via the LP-ROM trampoline: count {n}");
+}
+
+#[test]
 fn pmu_comm_registers_latched_and_cleared_per_side() {
     // Register-level truth table for the two comm pulses, without the pump.
     let mut b = SocBus::new(1024, [0; 6], (1, 0));

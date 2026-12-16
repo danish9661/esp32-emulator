@@ -30,11 +30,12 @@
 //     sdkconfig.defaults, boards: coreboard1 16 MiB die) so the
 //     buffer address lands in the 0x50000000 PSRAM window and
 //     esp_ptr_external_ram(buf)==1.
-// Everything else (callbacks, bk_buffer_dis=1, enable/start/receive
-// 200 ms) is the s31-camcap guest unchanged. No SCCB sensor / DVP
-// source exists in the engine CLI (fixtures#3 evidence), so the
-// receive may time out after a successful start; that timeout, or
-// any next GDMA fault, is precisely filed in the lane evidence.
+// Everything else (callbacks, bk_buffer_dis=1, enable/start) is the
+// s31-camcap guest unchanged, except completion: esp_cam_ctlr_receive()
+// is unsupported on the DVP driver (no base.receive installed), so this
+// guest waits on on_trans_finished (GDMA EOF) instead — see s_frame_done.
+// The engine supplies a synthetic DVP source at the armed descriptor
+// capacity when the board has no sensor model (agent/s31-dvp-source).
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,6 +43,7 @@
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/gpio.h"
 #include "esp_attr.h"
 #include "esp_cam_ctlr.h"
@@ -59,6 +61,15 @@ static volatile uint32_t *const LCDCAM = (volatile uint32_t *)0x20396000u;
 
 static esp_cam_ctlr_trans_t s_user_trans;
 static volatile int s_new_trans_count;
+/* Frame-completion latch: the DVP driver installs no base.receive
+ * (esp_cam_ctlr_dvp_cam.c base ops), so esp_cam_ctlr_receive() returns
+ * ESP_ERR_NOT_SUPPORTED by design; the sourced completion path is
+ * on_trans_finished, fired from the GDMA on_recv_eof ISR after
+ * esp_cam_ctlr_dvp_start_trans re-arms the next buffer. */
+static SemaphoreHandle_t s_frame_done;
+static volatile int s_finished_count;
+static volatile uint32_t s_last_recv_size;
+static volatile uint32_t s_frame_cksum;
 
 static bool IRAM_ATTR on_get_new_trans(esp_cam_ctlr_handle_t handle, esp_cam_ctlr_trans_t *trans, void *user_data)
 {
@@ -73,9 +84,23 @@ static bool IRAM_ATTR on_get_new_trans(esp_cam_ctlr_handle_t handle, esp_cam_ctl
 static bool IRAM_ATTR on_trans_finished(esp_cam_ctlr_handle_t handle, esp_cam_ctlr_trans_t *trans, void *user_data)
 {
     (void)handle;
-    (void)trans;
     (void)user_data;
-    return false;
+    /* FNV-1a over the completed frame (ISR context; buffer is stable here
+     * because the engine scatters the next frame only on a later tick). */
+    uint32_t h = 2166136261u;
+    const uint8_t *p = trans->buffer;
+    for (uint32_t i = 0; i < trans->received_size; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    s_frame_cksum = h;
+    s_last_recv_size = trans->received_size;
+    s_finished_count++;
+    BaseType_t hpw = pdFALSE;
+    if (s_frame_done) {
+        xSemaphoreGiveFromISR(s_frame_done, &hpw);
+    }
+    return hpw == pdTRUE;
 }
 
 void app_main(void)
@@ -139,6 +164,7 @@ void app_main(void)
     memset(&s_user_trans, 0, sizeof(s_user_trans));
     s_user_trans.buffer = buf;
     s_user_trans.buflen = (size_t)CAM_W * CAM_H * 2;
+    s_frame_done = xSemaphoreCreateBinary();
 
     esp_cam_ctlr_evt_cbs_t cbs = {
         .on_get_new_trans = on_get_new_trans,
@@ -158,13 +184,17 @@ void app_main(void)
     fflush(stdout);
 
     if (err == ESP_OK) {
-        esp_cam_ctlr_trans_t trans;
-        memset(&trans, 0, sizeof(trans));
-        trans.buffer = buf;
-        trans.buflen = (size_t)CAM_W * CAM_H * 2;
-        esp_err_t rerr = esp_cam_ctlr_receive(handle, &trans, 200);
-        printf("CAM_RECV err=0x%" PRIx32 " recv_size=%u new_trans=%d\n",
-               (uint32_t)rerr, (unsigned)trans.received_size, s_new_trans_count);
+        /* No esp_cam_ctlr_receive poll: DVP has no base.receive (see the
+         * s_frame_done declaration). Wait for the GDMA-EOF completion
+         * callback instead; 5 s covers the engine's 10 fps frame cadence
+         * plus boot jitter, and a timeout prints CAM_FRAME_TIMEOUT. */
+        BaseType_t got = xSemaphoreTake(s_frame_done, pdMS_TO_TICKS(5000));
+        if (got == pdTRUE) {
+            printf("CAM_FRAME count=%d recv_size=%u cksum=%08" PRIx32 " new_trans=%d\n",
+                   s_finished_count, (unsigned)s_last_recv_size, s_frame_cksum, s_new_trans_count);
+        } else {
+            printf("CAM_FRAME_TIMEOUT count=%d new_trans=%d\n", s_finished_count, s_new_trans_count);
+        }
         fflush(stdout);
         esp_err_t serr = esp_cam_ctlr_stop(handle);
         printf("CAM_STOP err=0x%" PRIx32 "\n", (uint32_t)serr);

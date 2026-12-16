@@ -166,7 +166,7 @@ impl Pads {
         let mux = self.iomux[pin];
         Some((self.out & (1u64 << pin) != 0, self.enable & (1u64 << pin) != 0, mux & (1 << 8) != 0, mux & (1 << 7) != 0))
     }
-    fn sample(&self, pin: usize) -> Result<bool, Fault> {
+    pub(crate) fn sample(&self, pin: usize) -> Result<bool, Fault> {
         let e = self.electrical(pin);
         if !e.input { return Ok(false); }
         let output = match e.drive { Drive::High => Some(true), Drive::Low => Some(false), Drive::HighZ => None,

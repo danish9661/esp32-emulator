@@ -291,6 +291,10 @@ impl LpAon {
     /// LP_SYSTEM_LP_CORE_BOOT_ADDR (+0x18, lp_system_reg.h:196-199; `lp_core_ll_set_boot_address`,
     /// hal/esp32p4/include/hal/lp_core_ll.h): where the LP core starts when woken.
     pub fn lp_boot_addr(&self) -> u32 { self.ram[0].read(0x18) }
+    /// LP_SYSTEM_BOOT_ADDR_HP_LP_REG (+0x28, lp_system_reg.h:258-261;
+    /// `lp_core_ll_set_app_boot_address`, hal/esp32p4/include/hal/lp_core_ll.h:139-142):
+    /// where the LP-ROM bootloader jumps after its initialization.
+    pub fn lp_app_boot_addr(&self) -> u32 { self.ram[0].read(0x28) }
     /// LP_TIMER_LP_INT_ST (+0x3c): LP-side raw bits enabled in LP_INT_ENA (+0x40).
     pub fn lp_timer_st(&self) -> u32 { self.lp_timer_lp_raw & self.ram[2].read(0x40) }
 }
@@ -1885,8 +1889,9 @@ impl Peripherals {
         changed
     }
 
-    /// Advance every clocked device by `cycles` CPU cycles.
-    pub fn tick(&mut self, cycles: u64) { Dispatch::tick(self, cycles); }
+    /// Advance every clocked device by `cycles` CPU cycles; true if any device's
+    /// interrupt sources changed while ticking (`Dispatch::tick`).
+    pub fn tick(&mut self, cycles: u64) -> bool { Dispatch::tick(self, cycles) }
     /// CPU cycles until the earliest device deadline, `u32::MAX` when nothing is armed.
     pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
     pub fn source_status(&self) -> [u32; 4] { Dispatch::source_status(self) }

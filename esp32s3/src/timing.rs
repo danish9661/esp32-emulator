@@ -139,7 +139,7 @@ impl CostModel for Esp32S3SramCostModel {
         }
         match facts.outcome.kind {
             StepKind::Retired => {}
-            StepKind::Idle => return Err("Idle: cost not adopted (unexplained tier)".into()),
+            StepKind::Idle | StepKind::Deferred => return Err("Idle: cost not adopted (unexplained tier)".into()),
             StepKind::TrapBefore(trap) | StepKind::TrapDuring(trap) => {
                 return Err(format!(
                     "Trap::{trap:?}: cost not adopted (unexplained tier)"

@@ -82,6 +82,12 @@ impl Calibration {
         if cpu_hz == 0 { return; }
         if self.phase_hz != 0 && self.phase_hz != cpu_hz { self.cpu_fraction = self.cpu_fraction * u128::from(cpu_hz) / u128::from(self.phase_hz); }
         self.phase_hz = cpu_hz;
+        // Exact u64 fast path (the per-tick case); u128 below when it does not fit.
+        if let Some(total) = u64::try_from(self.cpu_fraction).ok().and_then(|f| cycles.checked_mul(XTAL_HZ).and_then(|t| t.checked_add(f))) {
+            let ticks = total / cpu_hz; self.cpu_fraction = u128::from(total % cpu_hz);
+            self.advance_xtal(ticks, source_hz, group_clock);
+            return;
+        }
         let total = self.cpu_fraction + u128::from(cycles) * u128::from(XTAL_HZ);
         let ticks = total / u128::from(cpu_hz); self.cpu_fraction = total % u128::from(cpu_hz);
         self.advance_xtal(ticks.min(u128::from(u64::MAX)) as u64, source_hz, group_clock);

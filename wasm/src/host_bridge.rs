@@ -1097,7 +1097,7 @@ pub fn board(inner: Board, state: &Shared) -> Board { Box::new(BridgeBoard::new(
 /// trait has no slave-host methods, and adding them there is outside this bridge
 /// file's flagged scope; the classic machine is borrowed directly instead (the
 /// C3/C6/C5 I2C-slave mounts are the named gap: they need either trait methods or
-/// per-chip borrows here; the C6/C5 SLC mounts below are per-chip borrows of this
+/// per-chip borrows here; the C6/C5/C61 SLC mounts below are per-chip borrows of this
 /// shape). The S3 GP-SPI HD lane seam has its own per-chip borrow (`esp32s3_bus`).
 fn esp32_bus(e: &mut Emu) -> Option<&mut esp32::bus::SocBus> {
     use super::machine::MachineKind;
@@ -1124,6 +1124,19 @@ fn esp32c5_bus(e: &mut Emu) -> Option<&mut esp32c5::bus::SocBus> {
     use super::machine::MachineKind;
     match &mut e.m {
         MachineKind::C5(m) => Some(&mut m.bus),
+        _ => None,
+    }
+}
+
+/// ESP32-C61 bus for the SLC bridge seam, the C61 sibling of `esp32c5_bus`: the
+/// C61 mounts the same shared-core SDIO slave at the same HINF/SLC/HOST bases
+/// (0x60016000/0x60017000/0x60018000 — IDF v5.5.4 soc/esp32c61/register/soc/
+/// reg_base.h:25-27, HOST named `DR_REG_HOST_BASE` there), with the identical
+/// `slc_host_push`/`slc_host_peek_len`/`slc_take_host_packet` bus forwards.
+fn esp32c61_bus(e: &mut Emu) -> Option<&mut esp32c61::bus::SocBus> {
+    use super::machine::MachineKind;
+    match &mut e.m {
+        MachineKind::C61(m) => Some(&mut m.bus),
         _ => None,
     }
 }
@@ -1683,7 +1696,7 @@ pub unsafe extern "C" fn esp32sim_bridge_spi_slave_transfer_hd_lanes(
     n as i32
 }
 
-/// SLC host push (classic ESP32, ESP32-C6, ESP32-C5): queue one host->guest packet
+/// SLC host push (classic ESP32, ESP32-C6, ESP32-C5, ESP32-C61): queue one host->guest packet
 /// (`ptr[0..len]`, 1..=16384 bytes, the ClassicSlc/shared-core frame cap) for the
 /// slave's receive (TX) DMA links, then run the SLC step so owned descriptors fill
 /// now. 0 on success, 1 when the queue is full, the packet is out of range, or the
@@ -1703,13 +1716,14 @@ pub unsafe extern "C" fn esp32sim_bridge_slc_host_push(e: *mut Emu, ptr: *const 
     let emu = unsafe { &mut *e };
     if let Some(b) = esp32c6_bus(emu) { return u32::from(!b.slc_host_push(data)); }
     if let Some(b) = esp32c5_bus(emu) { return u32::from(!b.slc_host_push(data)); }
+    if let Some(b) = esp32c61_bus(emu) { return u32::from(!b.slc_host_push(data)); }
     let Some(b) = esp32_bus(emu) else { return 1 };
     if !b.periph.slc.slave_host_push(data) { return 1; }
     b.slc_step();
     0
 }
 
-/// SLC host take (classic ESP32, ESP32-C6, ESP32-C5): drain guest->host packets
+/// SLC host take (classic ESP32, ESP32-C6, ESP32-C5, ESP32-C61): drain guest->host packets
 /// completed by the slave's send (RX) DMA links. Wire format per frame:
 /// `[len u32le][payload]`, a frame is only consumed whole (the
 /// `esp32sim_bridge_rmt_take` pattern), so a too-small buffer defers it. Returns
@@ -1738,6 +1752,17 @@ pub unsafe extern "C" fn esp32sim_bridge_slc_take(e: *mut Emu, ptr: *mut u8, cap
         return n as u32;
     }
     if let Some(b) = esp32c5_bus(emu) {
+        let mut n = 0usize;
+        while let Some(len) = b.slc_host_peek_len() {
+            if n + 4 + len > out.len() { break; }
+            let packet = b.slc_take_host_packet().unwrap_or_default();
+            out[n..n + 4].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+            out[n + 4..n + 4 + packet.len()].copy_from_slice(&packet);
+            n += 4 + packet.len();
+        }
+        return n as u32;
+    }
+    if let Some(b) = esp32c61_bus(emu) {
         let mut n = 0usize;
         while let Some(len) = b.slc_host_peek_len() {
             if n + 4 + len > out.len() { break; }
@@ -4578,16 +4603,16 @@ mod tests {
         assert_eq!(miso[2..], [0xaau8; 2], "refusals never touched the MISO tail");
     }
 
-    /// SLC bridge dispatch arms: classic/C6/C5 share the packet-queue call shape and
+    /// SLC bridge dispatch arms: classic/C6/C5/C61 share the packet-queue call shape and
     /// rc parity (0 queued, 1 refused: empty/over-cap/full); the S3 stays refused (no
-    /// sourced SLC map). On C6/C5 a guest send packet completed through the SLC
+    /// sourced SLC map). On C6/C5/C61 a guest send packet completed through the SLC
     /// registers also drains framed (`[len u32le][payload]`) by the take export.
     #[test]
     fn slc_bridge_queue_rc_parity_classic_c6_c5_and_s3_refused() {
         use crate::machine::MachineKind;
         use emu_core::Bus as _;
         let mut out = [0u8; 64];
-        for board in [b"esp32".as_slice(), b"esp32c6".as_slice(), b"esp32c5".as_slice()] {
+        for board in [b"esp32".as_slice(), b"esp32c6".as_slice(), b"esp32c5".as_slice(), b"esp32c61".as_slice()] {
             // SAFETY: board literal readable; ptr exclusively owned until delete.
             let p = unsafe { crate::esp32sim_new_bridge(board.as_ptr(), board.len(), 4, 0) };
             assert!(!p.is_null(), "bridge factory for {board:?}");
@@ -4604,7 +4629,7 @@ mod tests {
                 assert_eq!(esp32sim_bridge_slc_take(p, std::ptr::null_mut(), 64), 0, "null out refused");
             }
             if board != b"esp32".as_slice() {
-                // C6/C5 guest send: one owned EOF descriptor on the rx link, started
+                // C6/C5/C61 guest send: one owned EOF descriptor on the rx link, started
                 // through the SLC registers (0x60017000 + LINK_ADDR/LINK), completes
                 // the packet the take export then drains framed.
                 // SAFETY: p live and exclusively borrowed for this scope.
@@ -4623,7 +4648,13 @@ mod tests {
                         m.bus.write32(0x6001_7040, AT).unwrap();
                         m.bus.write32(0x6001_703c, 1 << 29).unwrap();
                     }
-                    _ => panic!("C6/C5 bridge machine"),
+                    MachineKind::C61(m) => {
+                        for (o, v) in [(0, 8 | 5 << 14 | 1 << 30 | 1 << 31), (4, AT + 0x100), (8, 0)] { m.bus.write32(AT + o, v).unwrap(); }
+                        for (i, b) in b"hello".iter().enumerate() { m.bus.write8(AT + 0x100 + i as u32, *b).unwrap(); }
+                        m.bus.write32(0x6001_7040, AT).unwrap(); // SLC RX_LINK_ADDR
+                        m.bus.write32(0x6001_703c, 1 << 29).unwrap(); // RX_LINK START
+                    }
+                    _ => panic!("C6/C5/C61 bridge machine"),
                 }
                 // SAFETY: p live; out writable for its length.
                 let n = unsafe { esp32sim_bridge_slc_take(p, out.as_mut_ptr(), out.len() as u32) };

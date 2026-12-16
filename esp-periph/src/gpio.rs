@@ -34,27 +34,36 @@ pub struct GpioLayout {
     pub pin0: u32,
     /// `GPIO_SIGn_IN_SEL` bit: 7 on the canonical map and on H21, 8 on the C5.
     pub input_select: u32,
+    /// GPIO_EXT ETM bindings sit on the C5-family map (EVENT_CHn at GPIO +0xf18 with
+    /// 6-bit pin sel, TASK_Pn at GPIO +0xf58, five pins per word in 6-bit fields:
+    /// sel [2:0] at 6*k, enable at 6*k+5 — IDF v5.5.4 esp32c61 gpio_ext_reg.h:57/209,
+    /// hal/esp32c61/include/hal/gpio_etm_ll.h `gpio_ll_etm_gpio_set_task_channel`)
+    /// instead of the canonical C6 map (EVENT +0xf60 with 5-bit sel;
+    /// TASK +0xfa0, byte per pin). Set only for the C61 here; the canonical decode
+    /// stays the behaviour of every other layout (the C5 header shares the map —
+    /// flipping it is that chip lane's call, not this one's).
+    pub etm_ext: bool,
 }
 impl GpioLayout {
-    pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74, input_select: 0x80 };
-    pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
+    pub const C6: Self = Self { enable: 0x20, input: 0x3c, status: 0x44, procpu_int: 0x5c, pin0: 0x74, input_select: 0x80, etm_ext: false };
+    pub const C5: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100, etm_ext: false };
     /// ESP32-C61 (IDF v5.5.4): the same numeric map as the C5, independently sourced —
     /// ENABLE +0x34 (gpio_reg.h:101), IN +0x64 (:173), STATUS +0x74 (:197), PROCPU_INT
     /// +0xa4 (:269), PIN0 +0xd4 (:341). SIGn_IN_SEL is bit 8 (gpio_reg.h:2094), as on C5.
-    pub const C61: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
+    pub const C61: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100, etm_ext: true };
     /// ESP32-H21 (IDF v5.5.4): the C5 register offsets (ENABLE +0x34, IN +0x64, STATUS
     /// +0x74, PROCPU_INT +0xa4, PIN0 +0xd4, FUNC0_IN_SEL_CFG +0x2d4, FUNC0_OUT_SEL_CFG
     /// +0xad4 — soc/esp32h21/register/soc/gpio_reg.h:65,101,113,149,185,1715,4172) but
     /// `GPIO_SIGn_IN_SEL` is bit 7 (:1734), not the C5's bit 8, so `translate` (which keys
     /// on the fields, not on identity with `C5`) folds H21 exactly like C5.
-    pub const H21: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x80 };
+    pub const H21: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x80, etm_ext: false };
     /// ESP32-H4 (IDF v5.5.4 soc/esp32h4/register/soc/gpio_reg.h): the C5 map verbatim —
     /// ENABLE +0x34 (:137), IN +0x64 (:235), STATUS +0x74 (:266), PROCPU_INT +0xa4 (:380),
     /// PIN0 +0xd4 (:496), FUNC0_IN_SEL_CFG +0x2d4 (:3656) through FUNC116 +0x4a4 (:6971),
     /// STRAP +0x0 (:17) — with the OUT table extended by the pin count: FUNC0_OUT_SEL_CFG
     /// +0xad4 through FUNC39 +0xb70 (:10013) for its 40 pins (`translate` derives the OUT
     /// range end from `pins`, identical for the C5's 29).
-    pub const H4: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100 };
+    pub const H4: Self = Self { enable: 0x34, input: 0x64, status: 0x74, procpu_int: 0xa4, pin0: 0xd4, input_select: 0x100, etm_ext: false };
 }
 
 pub struct Gpio {
@@ -76,13 +85,16 @@ pub struct Gpio {
     pub input_select: u32,
     /// Register-map variant (see `GpioLayout`): `C6` unless `with_layout` says otherwise.
     pub layout: GpioLayout,
-    /// This chip has the GPIO ETM extension (C6, P4): the GPIO_EXT event/task binding registers
-    /// at block + 0xf60 / + 0xfa0 are live (elsewhere they stay register RAM, as before).
+    /// This chip has the GPIO ETM extension (C6, P4, C61): the GPIO_EXT event/task binding
+    /// registers are live at the layout's offsets (canonical +0xf60/+0xfa0, or the
+    /// `etm_ext` C61 offsets +0xf18/+0xf58; elsewhere register RAM, as before).
     pub etm: bool,
-    /// GPIO_EXT_ETM_EVENT_CHn_CFG: bits 4:0 = pin, bit 7 = channel enable (gpio_ext_reg.h).
+    /// GPIO_EXT_ETM_EVENT_CHn_CFG: pin sel in bits 4:0 (canonical) or 5:0 (`etm_ext`),
+    /// bit 7 = channel enable (gpio_ext_reg.h).
     pub etm_event_cfg: [u32; 8],
-    /// GPIO_EXT_ETM_TASK_Pn_CFG: per pin, byte = enable bit 0, task channel bits 3:1 (14 words
-    /// cover the P4's 57 pins; the C6's struct has 8).
+    /// GPIO_EXT_ETM_TASK_Pn_CFG: canonical per-pin byte = enable bit 0, task channel
+    /// bits 3:1 (14 words cover the P4's 57 pins; the C6's struct has 8); `etm_ext`
+    /// packs five pins per word in 6-bit fields (sel [2:0] at 6*k, enable at 6*k+5).
     pub etm_task_cfg: [u32; 14],
 }
 impl Gpio {
@@ -217,11 +229,15 @@ impl Gpio {
         if pin >= self.pins { return false; }
         self.input & (1u64 << pin) != 0
     }
+    /// Event-channel pin-select mask: 5 bits canonical, 6 bits on the `etm_ext` map
+    /// (gpio_ext_reg.h CH0_EVENT_SEL [5:0] on the C61 vs [4:0] on the C6).
+    fn etm_sel_mask(&self) -> u32 { if self.layout.etm_ext { 0x3f } else { 0x1f } }
     /// Pins an enabled GPIO ETM event channel watches (their edges join `input_changes`).
     fn etm_event_pins(&self) -> u64 {
         if !self.etm { return 0; }
+        let mask = self.etm_sel_mask();
         self.etm_event_cfg.iter().fold(0, |m, &cfg| {
-            let pin = cfg & 0x1f;
+            let pin = cfg & mask;
             if cfg & 0x80 != 0 && pin < self.pins as u32 { m | (1u64 << pin) } else { m }
         })
     }
@@ -231,8 +247,9 @@ impl Gpio {
         let mut out = [0u8; 16];
         let mut n = 0usize;
         if !self.etm { return (out, 0); }
+        let mask = self.etm_sel_mask();
         for (ch, &cfg) in self.etm_event_cfg.iter().enumerate() {
-            if cfg & 0x80 == 0 || cfg & 0x1f != pin as u32 { continue; }
+            if cfg & 0x80 == 0 || cfg & mask != pin as u32 { continue; }
             out[n] = if level { 1 + ch as u8 } else { 9 + ch as u8 };
             n += 1;
             out[n] = 17 + ch as u8;
@@ -248,12 +265,19 @@ impl Gpio {
         let (old, old_enable) = (self.out, self.enable);
         let mut bound = false;
         for pin in 0..self.pins as usize {
-            // The binding struct has 14 words (pins 0..55; gpio_ext_struct.h): pin 56 on the
-            // P4 has no ETM task register.
-            if pin / 4 >= self.etm_task_cfg.len() { continue; }
-            let cfg = self.etm_task_cfg[pin / 4];
-            let byte = cfg >> ((pin % 4) * 8) & 0xff;
-            if byte & 1 == 0 || (byte >> 1) & 7 != chan as u32 { continue; }
+            // The binding struct has 14 words: canonical pins 0..55 at four pins per word
+            // (gpio_ext_struct.h; pin 56 on the P4 has no ETM task register); `etm_ext`
+            // packs five pins per word (no C61 pin reaches the array end either way).
+            let (en, sel) = if self.layout.etm_ext {
+                if pin / 5 >= self.etm_task_cfg.len() { continue; }
+                let field = self.etm_task_cfg[pin / 5] >> ((pin % 5) * 6);
+                (field & 0x20 != 0, field & 7)
+            } else {
+                if pin / 4 >= self.etm_task_cfg.len() { continue; }
+                let byte = self.etm_task_cfg[pin / 4] >> ((pin % 4) * 8) & 0xff;
+                (byte & 1 != 0, (byte >> 1) & 7)
+            };
+            if !en || sel != chan as u32 { continue; }
             bound = true;
             let bit = 1u64 << pin;
             match action { 0 => self.out |= bit, 1 => self.out &= !bit, _ => self.out ^= bit }
@@ -307,8 +331,14 @@ impl Gpio {
             0x74..=0x134 => self.pin[((off - 0x74) / 4) as usize],
             0x154..=0x550 => self.func_in_sel[((off - 0x154) / 4) as usize],
             0x554..=0x614 => self.func_out_sel[((off - 0x554) / 4) as usize],
-            0xf60..=0xf7c if self.etm => self.etm_event_cfg[((off - 0xf60) / 4) as usize],
-            0xfa0..=0xfd4 if self.etm => self.etm_task_cfg[((off - 0xfa0) / 4) as usize],
+            // `etm_ext` (C61) GPIO_EXT bindings: EVENT_CH0 at GPIO_EXT +0x118 and
+            // TASK_P0 at +0x158 (gpio_ext_reg.h:57/209; EXT base = GPIO +0xe00), six
+            // task words for 30 pins. These arms precede (and guard off) the canonical
+            // ranges they overlap (+0xf60 is TASK_P2 on this map).
+            0xf18..=0xf34 if self.etm && self.layout.etm_ext => self.etm_event_cfg[((off - 0xf18) / 4) as usize],
+            0xf58..=0xf6c if self.etm && self.layout.etm_ext => self.etm_task_cfg[((off - 0xf58) / 4) as usize],
+            0xf60..=0xf7c if self.etm && !self.layout.etm_ext => self.etm_event_cfg[((off - 0xf60) / 4) as usize],
+            0xfa0..=0xfd4 if self.etm && !self.layout.etm_ext => self.etm_task_cfg[((off - 0xfa0) / 4) as usize],
             0x6fc => 0x2006130,
             _ => self.ram.read(off),
         }
@@ -347,9 +377,12 @@ impl Gpio {
                 });
             },
             0x554..=0x614 => self.func_out_sel[((off - 0x554) / 4) as usize] = v,
-            // GPIO_EXT (block + 0xf00) ETM bindings, on chips that have them (C6/P4).
-            0xf60..=0xf7c if self.etm => self.etm_event_cfg[((off - 0xf60) / 4) as usize] = v,
-            0xfa0..=0xfd4 if self.etm => self.etm_task_cfg[((off - 0xfa0) / 4) as usize] = v,
+            // GPIO_EXT ETM bindings: canonical block +0xf00 map (C6/P4), or the
+            // `etm_ext` map above (C61).
+            0xf18..=0xf34 if self.etm && self.layout.etm_ext => self.etm_event_cfg[((off - 0xf18) / 4) as usize] = v,
+            0xf58..=0xf6c if self.etm && self.layout.etm_ext => self.etm_task_cfg[((off - 0xf58) / 4) as usize] = v,
+            0xf60..=0xf7c if self.etm && !self.layout.etm_ext => self.etm_event_cfg[((off - 0xf60) / 4) as usize] = v,
+            0xfa0..=0xfd4 if self.etm && !self.layout.etm_ext => self.etm_task_cfg[((off - 0xfa0) / 4) as usize] = v,
             _ => self.ram.write(off, v),
         }
         // enable changes also change what's visible on pins

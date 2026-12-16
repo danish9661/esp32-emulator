@@ -51,6 +51,54 @@ impl TryFrom<u32> for LoadKind {
     }
 }
 
+/// The largest flash image the loader materialises in memory: 128 MiB, the
+/// largest flash size esptool defines (upstream esp-emu honours 1–128 MB).
+const MAX_FLASH_IMAGE: usize = 128 << 20;
+
+/// Bytes for a whole flash image: raw passthrough, or Intel HEX as produced
+/// by `esptool merge-bin --format hex`, detected from the contents (the first
+/// non-blank byte is `:`). HEX records are checksummed and placed at their
+/// linear/segment addresses over an 0xFF-filled image; data records past the
+/// 128 MiB ceiling are refused before any such allocation happens.
+pub fn flash_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(first) = data.iter().find(|b| !b.is_ascii_whitespace()) else { return Ok(data.to_vec()) };
+    if *first != b':' { return Ok(data.to_vec()) }
+    let text = std::str::from_utf8(data).map_err(|_| "Intel HEX firmware is not UTF-8".to_string())?;
+    let mut image: Vec<u8> = Vec::new();
+    let mut base: u32 = 0;
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() { continue }
+        let err = |what: &str| format!("Intel HEX line {}: {what}", n + 1);
+        let body = line.strip_prefix(':').ok_or_else(|| err("record does not start with ':'"))?;
+        if body.len() < 10 || body.len() % 2 != 0 { return Err(err("bad record length")) }
+        let mut bytes = Vec::with_capacity(body.len() / 2);
+        for pair in body.as_bytes().chunks(2) {
+            let pair = std::str::from_utf8(pair).map_err(|_| err("non-ASCII in record"))?;
+            bytes.push(u8::from_str_radix(pair, 16).map_err(|_| err("bad hex"))?);
+        }
+        if bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b)) != 0 { return Err(err("checksum mismatch")) }
+        let count = bytes[0] as usize;
+        if bytes.len() != 4 + count + 1 { return Err(err("record length does not match its byte count")) }
+        let addr = u16::from_be_bytes([bytes[1], bytes[2]]) as u32;
+        let payload = &bytes[4..4 + count];
+        match bytes[3] {
+            0 => {
+                let start = base.checked_add(addr).ok_or_else(|| err("record address overflow"))?;
+                let end = start.checked_add(count as u32).ok_or_else(|| err("record address overflow"))?;
+                if end as usize > MAX_FLASH_IMAGE { return Err(err("record lands past the 128 MiB flash ceiling")) }
+                if image.len() < end as usize { image.resize(end as usize, 0xff) }
+                image[start as usize..end as usize].copy_from_slice(payload);
+            }
+            1 => break,
+            2 if count == 2 => base = (u16::from_be_bytes([payload[0], payload[1]]) as u32) << 4,
+            4 if count == 2 => base = u32::from_be_bytes([payload[0], payload[1], 0, 0]),
+            ty => return Err(err(&format!("unsupported record type {ty:#04x}"))),
+        }
+    }
+    Ok(image)
+}
+
 /// `Soc::check_image` for a whole flash image: its bootloader and the app at 0x10000, where the
 /// loaders put one. The partition table is not read, so an app at another offset is not checked;
 /// its bootloader still is.
@@ -66,7 +114,7 @@ impl<S: Soc> Machine<S> {
         match kind {
             LoadKind::Rom => self.load_rom(data),
             LoadKind::Bootloader => { S::check_image(data).map_err(|e| format!("the bootloader {e}"))?; self.write_flash(S::BOOTLOADER_OFFSET, data) }
-            LoadKind::Flash => { check_flash_image::<S>(data).map_err(|e| format!("the flash image {e}"))?; self.write_flash(0, data) }
+            LoadKind::Flash => { let image = flash_bytes(data)?; check_flash_image::<S>(&image).map_err(|e| format!("the flash image {e}"))?; self.write_flash(0, &image) }
             LoadKind::Partitions => self.write_flash(0x8000, data),
             LoadKind::App => { S::check_image(data).map_err(|e| format!("the app {e}"))?; self.write_flash(0x10000, data) }
             LoadKind::Symbols => self.add_symbols(data),
@@ -105,5 +153,62 @@ impl<S: Soc> Machine<S> {
             }
         }
         matched
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(addr: u16, ty: u8, data: &[u8]) -> String {
+        let mut bytes = vec![data.len() as u8, (addr >> 8) as u8, addr as u8, ty];
+        bytes.extend_from_slice(data);
+        let sum: u8 = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        let cc = 0u8.wrapping_sub(sum);
+        format!(":{}{cc:02X}", bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
+    }
+    const EOF: &str = ":00000001FF";
+
+    #[test]
+    fn raw_image_passes_through_unchanged() {
+        assert_eq!(flash_bytes(&[0xea, 0x03, 1, 2, 3]).unwrap(), vec![0xea, 0x03, 1, 2, 3]);
+        assert_eq!(flash_bytes(b"").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn hex_records_fill_gaps_with_ff_and_stop_at_eof() {
+        let text = format!("{}\n{}\n{}\n{}", rec(0, 0, b"AB"), rec(4, 0, b"C"), EOF, rec(0, 0, b"ZZ"));
+        assert_eq!(flash_bytes(text.as_bytes()).unwrap(), vec![b'A', b'B', 0xff, 0xff, b'C']);
+    }
+
+    #[test]
+    fn hex_segment_and_linear_bases_place_records() {
+        // Type 02: segment 0x0001 -> base 0x10; record at 0 lands at 0x10.
+        let text = format!("{}\n{}\n{}", rec(0, 2, &[0, 1]), rec(0, 0, b"X"), EOF);
+        let img = flash_bytes(text.as_bytes()).unwrap();
+        assert_eq!(img.len(), 0x11);
+        assert_eq!(img[0x10], b'X');
+        assert!(img[..0x10].iter().all(|&b| b == 0xff));
+        // Type 04: upper 0x0001 -> base 0x10000.
+        let text = format!("{}\n{}\n{}", rec(0, 4, &[0, 1]), rec(2, 0, b"Y"), EOF);
+        let img = flash_bytes(text.as_bytes()).unwrap();
+        assert_eq!(img.len(), 0x10003);
+        assert_eq!(img[0x10002], b'Y');
+    }
+
+    #[test]
+    fn hex_bad_checksum_unknown_type_and_oversize_are_refused() {
+        let mut bad = rec(0, 0, b"AB");
+        bad.replace_range(..1, ":");
+        let last = bad.pop().unwrap();
+        bad.push(if last == '0' { '1' } else { '0' });
+        assert!(flash_bytes(format!("{bad}\n{EOF}").as_bytes()).is_err(), "checksum must be verified");
+        assert!(flash_bytes(format!("{}\n{EOF}", rec(0, 6, &[1, 2])).as_bytes()).is_err(), "record type 06 is not flash data");
+        // A record past the 128 MiB flash ceiling (upstream's largest honoured size) is refused
+        // before any such allocation happens: linear base 0x0800 is exactly 128 MiB.
+        let text = format!("{}\n{}\n{}", rec(0, 4, &[8, 0]), rec(0, 0, b"Q"), EOF);
+        assert!(flash_bytes(text.as_bytes()).is_err());
+        let text = format!("{}\n{}", rec(0, 0, b"AB"), "not a record");
+        assert!(flash_bytes(text.as_bytes()).is_err(), "a non-record line mid-file is an error");
     }
 }

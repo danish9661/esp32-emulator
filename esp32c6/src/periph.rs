@@ -935,6 +935,15 @@ impl Peripherals {
         // [above0, above1, below0, below1] from SarAdc::monitor_compare).
         let th = std::mem::take(&mut self.adc.etm_thres_fires);
         if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((89 + i) as u16); } } }
+        // GDMA done family (soc_etm_source.h:145-165): per channel OUT_DONE
+        // 150+c, OUT_EOF 153+c, OUT_TOTAL_EOF 156+c; IN_DONE 138+c,
+        // IN_SUC_EOF 141+c. Counters drain even with no channel enabled.
+        for ch in 0..3 {
+            let f = std::mem::take(&mut self.gdma.gdma.out[ch].etm_fires);
+            if on { for _ in 0..f[0] { changed |= self.etm_fire((150 + ch) as u16); } for _ in 0..f[1] { changed |= self.etm_fire((153 + ch) as u16); } for _ in 0..f[2] { changed |= self.etm_fire((156 + ch) as u16); } }
+            let f = std::mem::take(&mut self.gdma.gdma.inp[ch].etm_fires);
+            if on { for _ in 0..f[0] { changed |= self.etm_fire((138 + ch) as u16); } for _ in 0..f[1] { changed |= self.etm_fire((141 + ch) as u16); } }
+        }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {
@@ -1183,6 +1192,28 @@ mod etm_tests {
         assert!(p.etm_dispatch());
         assert_eq!(p.read32(GPIO + 0x04) & 1, 1, "above-thresh event set GPIO0");
         assert_eq!(p.adc.etm_thres_fires, [0; 4], "counters drained by dispatch");
+    }
+
+    #[test]
+    fn gdma_done_events_set_gpio_and_drain_counters() {
+        // GDMA_EVT_OUT_DONE_CH0 (150, soc_etm_source.h:157) -> GPIO set task ch0 on pin 2;
+        // GDMA_EVT_OUT_TOTAL_EOF_CH0 (156, :163) -> set task ch1 on pin 3;
+        // GDMA_EVT_IN_DONE_CH0 (138, :145) -> set task ch2 on pin 4.
+        let mut p = Peripherals::new([0; 6]);
+        bind_gpio_task(&mut p, 2);
+        wire(&mut p, 0, 150, 1, true);
+        p.write32(GPIO + 0xfa0, (1 << 16) | (3 << 24));       // pin2 <- ch0 (kept), pin3 <- task channel 1
+        p.write32(GPIO + 0x24, 1 << 3);
+        wire(&mut p, 1, 156, 2, true);
+        p.write32(GPIO + 0xfa4, 1 | (2 << 1));                // pin4 <- task channel 2
+        p.write32(GPIO + 0x24, 1 << 4);
+        wire(&mut p, 2, 138, 3, true);
+        p.gdma.gdma.out[0].etm_fires = [1, 0, 1];
+        p.gdma.gdma.inp[0].etm_fires = [1, 0];
+        assert!(p.etm_dispatch());
+        assert_eq!(p.read32(GPIO + 0x04) & 0x1c, 0x1c, "OUT_DONE, OUT_TOTAL_EOF and IN_DONE each set their pin");
+        assert_eq!(p.gdma.gdma.out[0].etm_fires, [0; 3], "OUT counters drained by dispatch");
+        assert_eq!(p.gdma.gdma.inp[0].etm_fires, [0; 2], "IN counters drained by dispatch");
     }
 
     #[test]

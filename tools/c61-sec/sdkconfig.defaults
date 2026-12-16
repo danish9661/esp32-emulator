@@ -1,0 +1,44 @@
+# Pinned config for the ESP32-C61 security/advanced fixture (ESP-IDF v5.5.4,
+# target esp32c61). Flash size 4MB matches the engine CLI default
+# (--flash-mb 4) and the merged-image flasher_args are authoritative;
+# everything else stays at IDF v5.5.4 defaults for esp32c61 except:
+# - MBEDTLS_HARDWARE_SHA=n: the C61 port routes HW SHA through GDMA v2
+#   (SOC_SHA_GDMA=1, esp_sha_gdma_impl.c -> esp_crypto_shared_gdma);
+#   the engine models the cloned GDMA v1 set, so the mbedtls digest in
+#   this combined guest runs the software core (digest identical) and
+#   a separate bare block-mode SHA stage exercises the engine SHA
+#   registers directly.
+# - MBEDTLS_HARDWARE_ECC=n: first build (HW ECC on) hung in
+#   mbedtls_ecdsa_genkey polling ECC_MULT_INT_RAW — the engine clones
+#   the C6 CONF layout (WORK_MODE bits[7:5], verification bit 8) while
+#   C61 silicon is WORK_MODE [7:4], SECURITY_MODE [8], verification
+#   [29] (soc/esp32c61/register/soc/ecc_mult_reg.h:66-138; see evidence
+#   README engine fault E1). Software ECC keeps the sign/verify
+#   tokens; a bare ECC_MULT point-mul stage (work mode 0, invariant
+#   across both layouts) exercises the engine arithmetic directly.
+# - Task watchdog off: the SDSPI mount attempt and ETM poll are
+#   bounded busy/poll stages; a 5 s TWDT panic would hide their
+#   verbatim error tokens.
+# v2 (tools/build-c61-sec2.sh): AES-128 ECB needs no config — C61 has
+# no AES peripheral (MBEDTLS_HARDWARE_AES defaults off for esp32c61),
+# the mbedtls software core (MBEDTLS_AES_C, default on via the
+# cipher suites) links unconditionally. The PSRAM variant appends
+# CONFIG_SPIRAM=y + QUAD/40M (the esp32c61 Kconfig.spiram defaults:
+# components/esp_psram/esp32c61/Kconfig.spiram:1-38) to a scratch
+# copy of this file at build time; this committed file stays
+# SPIRAM-off so the stock v2 build keeps linked=0.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="c61-sec-2"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_MBEDTLS_HARDWARE_SHA=n
+CONFIG_MBEDTLS_HARDWARE_ECC=n
+# HW ECDSA verify (default y, Kconfig:633) wraps mbedtls_ecdsa_verify
+# to ecdsa_hal_verify_signature, which polls the ECDSA peripheral
+# state FSM (ecdsa_hal.c:192); the engine models that block as
+# register storage only, so the poll never completes (evidence E2,
+# pc symbolized in ecdsa_hal_verify_signature). Software verify:
+CONFIG_MBEDTLS_HARDWARE_ECDSA_VERIFY=n
+CONFIG_MBEDTLS_HARDWARE_ECDSA_SIGN=n
+CONFIG_ESP_TASK_WDT_EN=n

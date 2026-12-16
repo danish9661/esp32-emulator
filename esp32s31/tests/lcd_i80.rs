@@ -498,3 +498,68 @@ fn camcap_fixture_shape_refused_then_dvp_init_sequence_delivers_gdma_frame() {
         assert_eq!(m.bus.read8(DST + i).unwrap(), (i + 1) as u8, "guest buffer byte {i}");
     }
 }
+
+/// The real v6.1 guest shape (esp_cam_ctlr_dvp_*): the clock select lives in
+/// HP_SYS_CLKRST lcdcam_cam_ctrl0 +0x158 (CAM_CLK_EN|sel, cam_ll.h:75-105),
+/// CAM_CTRL[30:29] stays zero, cam_hal_init sets VS_EOF_EN (CAM_CTRL bit 8,
+/// cam_hal.c `cam_ll_enable_vsync_generate_eof`), and no board sensor exists
+/// (the guest does no SCCB init). Capture must still complete: the sourced
+/// synthetic frame (sized to the guest IN chain) scatters and the next
+/// VSYNC finishes it with IN_SUC_EOF — the engine half of the driver's
+/// `on_recv_eof -> on_trans_finished` completion path.
+#[test]
+fn dvp_guest_shape_hp_sys_clock_vs_eof_synthetic_frame_completes() {
+    const LCDCAM_CORE: u32 = 0x2058_7154;
+    const LCDCAM_CAM: u32 = 0x2058_7158;
+    let (mut m, _log, _frames) = machine(); // Recorder with no camera sensor
+    // dvp_init clock sequence (see dvp_init_clock_sequence_* citations).
+    let rmw = |m: &mut esp32s31::Machine, addr: u32, f: &dyn Fn(u32) -> u32| {
+        let v = f(m.bus.read32(addr).unwrap());
+        m.bus.write32(addr, v).unwrap();
+    };
+    m.bus.write32(LCDCAM_CORE, 1).unwrap();
+    rmw(&mut m, LCDCAM_CORE, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | 1);
+    rmw(&mut m, LCDCAM_CLOCK, &|v| v | (1 << 2));
+    rmw(&mut m, LCDCAM_CAM, &|v| v | (1 << 2)); // CAM_CLK_EN
+    rmw(&mut m, LCDCAM_CAM, &|v| (v & !3) | 1); // PLL160M sel
+    assert_eq!(m.bus.read32(LCDCAM_CAM).unwrap(), 0b101, "CAM clock word reads back");
+    // Guest IN chain: two descs, 3+5 bytes (the driver configures suc_eof=0
+    // everywhere; VSYNC generates the EOF).
+    const DA: u32 = SRAM + 0x2000;
+    const DB: u32 = SRAM + 0x2100;
+    const DST: u32 = SRAM + 0x3000;
+    for a in 0..8u32 {
+        m.bus.write8(DST + a, 0).unwrap();
+    }
+    m.bus.write32(DA, (1 << 31) | 3).unwrap();
+    m.bus.write32(DA + 4, DST).unwrap();
+    m.bus.write32(DA + 8, DB).unwrap();
+    m.bus.write32(DB, (1 << 31) | 5).unwrap();
+    m.bus.write32(DB + 4, DST + 3).unwrap();
+    m.bus.write32(DB + 8, 0).unwrap();
+    let ch = &mut m.bus.inner.axi_dma.gdma.inp[0];
+    ch.running = true;
+    ch.peri_sel = 0;
+    ch.desc = DA;
+    m.bus.inner.periph.lcdcam.frame_cycles = 1000;
+    m.bus.write32(LCD_CAM + 0x04, 1 << 8).unwrap(); // VS_EOF_EN only, CLK_SEL=0
+    m.bus.write32(LCD_CAM + 0x64, 1 << 2).unwrap(); // CAM_VSYNC int enable
+    assert!(m.bus.inner.periph.lcdcam.cam_active(), "HP_SYS CAM clock activates capture");
+    tick(&mut m, 1000); // VSYNC stages the synthetic frame (no board sensor)
+    assert_eq!(m.bus.inner.periph.lcdcam.frames, 1, "synthetic frame staged at VSYNC");
+    m.bus.write32(LCD_CAM + 0x70, 1 << 2).unwrap();
+    m.bus.write32(LCD_CAM + 0x08, 1 << 29).unwrap(); // CAM_START (REC ignored under VS_EOF)
+    assert!(m.bus.inner.periph.lcdcam.running() && m.bus.inner.periph.lcdcam.cam_active());
+    tick(&mut m, 550); // blanking + active pixels scatter the 8 synthetic bytes
+    assert_eq!(m.bus.inner.axi_dma.gdma.inp[0].rx_eof_pos, 8, "whole synthetic frame in the chain");
+    tick(&mut m, 450); // next VSYNC: VS_EOF finish
+    let inp = &m.bus.inner.axi_dma.gdma.inp[0];
+    assert_ne!(inp.int_raw & (1 << 1), 0, "IN_SUC_EOF after VSYNC finish");
+    assert_eq!(inp.eof_desc, DB, "EOF on the tail descriptor");
+    // Synthetic pattern: pixel p as u16 LE -> bytes [0,0, 1,0, 2,0, 3,0].
+    for i in 0..8u32 {
+        let expect = if i % 2 == 0 { (i / 2) as u8 } else { 0 };
+        assert_eq!(m.bus.read8(DST + i).unwrap(), expect, "guest buffer byte {i}");
+    }
+}

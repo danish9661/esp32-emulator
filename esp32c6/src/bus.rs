@@ -647,7 +647,7 @@ impl SocBus {
         let c = &mut self.periph.gdma.gdma.out[ch];
         c.running = false; c.buf_pos = 0;
         match result {
-            Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; }
+            Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); }
             Err(_) => c.int_raw |= 1 << 2,
         }
         self.irq_dirty = true;
@@ -940,7 +940,7 @@ impl SocBus {
                 self.irq_dirty = true;
                 c.int_raw |= 1; // OUT_DONE
                 if d.eof { c.int_raw |= 1 << 1; c.eof_desc = desc_addr; } // OUT_EOF
-                if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; break 'transfer; } // OUT_TOTAL_EOF
+                if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); break 'transfer; } // OUT_TOTAL_EOF
                 c.desc = d.next; c.buf_pos = 0;
                 continue;
             }

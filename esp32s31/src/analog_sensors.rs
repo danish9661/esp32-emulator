@@ -250,12 +250,19 @@ pub const DAC_BASE: u32 = 0x2081_a000;
 
 const DAC_PAD_CFG: u32 = 0x00;
 const DAC_PDMA_CFG: u32 = 0x08;
+const DAC_PDMA_TIMER_CFG: u32 = 0x0c;
 const DAC_DATA_OUTPUT_CFG: u32 = 0x10;
 const DAC_SINTX_DATA: u32 = 0x1c;
 const DAC_INT_RAW: u32 = 0x30;
 const DAC_INT_ST: u32 = 0x34;
 const DAC_INT_ENA: u32 = 0x38;
 const DAC_INT_CLR: u32 = 0x3c;
+const DAC_PDMA_EMPTY: u32 = 1 << 31;
+/// ASSUMED (unsourced): PDMA FIFO depth in u16 samples (user-directed
+/// best-effort 2026-12-16). No header at IDF master f4af9832 states a DAC
+/// FIFO length (soc_caps.h FIFO caps are UART/LP-UART only, :513-514);
+/// see docs/evidence/s31-dac-pdma-streaming/README.md.
+const DAC_FIFO_DEPTH: usize = 16;
 
 /// S31 LP DAC (dac_reg.h): PAD_CFG +0x0 (XPD_PADn bits 1/8, DIV_NUM [29:14]),
 /// CALI_RESULT +0x4 (pad codes [11:0]/[23:12]), PDMA_CFG +0x8 (RESET_FIFO bit1
@@ -282,20 +289,53 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// rule), so a guest raw readback reflects the latched code through the
 /// SARADC's linear transfer. Re-pin the channel when a TRM DAC chapter
 /// sources the mux. (Post-pin
-/// IDF has since added an S31 dac_ll.h — see BLOCKED below — but streaming
-/// stays unimplemented there too, for the two facts still unsourced.)
+/// IDF has since added an S31 dac_ll.h; PDMA streaming is implemented
+/// below with ASSUMED depth/EMPTY semantics — see the PDMA paragraph.)
 ///
-/// BLOCKED (re-checked 2026-12-13): the PDMA streaming engine is not
-/// implemented because two of its four defining facts are still unsourced,
-/// not for lack of a GDMA mount (the LP-AHB-GDMA OUT channel on DAC0
-/// trigger 1, esp_hal_dma/esp32s31 gdma_channel.h:34-35,65-66 at both revs
-/// below, is mounted in `bus.rs`, not yet pumped). dac_reg.h (identical at
-/// both revs except the DR_REG_DAC_BASE->DR_REG_LP_DAC_BASE rename) sources
-/// only register names/bits: PDMA_CFG +0x8 (ALTER bit0 :164-172, RESET_FIFO
-/// bit1 WT :173-180, TRANS bit2 :181-188), PDMA_TIMER_CFG +0xc (TIMER_EN
-/// bit0 :194-201, TIMER_TARGET [24:1] default 2 :202-208),
-/// DATA_OUTPUT_CFG +0x10 (PADn_DATA_SEL PDMA-vs-SINTX :214-229), PDMA_EMPTY
-/// INT_RAW bit31 (:400-406, comment literally "need_des").
+/// PDMA streaming implemented 2026-12-16 (user-directed best-effort;
+/// evidence `docs/evidence/s31-dac-pdma-streaming/README.md`). Sourced
+/// mechanics (IDF master f4af983252113df11271926ef5b845251592cf7d,
+/// re-verified this lane): samples are unshifted u16 codes, 2 B/sample
+/// (SOC_DAC_RESOLUTION 12 > 8, dac_continuous.c:503-522,584-592);
+/// ALTER rotates one sample per pad alternately, SIMUL drives every
+/// PDMA-selected pad with each sample (dac_types.h:64-74; dac_reg.h
+/// ALTER comment :164-168, requires both DATA_SEL bits); data path is
+/// LP-AHB-GDMA TX on trigger DAC0=1 (gdma_channel.h:35,66; generic/
+/// dac_dma.c:114), started before `dac_ll_dma_enable_timer(true)`
+/// (TIMER_EN+TRANS together, dac_dma.c:180-188, dac_ll.h:546-555;
+/// completion is GDMA-side, dac_dma.c:133-136, never the DAC interrupt);
+/// RESET_FIFO on enable/disable (dac_dma.c:170-178).
+///
+/// ASSUMED (unsourced): (1) FIFO depth — `DAC_FIFO_DEPTH` = 16 u16
+/// samples, held in a byte-pairing queue fed by the bus's GDMA refill
+/// (`S31Bus::dac_dma_step`, trigger 1); no header/driver at master
+/// states a depth (soc_caps.h:513-514 UART/LP-UART only; dac_ll.h's
+/// only FIFO helper is dac_ll_dma_reset_fifo :568-573). (2)
+/// PDMA_EMPTY (INT_RAW bit31, dac_reg.h:400-406, description literally
+/// "need_des"): modelled as a latched bit set by a timer pop that finds
+/// the FIFO empty (underrun), cleared via INT_CLR (WTC), re-asserted by
+/// the next underrun pop; outputs hold their last code while empty.
+/// The GDMA refill itself is trigger-driven by FIFO space (the
+/// watermark the hardware compares against is unknowable; space-based
+/// refill is observationally equivalent for guests that only consume
+/// the stream). (3) Timer pacing: one pop per TIMER_TARGET CPU cycles
+/// (the dac_hs_clk domain is not modelled; cf. the SARADC tick note).
+/// When a TRM DAC chapter publishes the depth/level, only (1)/(2)
+/// change. The SINTX latch path above is unchanged when PDMA is off
+/// or a pad selects SINTX.
+///
+/// Pre-implementation audit history (was BLOCKED, re-checked
+/// 2026-12-13): the PDMA streaming engine was not implemented because
+/// two of its four defining facts were unsourced, not for lack of a
+/// GDMA mount (the LP-AHB-GDMA OUT channel on DAC0 trigger 1,
+/// esp_hal_dma/esp32s31 gdma_channel.h:34-35,65-66 at both revs below,
+/// is mounted in `bus.rs`). dac_reg.h (identical at both revs except
+/// the DR_REG_DAC_BASE->DR_REG_LP_DAC_BASE rename) sources only
+/// register names/bits: PDMA_CFG +0x8 (ALTER bit0 :164-172, RESET_FIFO
+/// bit1 WT :173-180, TRANS bit2 :181-188), PDMA_TIMER_CFG +0xc
+/// (TIMER_EN bit0 :194-201, TIMER_TARGET [24:1] default 2 :202-208),
+/// DATA_OUTPUT_CFG +0x10 (PADn_DATA_SEL PDMA-vs-SINTX :214-229),
+/// PDMA_EMPTY INT_RAW bit31 (:400-406, comment literally "need_des").
 ///
 /// Sourced post-pin (IDF release/v6.1 f055aa2808c74600d73215977dc53365f2b4010d
 /// and master 2ef4b3a9efb42740056f535aa2ff3312f8434c38, 2026-12-09; dac_ll.h,
@@ -386,9 +426,23 @@ const DAC_INT_CLR: u32 = 0x3c;
 /// QEMU/esp-emulator/Zephyr/esp-pac/upstream sbc-emu have no S31 DAC
 /// PDMA model, and the ROM ELF exposes only PHY dac_* routines.
 /// Depth and EMPTY semantics remain the two blocking facts.
+/// (Superseded 2026-12-16: implemented user-directed with the ASSUMED
+/// depth/EMPTY semantics at the head of this doc; see
+/// docs/evidence/s31-dac-pdma-streaming/README.md.)
 pub struct DacS31 {
     ram: RegRam,
     raw_int: u32,
+    fifo: [u16; DAC_FIFO_DEPTH],
+    fifo_head: usize,
+    fifo_len: usize,
+    /// Low byte held for an odd trailing GDMA byte (samples are u16 LE).
+    pending_byte: Option<u8>,
+    /// Last code popped to each pad by the PDMA path (None until a pop
+    /// routes a sample there).
+    pdma_out: [Option<u32>; 2],
+    /// Next pad for ALTER rotation.
+    alter_pad: usize,
+    acc: u64,
 }
 impl Default for DacS31 {
     fn default() -> Self { Self::new() }
@@ -397,21 +451,94 @@ impl DacS31 {
     pub fn new() -> Self {
         let mut ram = RegRam::new();
         ram.write(0x3fc, 2_426_393); // DAC_DATE default (dac_reg.h)
-        Self { ram, raw_int: 0 }
+        ram.write(DAC_PDMA_TIMER_CFG, 2 << 1); // TIMER_TARGET default 2 (dac_reg.h:202-208)
+        Self { ram, raw_int: 0, fifo: [0; DAC_FIFO_DEPTH], fifo_head: 0, fifo_len: 0, pending_byte: None, pdma_out: [None; 2], alter_pad: 0, acc: 0 }
     }
-    /// Voltages the powered, SINTX-selected latches present to the SARADC
-    /// loopback wire, per DAC pad: `Some(code * 3.3 / 4095)` while XPD_PADn
-    /// (PAD_CFG bits 1/8) is set and PADn_DATA_SEL (DATA_OUTPUT_CFG bits 0/1)
-    /// selects the SINTX path, else `None` (the PDMA path is modelled
-    /// nowhere, so a PDMA-selected pad drives nothing here).
+    /// Samples currently queued in the PDMA FIFO.
+    pub fn fifo_len(&self) -> usize { self.fifo_len }
+    /// GDMA bytes the FIFO can still accept (paired into u16 samples; a
+    /// held low byte completes with the next byte).
+    pub fn byte_capacity(&self) -> usize {
+        let free = DAC_FIFO_DEPTH - self.fifo_len;
+        if free == 0 { 0 } else if self.pending_byte.is_some() { 2 * free - 1 } else { 2 * free }
+    }
+    /// Queue GDMA bytes as u16 LE samples (masked to 12 bits at pop).
+    /// Returns the bytes consumed; stops when the FIFO is full with a
+    /// sample boundary reached (a trailing odd byte is held).
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> usize {
+        let mut n = 0;
+        for &b in bytes {
+            if self.fifo_len >= DAC_FIFO_DEPTH { break; }
+            match self.pending_byte.take() {
+                Some(lo) => {
+                    let tail = (self.fifo_head + self.fifo_len) % DAC_FIFO_DEPTH;
+                    self.fifo[tail] = u16::from(lo) | u16::from(b) << 8;
+                    self.fifo_len += 1;
+                }
+                None => self.pending_byte = Some(b),
+            }
+            n += 1;
+        }
+        n
+    }
+    /// PDMA timer running: TIMER_EN and TRANS together (the pair
+    /// `dac_ll_dma_enable_timer` sets, dac_ll.h:546-555).
+    pub fn timer_running(&self) -> bool {
+        self.ram.read(DAC_PDMA_TIMER_CFG) & 1 != 0 && self.ram.read(DAC_PDMA_CFG) & (1 << 2) != 0
+    }
+    fn pop_one(&mut self) {
+        if self.fifo_len == 0 {
+            // ASSUMED (unsourced) PDMA_EMPTY semantics: latched on a pop
+            // from the empty FIFO (see struct doc).
+            self.raw_int |= DAC_PDMA_EMPTY;
+            return;
+        }
+        let code = u32::from(self.fifo[self.fifo_head]) & 0xfff;
+        self.fifo_head = (self.fifo_head + 1) % DAC_FIFO_DEPTH;
+        self.fifo_len -= 1;
+        let sel = self.ram.read(DAC_DATA_OUTPUT_CFG);
+        let alter = self.ram.read(DAC_PDMA_CFG) & 1 != 0;
+        let both = sel & 0b11 == 0b11;
+        if alter && both {
+            self.pdma_out[self.alter_pad] = Some(code);
+            self.alter_pad ^= 1;
+        } else {
+            for (pad, out) in self.pdma_out.iter_mut().enumerate() {
+                if sel >> pad & 1 != 0 { *out = Some(code); }
+            }
+        }
+    }
+    /// Paced PDMA pops: one sample per TIMER_TARGET cycles (CPU cycles
+    /// stand in for the dac_hs_clk domain; see struct doc), capped per
+    /// call like the SARADC tick.
+    pub fn tick(&mut self, cycles: u64) {
+        if !self.timer_running() { return; }
+        self.acc = self.acc.saturating_add(cycles);
+        let interval = (((self.ram.read(DAC_PDMA_TIMER_CFG) >> 1) & 0xff_ffff).max(1)) as u64;
+        let mut n = 0u32;
+        while self.acc >= interval && n < 64 {
+            self.acc -= interval;
+            n += 1;
+            self.pop_one();
+        }
+        if self.acc >= interval { self.acc = 0; }
+    }
+    /// Voltages the powered pads present to the SARADC loopback wire,
+    /// per DAC pad: `Some(code * 3.3 / 4095)` while XPD_PADn (PAD_CFG
+    /// bits 1/8) is set and the pad's source is driven — the SINTX latch
+    /// (PADn_DATA_SEL clear) or the last PDMA pop routed there
+    /// (PADn_DATA_SEL set) — else `None`.
     pub fn adc_feed_volts(&self) -> [Option<f32>; 2] {
         let pad_cfg = self.ram.read(DAC_PAD_CFG);
         let sel = self.ram.read(DAC_DATA_OUTPUT_CFG);
         let (dc1, dc2) = self.sintx_dc();
         let feed = |pad: u32, code: u32| -> Option<f32> {
-            let powered = pad_cfg >> (1 + 7 * pad) & 1 != 0;
-            let sintx = sel >> pad & 1 == 0;
-            (powered && sintx).then(|| code as f32 * 3.3 / 4095.0)
+            if pad_cfg >> (1 + 7 * pad) & 1 == 0 { return None; }
+            if sel >> pad & 1 != 0 {
+                self.pdma_out[pad as usize].map(|c| c as f32 * 3.3 / 4095.0)
+            } else {
+                Some(code as f32 * 3.3 / 4095.0)
+            }
         };
         [feed(0, dc1), feed(1, dc2)]
     }
@@ -431,7 +558,17 @@ impl DacS31 {
     }
     pub fn write(&mut self, off: u32, value: u32) {
         match off {
-            DAC_PDMA_CFG => self.ram.write(off, value & !(1 << 1)),
+            DAC_PDMA_CFG => {
+                // RESET_FIFO bit1 is WT (dac_reg.h:173-180): clear the
+                // queue (and a held pairing byte / ALTER phase), read 0.
+                if value & (1 << 1) != 0 {
+                    self.fifo_head = 0;
+                    self.fifo_len = 0;
+                    self.pending_byte = None;
+                    self.alter_pad = 0;
+                }
+                self.ram.write(off, value & !(1 << 1));
+            }
             DAC_INT_CLR => { self.raw_int &= !value; }
             DAC_INT_RAW | DAC_INT_ST => {}
             _ => self.ram.write(off, value),
@@ -797,7 +934,7 @@ mod tests {
         // PDMA_CFG RESET_FIFO is write-only: accepted, reads back clear.
         bus.write32(DAC_BASE + 0x08, (1 << 1) | (1 << 2)).unwrap();
         assert_eq!(bus.read32(DAC_BASE + 0x08).unwrap(), 1 << 2);
-        assert!(!bus.dac.irq(), "BLOCKED PDMA engine (see DacS31): EMPTY never raises");
+        assert!(!bus.dac.irq(), "TRANS without TIMER_EN/INT_ENA raises nothing (see DacS31)");
     }
 
     /// The DAC loopback wire (model choice, `DacS31` doc): the fixture's
@@ -867,6 +1004,124 @@ mod tests {
         bus.adc.tick(4); // ch0, ch1 at the new latch codes
         assert_eq!(bus.adc.digi_next().map(|w| w & 0x1_ffff), Some(0x400), "CH0 tracks new DC_1");
         assert_eq!(bus.adc.digi_next().map(|w| w & 0x1_ffff), Some(0x7ff), "CH1 tracks new DC_2");
+    }
+
+    /// Arm LP-AHB-GDMA OUT ch0 on trigger 1 (SOC_GDMA_TRIG_PERIPH_DAC0,
+    /// gdma_channel.h:35, LP bus :66) with one EOF descriptor over `codes`
+    /// (u16 samples, the sourced driver buffer format).
+    fn arm_dac_out(bus: &mut crate::bus::S31Bus, desc: u32, buf: u32, codes: &[u16]) {
+        use emu_core::Bus;
+        for (i, c) in codes.iter().enumerate() {
+            bus.write16(buf + 2 * i as u32, *c).unwrap();
+        }
+        let n = (codes.len() * 2) as u32;
+        bus.write32(desc, (1 << 31) | (1 << 30) | (n << 12) | n).unwrap();
+        bus.write32(desc + 4, buf).unwrap();
+        bus.write32(desc + 8, 0).unwrap();
+        let lp = crate::bus::LP_DMA;
+        bus.write32(lp + 0x50, 0xf).unwrap(); // OUT_INT_ENA_CH0
+        bus.write32(lp + 0x1b8, 1).unwrap(); // OUT_PERI_SEL_CH0: DAC0 trigger 1
+        bus.write32(lp + 0x194, desc).unwrap(); // OUT_LINK_ADDR_CH0
+        bus.write32(lp + 0x190, 1 << 1).unwrap(); // OUT_LINK_CH0 START
+    }
+
+    /// PDMA streaming (SIMUL, pad0): the u16 table pushed by the LP-GDMA OUT
+    /// channel appears sample-by-sample on the DAC->ADC2 loopback in order,
+    /// the descriptor closes OUT_DONE|OUT_EOF|OUT_TOTAL_EOF, and the next
+    /// pop from the drained FIFO raises PDMA_EMPTY (bit31).
+    #[test]
+    fn dac_pdma_streams_u16_table_to_adc2_loopback() {
+        use emu_core::Bus;
+        let mut bus = crate::bus::S31Bus::new();
+        let (desc, buf) = (crate::bus::SRAM_BASE + 0x100, crate::bus::SRAM_BASE + 0x200);
+        let codes: [u16; 5] = [0x000, 0x400, 0x800, 0xfff, 0x123];
+        // Driver order (generic/dac_dma.c:180-188): GDMA start first, then
+        // dac_ll_dma_enable_timer(true) sets PDMA_TIMER_EN+PDMA_TRANS.
+        arm_dac_out(&mut bus, desc, buf, &codes);
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap(); // XPD_PAD0 | XPD_PAD1
+        bus.write32(DAC_BASE + 0x10, 0b01).unwrap(); // PAD0_DATA_SEL: PDMA
+        bus.write32(DAC_BASE + 0x0c, (2 << 1) | 1).unwrap(); // TIMER_TARGET 2, TIMER_EN
+        bus.write32(DAC_BASE + 0x08, 1 << 2).unwrap(); // PDMA_TRANS
+        bus.write32(DAC_BASE + 0x38, 1 << 31).unwrap(); // PDMA_EMPTY INT_ENA
+        for (i, want) in codes.iter().enumerate() {
+            bus.dac_step(2); // one timer pop (TARGET 2)
+            oneshot(&mut bus.adc, 1, 0);
+            assert_eq!(bus.adc.read(0x44) & 0x1_ffff, u32::from(*want), "sample {i} streamed to pad0");
+        }
+        let c = &bus.lp_dma.gdma.out[0];
+        assert_eq!(c.int_raw & 0b1011, 0b1011, "OUT_DONE|OUT_EOF|OUT_TOTAL_EOF");
+        assert!(!c.running, "finite chain ends the GDMA channel");
+        assert!(!bus.dac.irq(), "no EMPTY while samples remain/are just drained");
+        bus.dac_step(2); // pop from the empty FIFO
+        assert_ne!(bus.dac.read(DAC_INT_RAW) & (1 << 31), 0, "PDMA_EMPTY latched on underrun");
+        assert!(bus.dac.irq(), "PDMA_EMPTY routed with INT_ENA set");
+        // Output holds the last sample while underrun.
+        assert_eq!(bus.dac.adc_feed_volts()[0], Some(0x123 as f32 * 3.3 / 4095.0));
+        // WTC clear; the next underrun pop re-asserts.
+        bus.write32(DAC_BASE + 0x3c, 1 << 31).unwrap();
+        assert_eq!(bus.dac.read(DAC_INT_RAW) & (1 << 31), 0, "INT_CLR clears PDMA_EMPTY");
+        bus.dac_step(2);
+        assert_ne!(bus.dac.read(DAC_INT_RAW) & (1 << 31), 0, "underrun pop re-asserts");
+    }
+
+    /// PDMA ALTER rotation (dac_types.h:64-74): consecutive samples go to
+    /// pad0, pad1, pad0, pad1; SIMUL (ALTER=0) drives both PDMA-selected
+    /// pads with every sample.
+    #[test]
+    fn dac_pdma_alter_rotates_and_simul_drives_both_pads() {
+        use emu_core::Bus;
+        let (desc, buf) = (crate::bus::SRAM_BASE + 0x100, crate::bus::SRAM_BASE + 0x200);
+        let mut bus = crate::bus::S31Bus::new();
+        arm_dac_out(&mut bus, desc, buf, &[0x100, 0x200, 0x300, 0x400]);
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap();
+        bus.write32(DAC_BASE + 0x10, 0b11).unwrap(); // both pads PDMA
+        bus.write32(DAC_BASE + 0x0c, (2 << 1) | 1).unwrap();
+        bus.write32(DAC_BASE + 0x08, 1 | 1 << 2).unwrap(); // ALTER + TRANS
+        bus.dac_step(2);
+        assert_eq!(bus.dac.adc_feed_volts(), [Some(0x100 as f32 * 3.3 / 4095.0), None], "ALTER sample0 -> pad0");
+        bus.dac_step(2);
+        assert_eq!(bus.dac.adc_feed_volts(), [Some(0x100 as f32 * 3.3 / 4095.0), Some(0x200 as f32 * 3.3 / 4095.0)], "ALTER sample1 -> pad1, pad0 holds");
+        bus.dac_step(2);
+        assert_eq!(bus.dac.adc_feed_volts()[0], Some(0x300 as f32 * 3.3 / 4095.0), "ALTER sample2 -> pad0");
+        // SIMUL: one sample drives both pads.
+        let mut bus = crate::bus::S31Bus::new();
+        arm_dac_out(&mut bus, desc, buf, &[0x777]);
+        bus.write32(DAC_BASE, (1 << 1) | (1 << 8)).unwrap();
+        bus.write32(DAC_BASE + 0x10, 0b11).unwrap();
+        bus.write32(DAC_BASE + 0x0c, (2 << 1) | 1).unwrap();
+        bus.write32(DAC_BASE + 0x08, 1 << 2).unwrap(); // TRANS, ALTER=0
+        bus.dac_step(2);
+        assert_eq!(bus.dac.adc_feed_volts(), [Some(0x777 as f32 * 3.3 / 4095.0), Some(0x777 as f32 * 3.3 / 4095.0)], "SIMUL sample -> both pads");
+    }
+
+    /// Two-entry ADC2 paced pattern in guest HAL item order (item0 at
+    /// [23:18], item1 at [17:12], adc_ll.h adc_ll_digi_set_pattern_table):
+    /// [ch1, ch0] must alternate GPIO51/GPIO50 raw counts with ch1/ch0/unit2
+    /// fields, and reversing the programmed order must reverse the stream.
+    /// A crossed engine (reversed items, swapped pads, or a one-step phase
+    /// flip) fails the verbatim sequence in both directions.
+    #[test]
+    fn adc2_two_entry_paced_pattern_both_orders() {
+        for (first_ch, first_raw, second_raw) in [(1u32, 0x555u16, 0x111u16), (0, 0x111, 0x555)] {
+            let second_ch = 1 - first_ch;
+            let mut a = SarAdcS31::new();
+            assert!(a.analog.set_raw(50, 0x111)); // ADC2 ch0
+            assert!(a.analog.set_raw(51, 0x555)); // ADC2 ch1
+            // HAL-faithful tab1 RMW: item i at bits [23-6i .. 18-6i].
+            let tab = ((first_ch << 2) << 18) | (second_ch << 2) << 12;
+            a.write(0x2c, tab);
+            a.write(CTRL2, (1 << 24) | (2 << 12)); // TIMER_EN, TARGET 2
+            a.write(CTRL_SAR2, (1 << 14) | (1 << 2)); // PATT_LEN 1, SCAN, no START pass
+            a.tick(8); // four paced steps
+            let want = [
+                (1u32 << 21) | (first_ch << 17) | u32::from(first_raw),
+                (1 << 21) | (second_ch << 17) | u32::from(second_raw),
+                (1 << 21) | (first_ch << 17) | u32::from(first_raw),
+                (1 << 21) | (second_ch << 17) | u32::from(second_raw),
+            ];
+            let got: Vec<u32> = (0..4).map(|_| a.digi_next().expect("paced word queued")).collect();
+            assert_eq!(got, want, "ADC2 pattern [{first_ch},{second_ch}] packed words");
+        }
     }
 
     #[test]

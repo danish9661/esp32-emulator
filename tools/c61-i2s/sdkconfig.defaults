@@ -1,0 +1,9 @@
+# Pinned config for the ESP32-C61 I2S media fixture (ESP-IDF v5.5.4,
+# target esp32c61). Flash size 4MB matches the engine CLI default
+# (--flash-mb 4) and the merged-image flasher_args are authoritative;
+# everything else stays at IDF v5.5.4 defaults for esp32c61.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="c61-i2s-1"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y

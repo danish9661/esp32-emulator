@@ -1,0 +1,5 @@
+FAILED: [code=1] esp-idf/main/CMakeFiles/__idf_main.dir/main.c.obj 
+/home/alice/Documents/simulator/wt-esp32-s31btc/.tmp-vitest/projects/s31-btc/main/main.c:83:66: error: 'struct auth_cmpl_param' has no member named 'success'
+/home/alice/Documents/simulator/wt-esp32-s31btc/.tmp-vitest/projects/s31-btc/main/main.c:158:29: error: implicit declaration of function 'BT_SPP_CB_MODE_DEFAULT_CONFIG'; did you mean 'BT_SPP_DEFAULT_CONFIG'? [-Wimplicit-function-declaration]
+/home/alice/Documents/simulator/wt-esp32-s31btc/.tmp-vitest/projects/s31-btc/main/main.c:158:29: error: invalid initializer
+ninja: build stopped: subcommand failed.

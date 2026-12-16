@@ -39,6 +39,13 @@ pub enum EtmLayout {
     /// ids, and event/task ids are 9-bit fields (soc_etm_reg.h CH49_EVT_ID [8:0]), so ids
     /// are stored as u16 here (the C6/P4 layouts mask the register write to 8 bits).
     S31,
+    /// ESP32-C61 (IDF v5.5.4): 50 channels, EVT_ST0..3 at +0x1a8, TASK_ST0..4 at +0x1c8,
+    /// CLK_EN at +0x1f0, DATE at +0x1f4 = 36737361
+    /// (soc/esp32c61/register/soc/soc_etm_reg.h:2597/4689/7097/7111-7112), 7-bit event-id
+    /// fields ([6:0], :1398; task ids stay 8-bit, :1410). Its soc_etm_source.h numbering
+    /// differs from the C6 in every non-GPIO block and defines no MCPWM ids at all, so it
+    /// must not reuse the C6 layout.
+    C61,
 }
 
 /// A modelled ETM event id, decoded for one chip (`soc_etm_source.h`, IDF v5.5.4).
@@ -78,6 +85,15 @@ pub enum EtmEvent {
     AxiOutDone(u8),
     AxiOutEof(u8),
     AxiOutTotalEof(u8),
+    /// GDMA (C6/H2/C5) channel completions, counted by the shared GDMA model
+    /// ([IN_DONE, IN_SUC_EOF] per in channel, [OUT_DONE, OUT_EOF, OUT_TOTAL_EOF]
+    /// per out channel); the FIFO empty/full events have no counters there and
+    /// stay undecoded.
+    GdmaInDone(u8),
+    GdmaInSucEof(u8),
+    GdmaOutDone(u8),
+    GdmaOutEof(u8),
+    GdmaOutTotalEof(u8),
     /// SARADC conversion done (S31 only; the threshold events stay undecoded: the
     /// monitor registers are storage in the S31 model).
     AdcDone(u8),
@@ -188,8 +204,9 @@ pub struct Etm {
 impl Etm {
     pub fn new(layout: EtmLayout) -> Self {
         // SOC_ETM_DATE defaults: 35664018 (esp32c6 soc_etm_reg.h), 36770433 (esp32c5
-        // soc_etm_reg.h:6857), 36712497 (esp32p4 hw_ver3), 38801984 (esp32s31 soc_etm_reg.h:16453).
-        let date = match layout { EtmLayout::C6 => 35_664_018, EtmLayout::C5 => 36_770_433, EtmLayout::P4 => 36_712_497, EtmLayout::S31 => 38_801_984 };
+        // soc_etm_reg.h:6857), 36712497 (esp32p4 hw_ver3), 38801984 (esp32s31 soc_etm_reg.h:16453),
+        // 36737361 (esp32c61 soc_etm_reg.h:7112).
+        let date = match layout { EtmLayout::C6 => 35_664_018, EtmLayout::C5 => 36_770_433, EtmLayout::P4 => 36_712_497, EtmLayout::S31 => 38_801_984, EtmLayout::C61 => 36_737_361 };
         Etm { layout, evt: [0; ETM_CHANNELS], task: [0; ETM_CHANNELS], ena: 0, evt_st: [0; 16], task_st: [0; 16], warned: 0, date, ram: RegRam::new(), dbg: false }
     }
     pub fn reset(&mut self) { *self = Self::new(self.layout); }
@@ -221,6 +238,16 @@ impl Etm {
                     64..=66 => Some(EtmEvent::McpwmTep { group: 0, timer: (id - 64) as u8 }),
                     67..=69 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 67) as u8, cmp: 0 }),
                     70..=72 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 70) as u8, cmp: 1 }),
+                    // GDMA done family (soc_etm_source.h:145-165): IN_DONE 138..140,
+                    // IN_SUC_EOF 141..143, OUT_DONE 150..152, OUT_EOF 153..155,
+                    // OUT_TOTAL_EOF 156..158. FIFO empty/full (144..149, 159..164) have
+                    // no counters in the shared GDMA model and stay undecoded. The H2's
+                    // header carries the same ids (:145/:157), so this arm serves both.
+                    138..=140 => Some(EtmEvent::GdmaInDone((id - 138) as u8)),
+                    141..=143 => Some(EtmEvent::GdmaInSucEof((id - 141) as u8)),
+                    150..=152 => Some(EtmEvent::GdmaOutDone((id - 150) as u8)),
+                    153..=155 => Some(EtmEvent::GdmaOutEof((id - 153) as u8)),
+                    156..=158 => Some(EtmEvent::GdmaOutTotalEof((id - 156) as u8)),
                     _ => None,
                 },
                 EtmLayout::C5 => match id {
@@ -243,6 +270,31 @@ impl Etm {
                     60..=62 => Some(EtmEvent::McpwmTep { group: 0, timer: (id - 60) as u8 }),
                     63..=65 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 63) as u8, cmp: 0 }),
                     66..=68 => Some(EtmEvent::McpwmCmp { group: 0, oper: (id - 66) as u8, cmp: 1 }),
+                    // GDMA done family at the C5's ids (soc_etm_source.h:125-145):
+                    // IN_DONE 117..119, IN_SUC_EOF 120..122, OUT_DONE 129..131,
+                    // OUT_EOF 132..134, OUT_TOTAL_EOF 135..137; FIFO ids undecoded.
+                    117..=119 => Some(EtmEvent::GdmaInDone((id - 117) as u8)),
+                    120..=122 => Some(EtmEvent::GdmaInSucEof((id - 120) as u8)),
+                    129..=131 => Some(EtmEvent::GdmaOutDone((id - 129) as u8)),
+                    132..=134 => Some(EtmEvent::GdmaOutEof((id - 132) as u8)),
+                    135..=137 => Some(EtmEvent::GdmaOutTotalEof((id - 135) as u8)),
+                    _ => None,
+                },
+                EtmLayout::C61 => match id {
+                    // TG{g}_EVT_CNT_CMP_TIMER{t} at 49 + 2g + t
+                    // (soc/esp32c61/include/soc/soc_etm_source.h:57-60), SYSTIMER cmp at
+                    // 53..55 (:61-63). Both timers decode (silicon ids); the C61 glue fires
+                    // only timer0 (TIMER_LL_ETM_EVENT_TABLE is [2][1], timer_ll.h:45-52), as
+                    // on the C5. ADC_EVT_EQ_ABOVE_THRESH{0,1} / EQ_BELOW_THRESH{0,1} at
+                    // 57..60 (:65-68). LEDC events (29..48), ZERO_DET (25..28) and the
+                    // GDMA/REGDMA/I2S/RTC/TMPSNSR/PMU events stay undecoded: the shared
+                    // LEDC model has no ETM counters here and this chip mounts no ana_cmpr.
+                    49..=52 => Some(EtmEvent::GptimerAlarm { group: ((id - 49) / 2) as u8, timer: ((id - 49) % 2) as u8 }),
+                    53..=55 => Some(EtmEvent::SystimerCmp((id - 53) as u8)),
+                    57 => Some(EtmEvent::AdcAboveThresh(0)),
+                    58 => Some(EtmEvent::AdcAboveThresh(1)),
+                    59 => Some(EtmEvent::AdcBelowThresh(0)),
+                    60 => Some(EtmEvent::AdcBelowThresh(1)),
                     _ => None,
                 },
                 EtmLayout::P4 => match id {
@@ -414,6 +466,31 @@ impl Etm {
                     // GDMA_TASK_{IN,OUT}_START_CH{c} (143..148).
                     143..=145 => Some(EtmTask::GdmaInStart((id - 143) as u8)),
                     146..=148 => Some(EtmTask::GdmaOutStart((id - 146) as u8)),
+                    _ => None,
+                },
+                EtmLayout::C61 => match id {
+                    // TG{g}_TASK_CNT_{START,ALARM_START,STOP,RELOAD,CAP}_TIMER{t} at
+                    // 81 + 10g + 5t (soc_etm_source.h:191-210; TG0 T0 at 81..85).
+                    81..=100 => {
+                        let r = id - 81;
+                        let (group, timer) = ((r / 10) as u8, ((r % 10) / 5) as u8);
+                        Some(match r % 5 {
+                            0 => EtmTask::GptimerStart { group, timer },
+                            1 => EtmTask::GptimerEnAlarm { group, timer },
+                            2 => EtmTask::GptimerStop { group, timer },
+                            3 => EtmTask::GptimerReload { group, timer },
+                            _ => EtmTask::GptimerCapture { group, timer },
+                        })
+                    }
+                    // ADC_TASK_{SAMPLE0,SAMPLE1,START0,STOP0} (101..104, :211-214).
+                    101 => Some(EtmTask::AdcSample(0)),
+                    102 => Some(EtmTask::AdcSample(1)),
+                    103 => Some(EtmTask::AdcStart(0)),
+                    104 => Some(EtmTask::AdcStop(0)),
+                    // GDMA_TASK_{IN,OUT}_START_CH{c} (125..126 / 128..129, :233-236).
+                    125..=126 => Some(EtmTask::GdmaInStart((id - 125) as u8)),
+                    128..=129 => Some(EtmTask::GdmaOutStart((id - 128) as u8)),
+                    // LEDC tasks (25..80) stay undecoded, as their events (above).
                     _ => None,
                 },
                 EtmLayout::P4 => match id {
@@ -601,6 +678,17 @@ impl Device for Etm {
                 0x1fc => self.date,
                 _ => self.ram.read(off),
             },
+            _ if self.layout == EtmLayout::C61 => match off {
+                // EVT_ST0..3 at +0x1a8 (4 words, CLR interleaved), TASK_ST0..4 at
+                // +0x1c8 (soc_etm_reg.h:2597/4689), CLK_EN +0x1f0 falls to storage,
+                // DATE +0x1f4.
+                0x1a8..=0x1ef => {
+                    let r = off - 0x1a8;
+                    if r % 8 == 4 { 0 } else if r < 0x20 { self.evt_st[(r / 8) as usize] } else { self.task_st[((r - 0x20) / 8) as usize] }
+                }
+                0x1f4 => self.date,
+                _ => self.ram.read(off),
+            },
             _ if self.layout == EtmLayout::S31 => match off {
                 // EVT_ST0..12 at +0x1a8 (13 words, CLR interleaved), TASK_ST0..11 at
                 // +0x210 (12 words), CLK_EN +0x270 falls to storage, DATE +0x274.
@@ -626,9 +714,12 @@ impl Device for Etm {
             0x14 => self.set_enabled(1, v, false),
             0x18..=0x1a4 => {
                 let i = ((off - 0x18) / 8) as usize;
-                // S31 id fields are 9 bits (soc_etm_reg.h CH49_EVT_ID [8:0]); C6/P4 keep 8.
-                let value = (v & if self.layout == EtmLayout::S31 { 0x1ff } else { 0xff }) as u16;
-                if (off - 0x18).is_multiple_of(8) { self.evt[i] = value; } else { self.task[i] = value; }
+                // S31 id fields are 9 bits (soc_etm_reg.h CH49_EVT_ID [8:0]); the C61's
+                // event fields are 7 bits ([6:0], :1398) with 8-bit task fields (:1410);
+                // C6/P4/C5 keep 8.
+                let is_evt = (off - 0x18).is_multiple_of(8);
+                let value = (v & if self.layout == EtmLayout::S31 { 0x1ff } else if self.layout == EtmLayout::C61 && is_evt { 0x7f } else { 0xff }) as u16;
+                if is_evt { self.evt[i] = value; } else { self.task[i] = value; }
                 self.warned &= !(1u64 << i);
                 self.maybe_warn(i);
             }
@@ -640,6 +731,10 @@ impl Device for Etm {
                 let r = off - 0x1a8;
                 if r < 0x28 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x28) / 8) as usize] &= !v; }
             }
+            _ if self.layout == EtmLayout::C61 && (0x1a8..=0x1ef).contains(&off) && (off - 0x1a8) % 8 == 4 => {
+                let r = off - 0x1a8;
+                if r < 0x20 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x20) / 8) as usize] &= !v; }
+            }
             _ if self.layout == EtmLayout::S31 && (0x1a8..=0x26f).contains(&off) && (off - 0x1a8) % 8 == 4 => {
                 let r = off - 0x1a8;
                 if r < 0x68 { self.evt_st[(r / 8) as usize] &= !v; } else { self.task_st[((r - 0x68) / 8) as usize] &= !v; }
@@ -648,6 +743,7 @@ impl Device for Etm {
             0x1fc if self.layout == EtmLayout::C5 => self.date = v & 0x0fff_ffff,
             0x224 if self.layout == EtmLayout::P4 => self.date = v & 0x0fff_ffff,
             0x274 if self.layout == EtmLayout::S31 => self.date = v & 0x0fff_ffff,
+            0x1f4 if self.layout == EtmLayout::C61 => self.date = v & 0x0fff_ffff,
             _ => { self.ram.write(off, v); }
         }
         WriteEffect::NONE
@@ -736,6 +832,36 @@ mod tests {
         assert_eq!(p4.decode_task(141), Some(EtmTask::McpwmGenStop { group: 1 }), "P4 GEN_STOP g1 (:385)");
     }
 
+    /// GDMA completion events (IDF v5.5.4 soc_etm_source.h): C6/H2 IN_DONE 138..140,
+    /// IN_SUC_EOF 141..143, OUT_DONE 150..152, OUT_EOF 153..155, OUT_TOTAL_EOF 156..158
+    /// (:145-165); C5 the same families at 117..122 / 129..137 (:125-145). The FIFO
+    /// empty/full ids stay undecoded: the GDMA model has no counters for them.
+    #[test]
+    fn gdma_done_family_decodes_on_c6_and_c5() {
+        let c6 = Etm::new(EtmLayout::C6);
+        assert_eq!(c6.decode_event(138), Some(EtmEvent::GdmaInDone(0)));
+        assert_eq!(c6.decode_event(140), Some(EtmEvent::GdmaInDone(2)));
+        assert_eq!(c6.decode_event(141), Some(EtmEvent::GdmaInSucEof(0)));
+        assert_eq!(c6.decode_event(143), Some(EtmEvent::GdmaInSucEof(2)));
+        assert_eq!(c6.decode_event(144), None, "IN_FIFO_EMPTY has no counter");
+        assert_eq!(c6.decode_event(150), Some(EtmEvent::GdmaOutDone(0)));
+        assert_eq!(c6.decode_event(152), Some(EtmEvent::GdmaOutDone(2)));
+        assert_eq!(c6.decode_event(153), Some(EtmEvent::GdmaOutEof(0)));
+        assert_eq!(c6.decode_event(156), Some(EtmEvent::GdmaOutTotalEof(0)));
+        assert_eq!(c6.decode_event(158), Some(EtmEvent::GdmaOutTotalEof(2)));
+        assert_eq!(c6.decode_event(159), None, "OUT_FIFO_EMPTY has no counter");
+        let c5 = Etm::new(EtmLayout::C5);
+        assert_eq!(c5.decode_event(117), Some(EtmEvent::GdmaInDone(0)));
+        assert_eq!(c5.decode_event(119), Some(EtmEvent::GdmaInDone(2)));
+        assert_eq!(c5.decode_event(120), Some(EtmEvent::GdmaInSucEof(0)));
+        assert_eq!(c5.decode_event(129), Some(EtmEvent::GdmaOutDone(0)));
+        assert_eq!(c5.decode_event(131), Some(EtmEvent::GdmaOutDone(2)));
+        assert_eq!(c5.decode_event(132), Some(EtmEvent::GdmaOutEof(0)));
+        assert_eq!(c5.decode_event(135), Some(EtmEvent::GdmaOutTotalEof(0)));
+        assert_eq!(c5.decode_event(137), Some(EtmEvent::GdmaOutTotalEof(2)));
+        assert_eq!(c5.decode_event(138), None, "OUT_FIFO_EMPTY has no counter");
+    }
+
     #[test]
     fn c5_ids_status_and_date_match_headers() {
         // IDF v5.5.4 esp32c5 soc_etm_source.h: ZERO_DET 25/26 (:33-34), TG alarms 47..50
@@ -783,6 +909,49 @@ mod tests {
         assert_eq!(e.read(0x1b0), 0);
         e.write(0x1e4, 1 << 21);
         assert_eq!(e.read(0x1e0), 0);
+    }
+
+    #[test]
+    fn c61_ids_status_and_date_match_headers() {
+        // IDF v5.5.4 esp32c61 soc_etm_source.h: TG alarms 49..52 (:57-60), systimer
+        // 53..55 (:61-63), ADC thresholds 57..60 (:65-68); tasks TG 81..100
+        // (:191-210), ADC 101..104 (:211-214), GDMA starts 125/126/128/129 (:233-236).
+        let mut e = Etm::new(EtmLayout::C61);
+        assert_eq!(e.read(0x1f4), 36_737_361, "C61 DATE default (soc_etm_reg.h:7112)");
+        assert_eq!(e.decode_event(49), Some(EtmEvent::GptimerAlarm { group: 0, timer: 0 }));
+        assert_eq!(e.decode_event(52), Some(EtmEvent::GptimerAlarm { group: 1, timer: 1 }));
+        assert_eq!(e.decode_event(53), Some(EtmEvent::SystimerCmp(0)));
+        assert_eq!(e.decode_event(55), Some(EtmEvent::SystimerCmp(2)));
+        assert_eq!(e.decode_event(48), None, "48 is LEDC_EVT_TIMER3_CMP on C61 (:56), unmodelled here");
+        assert_eq!(e.decode_event(57), Some(EtmEvent::AdcAboveThresh(0)), "C61 EQ_ABOVE_THRESH0 (:65)");
+        assert_eq!(e.decode_event(60), Some(EtmEvent::AdcBelowThresh(1)));
+        assert_eq!(e.decode_event(61), None, "61 is ADC_EVT_RESULT_DONE0 on C61 (:69), not C6 MCPWM TEZ");
+        assert_eq!(e.decode_task(81), Some(EtmTask::GptimerStart { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(85), Some(EtmTask::GptimerCapture { group: 0, timer: 0 }));
+        assert_eq!(e.decode_task(86), Some(EtmTask::GptimerStart { group: 0, timer: 1 }));
+        assert_eq!(e.decode_task(91), Some(EtmTask::GptimerStart { group: 1, timer: 0 }));
+        assert_eq!(e.decode_task(100), Some(EtmTask::GptimerCapture { group: 1, timer: 1 }));
+        assert_eq!(e.decode_task(101), Some(EtmTask::AdcSample(0)));
+        assert_eq!(e.decode_task(104), Some(EtmTask::AdcStop(0)));
+        assert_eq!(e.decode_task(125), Some(EtmTask::GdmaInStart(0)));
+        assert_eq!(e.decode_task(129), Some(EtmTask::GdmaOutStart(1)));
+        assert_eq!(e.decode_task(127), None, "no GDMA task 127 in the C61 header (:233-236 gap)");
+        // Status words + DATE (soc_etm_reg.h: EVT_ST1 +0x1b0, TASK_ST2 +0x1d8):
+        // evt 49 in EVT_ST1 bit 17, task 81 in TASK_ST2 bit 17.
+        wire(&mut e, 1, 49, 81);
+        let _ = e.take_tasks(49);
+        assert_eq!(e.read(0x1b0) & (1 << 17), 1 << 17, "evt 49 in EVT_ST1");
+        assert_eq!(e.read(0x1d8) & (1 << 17), 1 << 17, "task 81 in TASK_ST2");
+        e.write(0x1b4, 1 << 17);
+        assert_eq!(e.read(0x1b0), 0);
+        e.write(0x1dc, 1 << 17);
+        assert_eq!(e.read(0x1d8), 0);
+        // Event ids mask to 7 bits on the C61 (soc_etm_reg.h CH0_EVT_ID [6:0] :1398);
+        // task ids keep 8 bits (:1410).
+        let mut m = Etm::new(EtmLayout::C61);
+        m.write(0x18, 200);
+        m.write(0x1c, 200);
+        assert_eq!((m.read(0x18), m.read(0x1c)), (200 & 0x7f, 200), "C61 evt 7 bits, task 8 bits");
     }
 
     #[test]

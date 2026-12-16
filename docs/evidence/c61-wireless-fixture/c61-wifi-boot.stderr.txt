@@ -1,0 +1,12 @@
+[emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
+[emu] ROM boot from reset vector 0x40000000
+
+[emu] stop: Halted — 4800000000 insns in 96.4s wall = 49.8 Minsn/s; emulated 30.000s (4800000000 cycles); 0 exceptions, 3014 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int3         18  sources [19]
+  core0 int4       2996  sources [52]
+
+[emu] blocks: 18212 built (1 cache flushes) core0, 0 (0) core1; jit: 0 compiled, 0 KB code
+core0: pc=0x4207dd24   mtvec=0x40800003 mcause=0x80000014 mepc=0x4207dd40 mstatus=0x00001889 insns=4800000000
+

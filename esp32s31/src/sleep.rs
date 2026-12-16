@@ -49,12 +49,15 @@
 //! deep-sleep timer) with RTC_TIMER LP_INT_RAW bit 31 (rtc_timer_reg.h:317,342).
 //! LP sleep requests are LP_CPU_PWR1.SLEEP_REQ (PMU+0x1b0 bit 31 WT,
 //! pmu_reg.h:3726,3730) gated by LP_CPU_PWR0 SLP_STALL_EN/SLP_RESET_EN
-//! (PMU+0x1ac bits 29/30, pmu_reg.h:3658). Named limits: LP_INTR block
-//! routing (DR_REG_LP_INTR_BASE) is not modelled — the pump presents irq 30
-//! when a PMU LP_INT raw&ena bit is set and mie bit 30 is on, mirroring the
-//! C5 single-vector contract; LP UART/IO/ETM wakeup sources have no modelled
-//! source yet; the LP clock rate is the C5 pump's 16 MHz (the LP clock-select
-//! registers are storage here, so the divider is a stated modelling choice).
+//! (PMU+0x1ac bits 29/30, pmu_reg.h:3658). The S31 LP core is not
+//! single-vector (no SOC_LP_CORE_SINGLE_INTERRUPT_VECTOR in soc_caps.h):
+//! the pump presents per-cause vectors from IDF v6.1
+//! lp_core/port/esp32s31/vector_table.S — PMU SW trigger cause 3, PMU generic
+//! cause 25, RTC_TIMER LP alarm cause 27 — each gated by its mie bit (the
+//! guest mask 0x3FFF0888, lp_core_interrupt.c:24,31, has bit 30 clear).
+//! Named limits: LP UART/IO/ETM wakeup sources have no modelled source yet;
+//! the LP clock rate is the C5 pump's 16 MHz (the LP clock-select registers
+//! are storage here, so the divider is a stated modelling choice).
 use crate::bus::S31Bus;
 
 pub(crate) const SLEEP_LIGHT: u8 = 1;
@@ -161,11 +164,20 @@ impl S31Bus {
         let mut left = steps.min(u32::MAX as u64) as u32;
         let mut cpu = self.lp_cpu.take().unwrap();
         while left > 0 {
-            // Presentation mirrors the C5 single-vector contract (module doc):
-            // a PMU LP_INT raw&ena bit with mie bit 30 on presents irq 30, which
-            // is also what lets WFI wake on a pending source.
-            let src = self.power.policy.lp_int_raw() & self.power.policy.lp_int_ena();
-            cpu.set_irq(if src != 0 && cpu.mie & (1 << 30) != 0 { Some(30) } else { None });
+            // Per-cause presentation, as on the P4 (the S31 is not single-vector:
+            // no SOC_LP_CORE_SINGLE_INTERRUPT_VECTOR in soc_caps.h, and the guest
+            // mie mask 0x3FFF0888 has bit 30 clear). Causes are the vector-table
+            // indices of IDF v6.1 lp_core/port/esp32s31/vector_table.S: PMU SW
+            // trigger (LP_INT bit 31) entry 3, PMU generic entry 25, RTC_TIMER
+            // LP alarm (LP_INT_ST bit 31) entry 27 — each gated by its mie bit,
+            // which is also what lets WFI wake on a pending source. Sources with
+            // no model here (LP UART, SPI, I2C, IO, ...) never present.
+            let pmu_st = self.power.policy.lp_int_raw() & self.power.policy.lp_int_ena();
+            let src = if pmu_st & (1 << 31) != 0 && cpu.mie & (1 << 3) != 0 { Some(3) }
+                else if pmu_st & !(1 << 31) != 0 && cpu.mie & (1 << 25) != 0 { Some(25) }
+                else if self.rtc_timer.lp_st() & (1 << 31) != 0 && cpu.mie & (1 << 27) != 0 { Some(27) }
+                else { None };
+            cpu.set_irq(src);
             if cpu.waiting && cpu.irq.is_none() {
                 // WFI with nothing pending: the LP clock runs on (mcycle keeps
                 // counting) but no instruction retires.

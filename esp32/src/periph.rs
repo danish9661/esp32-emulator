@@ -2270,6 +2270,7 @@ impl Peripherals {
         let uart = UartLayout {
             thrhd_mask: 0x7f,
             rxfifo_rst: 1 << 17,
+            loopback: 1 << 14, // UART_LOOPBACK, CONF0 bit 14 (esp32 uart_reg.h:692-696)
             rxfifo_cnt_mask: 0xff,
             autobaud_en: 0, // the classic chip has its own detector (ClassicUart)
             autobaud_regs: 0,

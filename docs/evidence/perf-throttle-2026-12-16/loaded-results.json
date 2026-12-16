@@ -1,0 +1,1011 @@
+{
+ "method": "taskset -c 0,1 emulator; 12 nice-10 hashlib workers pinned cores 2-13; workers killed and pgrep-verified after every chip batch; abort if MemAvailable<3072MiB (never triggered); load1 readings include sibling lanes",
+ "nativeLoaded": [
+  {
+   "key": {
+    "chip": "esp32",
+    "workload": "hello_world (classic)",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.9930486593843098,
+   "medianWallS": 10.07,
+   "medianUserS": 0.93,
+   "medianMaxRssMiB": 45.66,
+   "rates": [
+    0.9930486593843098
+   ],
+   "walls": [
+    10.07
+   ],
+   "users": [
+    0.93
+   ],
+   "rssMiB": [
+    45.66
+   ],
+   "insnsSeen": [
+    7060024
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6636,
+    "load1": 10.65
+   },
+   "preSample": {
+    "memAvailMiB": 6662,
+    "load1": 10.65
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--chip",
+    "esp32",
+    "--rom",
+    "$ROMDIR/esp32_rev300_rom.elf",
+    "--board",
+    "esp32dev",
+    "--boot",
+    "rom",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--flash-mb",
+    "16",
+    "--bootloader",
+    "web/wasm/fw/public/classic-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/classic-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/classic-hello_world.bin",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32",
+    "workload": "hello_world (classic)",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 10.506050605060505,
+   "medianWallS": 0.9550000000000001,
+   "medianUserS": 0.845,
+   "medianMaxRssMiB": 45.74,
+   "rates": [
+    9.900990099009901,
+    11.11111111111111
+   ],
+   "walls": [
+    1.01,
+    0.9
+   ],
+   "users": [
+    0.84,
+    0.85
+   ],
+   "rssMiB": [
+    45.84,
+    45.64
+   ],
+   "insnsSeen": [
+    7060024
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6339,
+    "load1": 10.97
+   },
+   "preSample": {
+    "memAvailMiB": 6350,
+    "load1": 10.18
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--chip",
+    "esp32",
+    "--rom",
+    "$ROMDIR/esp32_rev300_rom.elf",
+    "--board",
+    "esp32dev",
+    "--boot",
+    "rom",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--flash-mb",
+    "16",
+    "--bootloader",
+    "web/wasm/fw/public/classic-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/classic-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/classic-hello_world.bin",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c3",
+    "workload": "hello_world",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.9970089730807578,
+   "medianWallS": 10.03,
+   "medianUserS": 2.74,
+   "medianMaxRssMiB": 14.76,
+   "rates": [
+    0.9970089730807578
+   ],
+   "walls": [
+    10.03
+   ],
+   "users": [
+    2.74
+   ],
+   "rssMiB": [
+    14.76
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 5647,
+    "load1": 15.64
+   },
+   "preSample": {
+    "memAvailMiB": 6318,
+    "load1": 15.26
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-c3",
+    "--rom",
+    "$ROMDIR/esp32c3_rev3_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--bootloader",
+    "web/wasm/fw/public/c3-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/c3-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/c3-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c3",
+    "workload": "hello_world",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 3.5103785103785103,
+   "medianWallS": 2.875,
+   "medianUserS": 2.59,
+   "medianMaxRssMiB": 14.61,
+   "rates": [
+    3.846153846153846,
+    3.174603174603175
+   ],
+   "walls": [
+    2.6,
+    3.15
+   ],
+   "users": [
+    2.42,
+    2.76
+   ],
+   "rssMiB": [
+    14.47,
+    14.75
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6542,
+    "load1": 14.94
+   },
+   "preSample": {
+    "memAvailMiB": 6562,
+    "load1": 14.67
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-c3",
+    "--rom",
+    "$ROMDIR/esp32c3_rev3_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--bootloader",
+    "web/wasm/fw/public/c3-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/c3-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/c3-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c6",
+    "workload": "hello_world",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.9970089730807578,
+   "medianWallS": 10.03,
+   "medianUserS": 3.06,
+   "medianMaxRssMiB": 14.47,
+   "rates": [
+    0.9970089730807578
+   ],
+   "walls": [
+    10.03
+   ],
+   "users": [
+    3.06
+   ],
+   "rssMiB": [
+    14.47
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 5572,
+    "load1": 17.4
+   },
+   "preSample": {
+    "memAvailMiB": 5614,
+    "load1": 17.09
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-c6",
+    "--rom",
+    "$ROMDIR/esp32c6_rev0_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--bootloader",
+    "web/wasm/fw/public/c6-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/c6-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/c6-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c6",
+    "workload": "hello_world",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 3.322259136212625,
+   "medianWallS": 3.01,
+   "medianUserS": 2.935,
+   "medianMaxRssMiB": 14.32,
+   "rates": [
+    3.322259136212625,
+    3.322259136212625
+   ],
+   "walls": [
+    3.01,
+    3.01
+   ],
+   "users": [
+    2.94,
+    2.93
+   ],
+   "rssMiB": [
+    14.23,
+    14.41
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 5588,
+    "load1": 16.58
+   },
+   "preSample": {
+    "memAvailMiB": 5658,
+    "load1": 16.54
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-c6",
+    "--rom",
+    "$ROMDIR/esp32c6_rev0_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--bootloader",
+    "web/wasm/fw/public/c6-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/c6-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/c6-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c61",
+    "workload": "c61-core fixture (merged, active)",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 1.0,
+   "medianWallS": 10.0,
+   "medianUserS": 2.27,
+   "medianMaxRssMiB": 15.05,
+   "rates": [
+    1.0
+   ],
+   "walls": [
+    10.0
+   ],
+   "users": [
+    2.27
+   ],
+   "rssMiB": [
+    15.05
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 7218,
+    "load1": 16.83
+   },
+   "preSample": {
+    "memAvailMiB": 7289,
+    "load1": 16.83
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--chip",
+    "c61",
+    "--rom",
+    "~/.espressif/tools/esp-rom-elfs/<round>/esp32c61_rev100_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--flash-image",
+    "esp32c61/firmware/c61-core-merged.bin",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32c61",
+    "workload": "c61-core fixture (merged, active)",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 3,
+   "medianEmuRate": 3.144654088050314,
+   "medianWallS": 3.18,
+   "medianUserS": 2.64,
+   "medianMaxRssMiB": 15.02,
+   "rates": [
+    2.9673590504451037,
+    3.144654088050314,
+    3.225806451612903
+   ],
+   "walls": [
+    3.37,
+    3.18,
+    3.1
+   ],
+   "users": [
+    2.64,
+    2.75,
+    2.64
+   ],
+   "rssMiB": [
+    15.0,
+    15.02,
+    15.05
+   ],
+   "insnsSeen": [
+    1600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 7183,
+    "load1": 17.74
+   },
+   "preSample": {
+    "memAvailMiB": 6884,
+    "load1": 17.74
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--chip",
+    "c61",
+    "--rom",
+    "~/.espressif/tools/esp-rom-elfs/<round>/esp32c61_rev100_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "4",
+    "--flash-image",
+    "esp32c61/firmware/c61-core-merged.bin",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32p4",
+    "workload": "hello_world",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.5076142131979695,
+   "medianWallS": 19.7,
+   "medianUserS": 18.84,
+   "medianMaxRssMiB": 12.0,
+   "rates": [
+    0.5076142131979695
+   ],
+   "walls": [
+    19.7
+   ],
+   "users": [
+    18.84
+   ],
+   "rssMiB": [
+    12.0
+   ],
+   "insnsSeen": [
+    3600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 7796,
+    "load1": 21.04
+   },
+   "preSample": {
+    "memAvailMiB": 7853,
+    "load1": 21.04
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-p4",
+    "--rom",
+    "$ROMDIR/esp32p4_rev0_rom.elf",
+    "--flash-mb",
+    "2",
+    "--bootloader",
+    "web/wasm/fw/public/p4-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/p4-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/p4-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32p4",
+    "workload": "hello_world",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 0.5203140342159591,
+   "medianWallS": 19.225,
+   "medianUserS": 18.78,
+   "medianMaxRssMiB": 12.01,
+   "rates": [
+    0.529380624669137,
+    0.5112474437627812
+   ],
+   "walls": [
+    18.89,
+    19.56
+   ],
+   "users": [
+    18.38,
+    19.18
+   ],
+   "rssMiB": [
+    12.07,
+    11.95
+   ],
+   "insnsSeen": [
+    3600000000
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6129,
+    "load1": 23.94
+   },
+   "preSample": {
+    "memAvailMiB": 6095,
+    "load1": 24.37
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-p4",
+    "--rom",
+    "$ROMDIR/esp32p4_rev0_rom.elf",
+    "--flash-mb",
+    "2",
+    "--bootloader",
+    "web/wasm/fw/public/p4-hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/p4-hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/p4-hello_world.bin",
+    "--no-dump",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32s3",
+    "workload": "hello_world",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.9960159362549802,
+   "medianWallS": 10.04,
+   "medianUserS": 0.52,
+   "medianMaxRssMiB": 25.98,
+   "rates": [
+    0.9960159362549802
+   ],
+   "walls": [
+    10.04
+   ],
+   "users": [
+    0.52
+   ],
+   "rssMiB": [
+    25.98
+   ],
+   "insnsSeen": [
+    6227104
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6610,
+    "load1": 13.42
+   },
+   "preSample": {
+    "memAvailMiB": 6633,
+    "load1": 13.02
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--rom",
+    "$ROMDIR/esp32s3_rev0_rom.elf",
+    "--board",
+    "none",
+    "--boot",
+    "rom",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--bootloader",
+    "web/wasm/fw/public/hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/hello_world.bin",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32s3",
+    "workload": "hello_world",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 18.620689655172413,
+   "medianWallS": 0.54,
+   "medianUserS": 0.38,
+   "medianMaxRssMiB": 26.14,
+   "rates": [
+    20.0,
+    17.24137931034483
+   ],
+   "walls": [
+    0.5,
+    0.58
+   ],
+   "users": [
+    0.39,
+    0.37
+   ],
+   "rssMiB": [
+    26.2,
+    26.08
+   ],
+   "insnsSeen": [
+    6227104
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6908,
+    "load1": 13.02
+   },
+   "preSample": {
+    "memAvailMiB": 7012,
+    "load1": 12.41
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim",
+    "--rom",
+    "$ROMDIR/esp32s3_rev0_rom.elf",
+    "--board",
+    "none",
+    "--boot",
+    "rom",
+    "--no-dump",
+    "--console",
+    "uart0",
+    "--bootloader",
+    "web/wasm/fw/public/hello-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/hello-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/hello_world.bin",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32s31",
+    "workload": "hello_world (16MiB flash)",
+    "mode": "realtime1x-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.5151983513652756,
+   "medianWallS": 19.41,
+   "medianUserS": 15.72,
+   "medianMaxRssMiB": 57.34,
+   "rates": [
+    0.5151983513652756
+   ],
+   "walls": [
+    19.41
+   ],
+   "users": [
+    15.72
+   ],
+   "rssMiB": [
+    57.34
+   ],
+   "insnsSeen": [
+    6398072256
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6731,
+    "load1": 23.96
+   },
+   "preSample": {
+    "memAvailMiB": 6351,
+    "load1": 23.96
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-s31",
+    "--rom",
+    "$ROMDIR/esp32s31_rev0_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "16",
+    "--console",
+    "uart0",
+    "--no-dump",
+    "--bootloader",
+    "esp32s31/firmware/s31-hello-bootloader.bin",
+    "--ptable",
+    "esp32s31/firmware/s31-hello-ptable.bin",
+    "--app",
+    "esp32s31/firmware/s31-hello_world.bin",
+    "--max-seconds",
+    "10",
+    "--realtime"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32s31",
+    "workload": "hello_world (16MiB flash)",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 2,
+   "medianEmuRate": 0.543465907329764,
+   "medianWallS": 18.409999999999997,
+   "medianUserS": 14.02,
+   "medianMaxRssMiB": 57.01,
+   "rates": [
+    0.5558643690939411,
+    0.5310674455655868
+   ],
+   "walls": [
+    17.99,
+    18.83
+   ],
+   "users": [
+    13.69,
+    14.35
+   ],
+   "rssMiB": [
+    57.17,
+    56.84
+   ],
+   "insnsSeen": [
+    6398072256
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 6727,
+    "load1": 19.22
+   },
+   "preSample": {
+    "memAvailMiB": 6801,
+    "load1": 17.68
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-s31",
+    "--rom",
+    "$ROMDIR/esp32s31_rev0_rom.elf",
+    "--boot",
+    "rom",
+    "--flash-mb",
+    "16",
+    "--console",
+    "uart0",
+    "--no-dump",
+    "--bootloader",
+    "esp32s31/firmware/s31-hello-bootloader.bin",
+    "--ptable",
+    "esp32s31/firmware/s31-hello-ptable.bin",
+    "--app",
+    "esp32s31/firmware/s31-hello_world.bin",
+    "--max-seconds",
+    "10"
+   ]
+  },
+  {
+   "key": {
+    "chip": "esp32s31",
+    "workload": "s31-mosaico-demo (active, LVGL)",
+    "mode": "uncapped-loaded",
+    "requestedEmuSecs": 10
+   },
+   "reps": 1,
+   "medianEmuRate": 0.16711229946524064,
+   "medianWallS": 59.84,
+   "medianUserS": 58.88,
+   "medianMaxRssMiB": 74.32,
+   "rates": [
+    0.16711229946524064
+   ],
+   "walls": [
+    59.84
+   ],
+   "users": [
+    58.88
+   ],
+   "rssMiB": [
+    74.32
+   ],
+   "insnsSeen": [
+    6385595456
+   ],
+   "emuSecsSeen": [
+    10.0
+   ],
+   "gate": null,
+   "duringSample": {
+    "memAvailMiB": 7323,
+    "load1": 18.88
+   },
+   "preSample": {
+    "memAvailMiB": 7271,
+    "load1": 18.88
+   },
+   "argvRel": [
+    "taskset",
+    "-c",
+    "0,1",
+    "/usr/bin/time",
+    "-v",
+    ".tmp-vitest/cargo-target/release/esp32sim-s31",
+    "--rom",
+    "$ROMDIR/esp32s31_rev0_rom.elf",
+    "--boot",
+    "rom",
+    "--board",
+    "mosaico",
+    "--flash-mb",
+    "16",
+    "--imu-motion",
+    "1",
+    "--no-dump",
+    "--console",
+    "usb",
+    "--bootloader",
+    "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+    "--ptable",
+    "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+    "--app",
+    "web/wasm/fw/public/s31-mosaico-demo.bin",
+    "--max-seconds",
+    "10"
+   ]
+  }
+ ]
+}

@@ -1,0 +1,16 @@
+[emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
+[emu] ROM boot from reset vector 0x40000000
+[emu] --exit-on "C61WIFI_DONE" matched on usb at t=9.830s
+
+[emu] stop: Halted — 1572732928 insns in 2.8s wall = 562.2 Minsn/s; emulated 9.830s (1572732928 cycles); 0 exceptions, 1545 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int1         44  sources [0,2]
+  core0 int2        117  sources [54]
+  core0 int3        405  sources [19]
+  core0 int4        979  sources [52]
+
+[emu] wifi: 44 frames sent by the station, 0 received (0 dropped: no descriptor)
+[emu] blocks: 55383 built (1 cache flushes) core0, 0 (0) core1; jit: 0 compiled, 0 KB code
+core0: pc=0x4080599c   mtvec=0x40800003 mcause=0x80000013 mepc=0x4080599c mstatus=0x00001889 insns=1572732928
+

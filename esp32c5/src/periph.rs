@@ -1924,6 +1924,15 @@ impl Peripherals {
         // [above0, above1, below0, below1] from SarAdc::monitor_compare).
         let th = std::mem::take(&mut self.adc.etm_thres_fires);
         if on { for (i, &f) in th.iter().enumerate() { for _ in 0..f { changed |= self.etm_fire((91 + i) as u16); } } }
+        // GDMA done family at the C5 ids (soc_etm_source.h:125-145): per
+        // channel OUT_DONE 129+c, OUT_EOF 132+c, OUT_TOTAL_EOF 135+c;
+        // IN_DONE 117+c, IN_SUC_EOF 120+c. Counters drain unconditionally.
+        for ch in 0..3 {
+            let f = std::mem::take(&mut self.gdma.gdma.out[ch].etm_fires);
+            if on { for _ in 0..f[0] { changed |= self.etm_fire((129 + ch) as u16); } for _ in 0..f[1] { changed |= self.etm_fire((132 + ch) as u16); } for _ in 0..f[2] { changed |= self.etm_fire((135 + ch) as u16); } }
+            let f = std::mem::take(&mut self.gdma.gdma.inp[ch].etm_fires);
+            if on { for _ in 0..f[0] { changed |= self.etm_fire((117 + ch) as u16); } for _ in 0..f[1] { changed |= self.etm_fire((120 + ch) as u16); } }
+        }
         if on && !self.gpio.input_changes.is_empty() {
             let mut ids: Vec<u8> = Vec::new();
             for &(pin, level) in &self.gpio.input_changes {

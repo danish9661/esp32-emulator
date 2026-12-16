@@ -1,0 +1,625 @@
+{
+ "title": "esp32sim hello-demo perf snapshot: md vs fork/md (2026-12-16)",
+ "question": "AGENTS.md perf rule: after bus/device_set!/interrupt/per-tick changes, compare median CPU time against baseline on the hello demos with identical instruction counts. Baseline fork/md vs current md tip.",
+ "revisions": {
+  "baseline_fork_md": "e02f556af1cb58a5cf5069b3c26b6d8abdcbacde",
+  "current_md_built": "706e41a4e2f1cc82a60348b19a7fcad60618ba8e",
+  "md_at_spawn": "5dcc42d18454f126826e5fdecbc73e676eea930f",
+  "md_movement_note": "md advanced 5dcc42d1 -> 706e41a4 during the session (one commit, wasm bridge rebuild only: wasm/esp32sim-bridge.wasm, wasm/openhw-bridge-exports.json). Native CLI build inputs identical; built 706e41a4."
+ },
+ "builds": {
+  "command": "cargo build --release -p esp32sim --bin esp32sim --bin esp32sim-c3 --bin esp32sim-c6",
+  "env": "CARGO_BUILD_JOBS=2; CARGO_TARGET_DIR=<worktree>/.tmp-vitest/target; TMPDIR/TEMP/TMP=<worktree>/.tmp-vitest",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)",
+  "profile": "release (optimized + debuginfo, workspace default), identical both sides",
+  "isolation": "separate scratch worktree per revision; target deleted between builds; the three binaries copied to scratch perf-bins-{md,base}/ before deletion so ABBA timing could interleave both revisions (no shared cargo target)",
+  "subset_note": "`--bins` would also build esp32sim-p4/-s31/-c5, unused by these demos; only the three needed binaries were built (esp32sim serves S3 default and classic via --chip esp32).",
+  "binaries": {
+   "md": {
+    "esp32sim": {
+     "sha256": "e534b6988b0034664941591f5dcc9a3c8a0a160618e368aef904e9b410473bdf",
+     "bytes": 46581680
+    },
+    "esp32sim-c3": {
+     "sha256": "007968803be8873be27b9b55c7f7c6a741ff5dd14724fa44e0b8a459794b420c",
+     "bytes": 46581768
+    },
+    "esp32sim-c6": {
+     "sha256": "5ecc90f030da106a396d2cd01321ac143695cf9e4d0cfd1341eec51e1cb7cafe",
+     "bytes": 46581768
+    }
+   },
+   "base": {
+    "esp32sim": {
+     "sha256": "ab16c33a67a9beea437f1b1dd15134b5260f9cb7f3286522ceb8c30676ab9480",
+     "bytes": 46436200
+    },
+    "esp32sim-c3": {
+     "sha256": "dffebf8898104be6ff607f83386c4c2c78f1acf26e62c87c5fad3d45558f5fbd",
+     "bytes": 46436280
+    },
+    "esp32sim-c6": {
+     "sha256": "ea1b2be56eeee92ca075bb104bdfeb260621dd4e267fb5b1c67ff1035b9725fb",
+     "bytes": 46436280
+    }
+   }
+  },
+  "target_bytes": 263192576
+ },
+ "inputs_sha256": {
+  "web/wasm/fw/esp32s3_rev0_rom.elf": "c0ce0f338d1de1bdc6efbef1591779a2a42c1ab7d759d3c6ae8ae63a7dd34cfd",
+  "web/wasm/fw/esp32c3_rev3_rom.elf": "19ac22e08707df926fb0cf4c54795d4067b983fae8635f396ded173a6d78fc3c",
+  "web/wasm/fw/esp32c6_rev0_rom.elf": "788e1d38724aeb8fd974fa10c4a7b089c02627d35342ce84b9e0b12b239f3551",
+  "web/wasm/fw/esp32_rev300_rom.elf": "920b70635440517866aab2230964a570d2cf2b676658d93c52fbac108c1cca31",
+  "web/wasm/fw/public/hello-bootloader.bin": "7efecb4df4463ece11ab286068a505ecd174f66fd4aacc53d887fcb9c18f0579",
+  "web/wasm/fw/public/hello-ptable.bin": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+  "web/wasm/fw/public/hello_world.bin": "d9142e72453e8b71f6903f4dd869a4ee09c34d94cfafcb4f4309f8d2bf9040c9",
+  "web/wasm/fw/public/classic-hello-bootloader.bin": "faa4ac0961a9ec6c02d865c874c82bfe0a01225491b89d54fe4b7393f712be2a",
+  "web/wasm/fw/public/classic-hello-ptable.bin": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+  "web/wasm/fw/public/classic-hello_world.bin": "fa4307fe9545e6599155ac38ad61205946b3f56e92890ad10a69c1592e120cdd",
+  "web/wasm/fw/public/c3-hello-bootloader.bin": "3eaeaa5fb91d462a6ce6dbd8f8d488c8dc059216bc5841e50b784aea8348eb7b",
+  "web/wasm/fw/public/c3-hello-ptable.bin": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+  "web/wasm/fw/public/c3-hello_world.bin": "3fd8606fd2fb10d2387ed4d238e16e7f80cd4832f380da02f0128f7bf4e0e8be",
+  "web/wasm/fw/public/c6-hello-bootloader.bin": "88fd358b406ebc874cda1f4d14c1fd50d37cd064a1826192ee275ce67741ff75",
+  "web/wasm/fw/public/c6-hello-ptable.bin": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820",
+  "web/wasm/fw/public/c6-hello_world.bin": "e302a3769d3122759ea85ed6caff857da36f558f83f9bf0eb652276657de0131",
+  "web/wasm/fw/public/pocket-tank-bootloader.bin": "9556d59f3a10f6b04fa6d75f3142a66034339afafffbd4bbc3d9a127eaa73859",
+  "web/wasm/fw/public/pocket-tank-ptable.bin": "7af5b28608c91167e00778b7f20622f3b47849efebeb3e64117162d73f3e0508",
+  "web/wasm/fw/public/pocket-tank.bin": "443dd24aed14a509e6df597eb3a02635cc07e0fbee6f04db85a62f4d4dadb113"
+ },
+ "pocket_model_sha256": "b200bf87c78dc85c4d727f68941ac0b83cced9827037cc169cd2122d71002c2a",
+ "pocket_model_source": "mediacutlet/pocket-tank 5cc33b1adf4076315b805e94129b295570a45b39 model/out/model_q4.bin via tools/fetch-pocket-tank.sh URL, SHA-256 verified (file under web/wasm/fw/local/ by that script; fetched copy kept in scratch)",
+ "method": {
+  "timing": "/usr/bin/time -p per CONTRIBUTING.md Speed section; reported statistic is median user (CPU) seconds over 15 runs per side",
+  "order": "ABBA pairs (odd pairs md->base, even pairs base->md) plus one untimed warmup run per side before each batch; 30 timed runs per demo",
+  "workload_scaling": "Golden --max-seconds 3 runs measure 0.08-0.42s user (centisecond quantization too coarse). Timed workloads scale --max-seconds per demo (180s Xtensa hellos crossing esp_restart cycles, 30s RISC-V hellos per CONTRIBUTING example, 5s pocket-tank) targeting 3-19s user. Identical argv both sides.",
+  "equality_proof": "per run: total insns parsed from the [emu] stop: line (core0+core1 on dual-core) and SHA-256 of guest stdout; a demo is valid only if all 30 runs share one insn count, one stdout hash, exit 0, no timeout",
+  "quiet_gate": "before each batch, two consecutive samples >=10s apart with MemAvailable >=4096MiB, PSI memory full avg10 <=2, load1 <=12 (poll <=15min, else BLOCKED-env); gate samples and end-of-batch env recorded per demo",
+  "firmware_inputs": "one identical byte set for both revisions (main tree web/wasm/fw files; mask ROM ELFs are untracked so worktrees do not carry them), hashes above"
+ },
+ "demos": {
+  "classic": {
+   "label": "Classic ESP32 hello_world (esp32sim --chip esp32)",
+   "binary": "esp32sim",
+   "max_seconds_emulated": 180,
+   "argv": "esp32sim --chip esp32 --rom web/wasm/fw/esp32_rev300_rom.elf --board esp32dev --boot rom --no-dump --console uart0 --flash-mb 16 --bootloader web/wasm/fw/public/classic-hello-bootloader.bin --ptable web/wasm/fw/public/classic-hello-ptable.bin --app web/wasm/fw/public/classic-hello_world.bin --max-seconds 180",
+   "invocation": "/usr/bin/time -p <binary> --chip esp32 --rom web/wasm/fw/esp32_rev300_rom.elf --board esp32dev --boot rom --no-dump --console uart0 --flash-mb 16 --bootloader web/wasm/fw/public/classic-hello-bootloader.bin --ptable web/wasm/fw/public/classic-hello-ptable.bin --app web/wasm/fw/public/classic-hello_world.bin --max-seconds 180",
+   "insns_each_run": 122549300,
+   "stdout_sha256_each_run": "610d098a244702ae9e1523ca226f78147f0429f90e806f9bf6c3930a37313f1c",
+   "valid": true,
+   "insns_equal": true,
+   "stdout_equal": true,
+   "md": {
+    "n": 15,
+    "median_user_s": 5.62,
+    "min_user_s": 5.01,
+    "max_user_s": 5.86,
+    "median_real_s": 5.66,
+    "user_s_run_order": [
+     5.01,
+     5.57,
+     5.62,
+     5.51,
+     5.58,
+     5.67,
+     5.67,
+     5.86,
+     5.65,
+     5.21,
+     5.34,
+     5.23,
+     5.84,
+     5.67,
+     5.77
+    ]
+   },
+   "base": {
+    "n": 15,
+    "median_user_s": 5.55,
+    "min_user_s": 5.17,
+    "max_user_s": 6.18,
+    "median_real_s": 5.58,
+    "user_s_run_order": [
+     5.78,
+     6.03,
+     5.21,
+     5.59,
+     5.92,
+     6.18,
+     5.34,
+     5.17,
+     5.34,
+     5.46,
+     5.51,
+     5.42,
+     5.77,
+     5.98,
+     5.55
+    ]
+   },
+   "delta_pct_md_vs_base": 1.2612612612612664,
+   "gate_samples": [
+    {
+     "load1": 11.0,
+     "mem_avail_mib": 6899.81640625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 1.66,
+     "epoch": 1797389148.8445199
+    },
+    {
+     "load1": 10.23,
+     "mem_avail_mib": 5999.97265625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.61,
+     "epoch": 1797389158.8448644
+    }
+   ],
+   "end_env": {
+    "load1": 5.38,
+    "mem_avail_mib": 6492.9140625,
+    "psi_mem_full_avg10": 0.0,
+    "psi_cpu_some_avg10": 0.04,
+    "epoch": 1797389338.6015933
+   }
+  },
+  "s3hello": {
+   "label": "ESP32-S3 hello_world",
+   "binary": "esp32sim",
+   "max_seconds_emulated": 180,
+   "argv": "esp32sim --rom web/wasm/fw/esp32s3_rev0_rom.elf --board none --boot rom --no-dump --console uart0 --bootloader web/wasm/fw/public/hello-bootloader.bin --ptable web/wasm/fw/public/hello-ptable.bin --app web/wasm/fw/public/hello_world.bin --max-seconds 180",
+   "invocation": "/usr/bin/time -p <binary> --rom web/wasm/fw/esp32s3_rev0_rom.elf --board none --boot rom --no-dump --console uart0 --bootloader web/wasm/fw/public/hello-bootloader.bin --ptable web/wasm/fw/public/hello-ptable.bin --app web/wasm/fw/public/hello_world.bin --max-seconds 180",
+   "insns_each_run": 108855732,
+   "stdout_sha256_each_run": "a5aadc270498c77453e21bf1ac51b6f9b88b341f01e9d67ea0c111014d1a8cd2",
+   "valid": true,
+   "insns_equal": true,
+   "stdout_equal": true,
+   "md": {
+    "n": 15,
+    "median_user_s": 3.14,
+    "min_user_s": 2.88,
+    "max_user_s": 3.58,
+    "median_real_s": 3.16,
+    "user_s_run_order": [
+     2.88,
+     3.51,
+     3.14,
+     3.58,
+     3.43,
+     3.32,
+     3.35,
+     3.17,
+     2.88,
+     3.13,
+     3.0,
+     2.96,
+     2.94,
+     3.01,
+     3.15
+    ]
+   },
+   "base": {
+    "n": 15,
+    "median_user_s": 2.92,
+    "min_user_s": 2.72,
+    "max_user_s": 3.29,
+    "median_real_s": 2.95,
+    "user_s_run_order": [
+     2.72,
+     2.85,
+     3.09,
+     3.29,
+     3.26,
+     3.22,
+     3.19,
+     3.02,
+     2.92,
+     2.92,
+     2.83,
+     2.86,
+     2.84,
+     2.87,
+     3.13
+    ]
+   },
+   "delta_pct_md_vs_base": 7.534246575342472,
+   "gate_samples": [
+    {
+     "load1": 5.09,
+     "mem_avail_mib": 6491.87109375,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.01,
+     "epoch": 1797389349.7627766
+    },
+    {
+     "load1": 4.85,
+     "mem_avail_mib": 5861.390625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.3,
+     "epoch": 1797389359.763138
+    }
+   ],
+   "end_env": {
+    "load1": 5.84,
+    "mem_avail_mib": 3618.19921875,
+    "psi_mem_full_avg10": 0.0,
+    "psi_cpu_some_avg10": 0.0,
+    "epoch": 1797389459.1507654
+   }
+  },
+  "c3hello": {
+   "label": "ESP32-C3 c3-hello",
+   "binary": "esp32sim-c3",
+   "max_seconds_emulated": 30,
+   "argv": "esp32sim-c3 --rom web/wasm/fw/esp32c3_rev3_rom.elf --boot rom --flash-mb 4 --mac 3c:84:27:b6:a7:1c --reset-cause 0x15 --strap 0xd --no-dump --bootloader web/wasm/fw/public/c3-hello-bootloader.bin --ptable web/wasm/fw/public/c3-hello-ptable.bin --app web/wasm/fw/public/c3-hello_world.bin --max-seconds 30",
+   "invocation": "/usr/bin/time -p <binary> --rom web/wasm/fw/esp32c3_rev3_rom.elf --boot rom --flash-mb 4 --mac 3c:84:27:b6:a7:1c --reset-cause 0x15 --strap 0xd --no-dump --bootloader web/wasm/fw/public/c3-hello-bootloader.bin --ptable web/wasm/fw/public/c3-hello-ptable.bin --app web/wasm/fw/public/c3-hello_world.bin --max-seconds 30",
+   "insns_each_run": 4800000000,
+   "stdout_sha256_each_run": "8309ca5b5f5c31c9e4c071bec5f31b5394ffd84acc38b453acd35928e5d49d09",
+   "valid": true,
+   "insns_equal": true,
+   "stdout_equal": true,
+   "md": {
+    "n": 15,
+    "median_user_s": 3.37,
+    "min_user_s": 2.92,
+    "max_user_s": 5.09,
+    "median_real_s": 3.39,
+    "user_s_run_order": [
+     2.92,
+     3.92,
+     4.08,
+     2.92,
+     3.19,
+     3.25,
+     3.12,
+     3.03,
+     3.08,
+     4.98,
+     4.78,
+     4.23,
+     5.09,
+     3.58,
+     3.37
+    ]
+   },
+   "base": {
+    "n": 15,
+    "median_user_s": 3.24,
+    "min_user_s": 2.93,
+    "max_user_s": 5.49,
+    "median_real_s": 3.26,
+    "user_s_run_order": [
+     2.93,
+     3.04,
+     5.49,
+     3.01,
+     3.24,
+     3.24,
+     3.04,
+     3.08,
+     3.14,
+     4.75,
+     4.57,
+     3.71,
+     4.66,
+     5.26,
+     3.46
+    ]
+   },
+   "delta_pct_md_vs_base": 4.012345679012342,
+   "gate_samples": [
+    {
+     "load1": 5.84,
+     "mem_avail_mib": 3603.5390625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.0,
+     "epoch": 1797389459.220142
+    },
+    {
+     "load1": 5.86,
+     "mem_avail_mib": 3669.20703125,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.0,
+     "epoch": 1797389469.2204447
+    },
+    {
+     "load1": 5.57,
+     "mem_avail_mib": 5953.640625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.0,
+     "epoch": 1797389479.2208028
+    },
+    {
+     "load1": 5.33,
+     "mem_avail_mib": 5465.81640625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.08,
+     "epoch": 1797389489.2210867
+    }
+   ],
+   "end_env": {
+    "load1": 14.52,
+    "mem_avail_mib": 8198.71484375,
+    "psi_mem_full_avg10": 0.0,
+    "psi_cpu_some_avg10": 10.27,
+    "epoch": 1797389609.9601393
+   }
+  },
+  "c6hello": {
+   "label": "ESP32-C6 c6-hello",
+   "binary": "esp32sim-c6",
+   "max_seconds_emulated": 30,
+   "argv": "esp32sim-c6 --rom web/wasm/fw/esp32c6_rev0_rom.elf --boot rom --flash-mb 4 --mac dc:1e:d5:6e:8c:dc --reset-cause 0x15 --strap 0x6e --no-dump --bootloader web/wasm/fw/public/c6-hello-bootloader.bin --ptable web/wasm/fw/public/c6-hello-ptable.bin --app web/wasm/fw/public/c6-hello_world.bin --max-seconds 30",
+   "invocation": "/usr/bin/time -p <binary> --rom web/wasm/fw/esp32c6_rev0_rom.elf --boot rom --flash-mb 4 --mac dc:1e:d5:6e:8c:dc --reset-cause 0x15 --strap 0x6e --no-dump --bootloader web/wasm/fw/public/c6-hello-bootloader.bin --ptable web/wasm/fw/public/c6-hello-ptable.bin --app web/wasm/fw/public/c6-hello_world.bin --max-seconds 30",
+   "insns_each_run": 4800000000,
+   "stdout_sha256_each_run": "e81b762a67179d7c1194ab82a0e86d4ad0ae06ecdfa1f9b486a70f6dd821dc4c",
+   "valid": true,
+   "insns_equal": true,
+   "stdout_equal": true,
+   "md": {
+    "n": 15,
+    "median_user_s": 4.52,
+    "min_user_s": 3.41,
+    "max_user_s": 6.09,
+    "median_real_s": 4.54,
+    "user_s_run_order": [
+     6.09,
+     4.5,
+     5.14,
+     4.88,
+     4.55,
+     4.52,
+     6.0,
+     4.41,
+     5.32,
+     5.16,
+     4.14,
+     3.94,
+     3.41,
+     3.58,
+     3.98
+    ]
+   },
+   "base": {
+    "n": 15,
+    "median_user_s": 4.95,
+    "min_user_s": 3.44,
+    "max_user_s": 5.9,
+    "median_real_s": 4.98,
+    "user_s_run_order": [
+     5.7,
+     5.05,
+     5.64,
+     5.23,
+     4.14,
+     4.09,
+     5.9,
+     5.56,
+     5.79,
+     4.95,
+     3.85,
+     3.58,
+     3.47,
+     3.44,
+     4.14
+    ]
+   },
+   "delta_pct_md_vs_base": -8.6868686868687,
+   "gate_samples": [
+    {
+     "load1": 13.91,
+     "mem_avail_mib": 5943.546875,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 7.09,
+     "epoch": 1797389615.9860454
+    },
+    {
+     "load1": 12.92,
+     "mem_avail_mib": 4976.61328125,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 3.34,
+     "epoch": 1797389625.9864132
+    },
+    {
+     "load1": 11.94,
+     "mem_avail_mib": 4198.83203125,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 1.23,
+     "epoch": 1797389635.9868069
+    },
+    {
+     "load1": 11.16,
+     "mem_avail_mib": 3093.21875,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.45,
+     "epoch": 1797389645.9871886
+    },
+    {
+     "load1": 10.21,
+     "mem_avail_mib": 2971.484375,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.16,
+     "epoch": 1797389655.9875512
+    },
+    {
+     "load1": 9.71,
+     "mem_avail_mib": 5370.2578125,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.06,
+     "epoch": 1797389665.9878907
+    },
+    {
+     "load1": 9.28,
+     "mem_avail_mib": 5024.44921875,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.02,
+     "epoch": 1797389675.988318
+    }
+   ],
+   "end_env": {
+    "load1": 12.17,
+    "mem_avail_mib": 7168.703125,
+    "psi_mem_full_avg10": 0.0,
+    "psi_cpu_some_avg10": 0.67,
+    "epoch": 1797389826.0983903
+   }
+  },
+  "pocket": {
+   "label": "Pocket-tank (ESP32-S3 inference, waveshare-amoled18-v2 board)",
+   "binary": "esp32sim",
+   "max_seconds_emulated": 5,
+   "argv": "esp32sim --rom web/wasm/fw/esp32s3_rev0_rom.elf --board waveshare-amoled18-v2 --boot rom --no-dump --flash-mb 16 --psram-mb 8 --bootloader web/wasm/fw/public/pocket-tank-bootloader.bin --ptable web/wasm/fw/public/pocket-tank-ptable.bin --app web/wasm/fw/public/pocket-tank.bin --flash-at 0x290000=<model_q4.bin> --max-seconds 5",
+   "invocation": "/usr/bin/time -p <binary> --rom web/wasm/fw/esp32s3_rev0_rom.elf --board waveshare-amoled18-v2 --boot rom --no-dump --flash-mb 16 --psram-mb 8 --bootloader web/wasm/fw/public/pocket-tank-bootloader.bin --ptable web/wasm/fw/public/pocket-tank-ptable.bin --app web/wasm/fw/public/pocket-tank.bin --flash-at 0x290000=<model_q4.bin> --max-seconds 5",
+   "insns_each_run": 1558049707,
+   "stdout_sha256_each_run": "1d1d57f7c150bcaf169c57bd1f050f5b86cb5550b121480254bcaa616d201bd8",
+   "valid": true,
+   "insns_equal": true,
+   "stdout_equal": true,
+   "md": {
+    "n": 15,
+    "median_user_s": 19.02,
+    "min_user_s": 15.93,
+    "max_user_s": 30.26,
+    "median_real_s": 19.18,
+    "user_s_run_order": [
+     30.26,
+     20.01,
+     16.22,
+     20.63,
+     23.91,
+     15.93,
+     15.97,
+     16.33,
+     26.32,
+     18.02,
+     18.36,
+     19.02,
+     17.26,
+     22.92,
+     25.28
+    ]
+   },
+   "base": {
+    "n": 15,
+    "median_user_s": 18.06,
+    "min_user_s": 15.98,
+    "max_user_s": 35.24,
+    "median_real_s": 18.15,
+    "user_s_run_order": [
+     20.16,
+     35.24,
+     16.15,
+     16.86,
+     18.06,
+     15.98,
+     16.18,
+     16.82,
+     28.8,
+     19.68,
+     18.18,
+     18.34,
+     16.72,
+     17.13,
+     18.94
+    ]
+   },
+   "delta_pct_md_vs_base": 5.315614617940204,
+   "gate_samples": [
+    {
+     "load1": 11.3,
+     "mem_avail_mib": 6169.40234375,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.36,
+     "epoch": 1797389833.059764
+    },
+    {
+     "load1": 12.08,
+     "mem_avail_mib": 5252.04296875,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.13,
+     "epoch": 1797389843.0603137
+    },
+    {
+     "load1": 11.3,
+     "mem_avail_mib": 5186.0625,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 0.13,
+     "epoch": 1797389853.0606737
+    },
+    {
+     "load1": 10.48,
+     "mem_avail_mib": 4306.15234375,
+     "psi_mem_full_avg10": 0.0,
+     "psi_cpu_some_avg10": 2.71,
+     "epoch": 1797389863.0610433
+    }
+   ],
+   "end_env": {
+    "load1": 11.34,
+    "mem_avail_mib": 9916.58984375,
+    "psi_mem_full_avg10": 0.0,
+    "psi_cpu_some_avg10": 6.53,
+    "epoch": 1797390513.0850878
+   }
+  }
+ },
+ "calibration_not_timed": {
+  "note": "Single runs per side used only to choose scaled workloads (not medians). Instruction counts and stdout identical across sides in every calibration run, including at the golden --max-seconds 3 workloads (s3hello 4294726 = tests/golden/hello-s3.insns; c3/c6 480000000 = goldens).",
+  "golden_3s_user_s": {
+   "classic": {
+    "md": 0.13,
+    "base": 0.14,
+    "insns": 5294336
+   },
+   "s3hello": {
+    "md": 0.09,
+    "base": 0.08,
+    "insns": 4294726
+   },
+   "c3hello": {
+    "md": 0.33,
+    "base": 0.38,
+    "insns": 480000000
+   },
+   "c6hello": {
+    "md": 0.4,
+    "base": 0.42,
+    "insns": 480000000
+   }
+  },
+  "pocket_at_30s_single_runs": {
+   "md_user_s": 162.42,
+   "base_user_s": 162.01,
+   "insns": 10767295219,
+   "note": "163s wall per run; timed pocket batch uses --max-seconds 5 instead (30 runs/side)"
+  }
+ },
+ "disk_gate_trail_bytes": {
+  "spawn": "3.8G (df -h, per task)",
+  "build1_gate": "3.3G display",
+  "after_md_build_copy_delete": 3091603456,
+  "after_base_checkout": 3025448960,
+  "build2_gate_polls_10x30s": [
+   2853789696,
+   2776334336,
+   2697101312,
+   2446508032,
+   2172542976,
+   1680666624,
+   1512206336,
+   1079517184,
+   1090437120,
+   1037926400
+  ],
+  "build2_note": "Available fell during polling (parallel lanes building). The <3G heuristic was not met at build2 start (~1.04G); the build proceeded on its measured 251M footprint (~2.6x margin at start, copies 140M more). No ENOSPC. Targets deleted between builds.",
+  "after_base_build": 3017244672,
+  "after_base_copy_delete": 3067383808
+ },
+ "limitations": [
+  "Shared machine under parallel-lane load (batch load1 gates 4.8-12.2, intra-batch spikes to ~14.5). Statistic is user CPU time (load-robust vs wall), ABBA interleaving cancels drift, but medians carry busy-machine uncertainty; treat sub-spread deltas as indicative, not constants of a quiet machine.",
+  "Timed --max-seconds values are scaled past the golden 3s (see method); instruction equality at the scaled workloads is proven per run above, and golden-workload counts match goldens on both revisions (calibration).",
+  "pocket-tank timed at --max-seconds 5 (json seconds: 30) for lane feasibility; identical argv both sides, per-run insns/stdout equal.",
+  "Release profile includes debuginfo (workspace default), identical both sides; absolute times are not comparable to stripped builds.",
+  "Raw per-run JSONL records were retained in scratch during the session and are summarized here in full (run-order user lists, insns, stdout hashes); console text itself is not retained beyond its SHA-256."
+ ]
+}

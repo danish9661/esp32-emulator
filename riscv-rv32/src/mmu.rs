@@ -73,8 +73,10 @@ impl Cpu {
     /// cache and JIT key code by physical pc and fetch it directly, so a translating fetch
     /// (S/U with satp on) runs the interpreter (`exec::step_outcome`), which is the oracle.
     /// M-mode firmware (OpenSBI, SPL, ROM) keeps block speed; compiled JIT regions are
-    /// additionally gated off for the whole privileged profile in `block::run`, because
-    /// their load/store helpers do not translate.
+    /// additionally gated in `block::run` on data accesses being untranslated at entry
+    /// (`translating(Access::Load)`), because their load/store helpers do not translate.
+    /// The entry check covers a whole region: effective privilege, satp and MPRV/MPP
+    /// change only through CSR writes, `mret` and traps, which end blocks and regions.
     #[inline(always)]
     pub fn blocks_allowed(&self) -> bool {
         !self.privileged || !self.translating(Access::Fetch)

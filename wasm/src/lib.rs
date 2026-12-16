@@ -343,6 +343,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         m.bus.board = b;
         m.bus.attach_board_devices();
         m.bus.set_flash_size(flash_bytes);
+        let _ = m.bus.set_psram_size(psram_bytes);
         m.console.mask = 2;
         prepare(&mut m);
         MachineKind::C61(Box::new(m))

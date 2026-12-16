@@ -42,6 +42,21 @@ pub enum AhbLayout {
     /// descriptor the engines publish on completion; per-descriptor DONE pulses on
     /// non-EOF descriptors are not tracked by the shared engine (named residual).
     C5,
+    /// AHB-GDMA version 2 as on the ESP32-C61 (`SOC_AHB_GDMA_VERSION 2U`, IDF v5.5.4
+    /// soc/esp32c61/include/soc/soc_caps.h:151; register map in
+    /// soc/esp32c61/register/soc/ahb_dma_reg.h), verified register-by-register against
+    /// the C5 header. Every modelled register sits at its C5 offset with the same
+    /// fields (LINK control bits, LINK_ADDR at 0x3ac/0x3b8 + 4n, FIFO status, CONF0,
+    /// interrupts including the resp-err bits IN 7 / OUT 6, the v2 storage block from
+    /// 0x3c4 with the same reset defaults) except: only two channel pairs exist
+    /// (`SOC_GDMA_PAIRS_PER_GROUP_MAX 2`, soc_caps.h:153 — no CH2 registers), and
+    /// DONE_DES_ADDR sits inside each channel block at IN +0x40 / OUT +0x40
+    /// (IN_CH0 0xb0, OUT_CH0 0x110, ahb_dma_reg.h) rather than at the C5's
+    /// 0x410 + 4 * (2n + out). The C61 header also splits two combined C5 storage
+    /// registers (WEIGHT_EN_TX/RX, ARB_TIMEOUT_TX/RX at 0x3cc..0x3d8) and renames
+    /// IN_PRI to IN_PERI at the same +0x2c offset with the same RX_PRI field;
+    /// both are plain storage in the adapter RAM.
+    C61,
 }
 
 /// The shared model behind one of the AHB layouts. Registers the model does not hold read
@@ -68,7 +83,7 @@ impl GdmaAhb {
         let mut gdma = Gdma::new();
         gdma.addr_base = addr_base;
         let mut g = GdmaAhb { gdma, layout, ram: RegRam::new(), link_addr: [[0; GDMA_CHANNELS]; 2], link_auto_ret: [1; GDMA_CHANNELS] };
-        if layout == AhbLayout::C5 {
+        if matches!(layout, AhbLayout::C5 | AhbLayout::C61) {
             // Sourced v2 reset defaults (ahb_dma_reg.h): INTR_MEM_END_ADDR defaults to
             // 0xffff_ffff (:3728) and MODULE_CLK_EN's five clock-enable fields default to
             // 7 each (:3768-3822), i.e. 0x7fff. The LL writes INTR_MEM_* itself
@@ -99,6 +114,9 @@ impl GdmaAhb {
         if off == 0x64 { return Some(0x3c8); }
         Self::channel(off)
     }
+    /// Channel pairs of this layout: the C61 has two (`SOC_GDMA_PAIRS_PER_GROUP_MAX 2`),
+    /// the rest three. Offsets of a pair the layout does not have fall to plain storage.
+    fn channels(&self) -> usize { if self.layout == AhbLayout::C61 { 2 } else { 3 } }
     /// The C3's interrupt block is handled by `read`/`write` before this.
     fn map(&self, off: u32) -> Option<u32> {
         match self.layout {
@@ -107,26 +125,47 @@ impl GdmaAhb {
             // against ahb_dma_reg.h — no C6 register moved or vanished); LINK/LINK_ADDR are
             // intercepted in read/write before this map is consulted.
             AhbLayout::C6 | AhbLayout::C5 => Self::map_c6(off),
+            // C61 v2: the C6/C5 offsets of pairs 0 and 1, nothing of pair 2 (no CH2
+            // registers in the C61 header); MISC_CONF at 0x64 carries over as on the C5.
+            AhbLayout::C61 => {
+                let n = if off < 0x30 { off / 0x10 } else if (0x30..0x60).contains(&off) { (off - 0x30) / 0x10 }
+                    else if off >= 0x70 { (off - 0x70) / 0xc0 } else { 0 };
+                if (n as usize) < self.channels() { Self::map_c6(off) } else { None }
+            }
         }
     }
-    /// (out, channel) of a C5 LINK register: IN_LINK at 0x80 + 0xc0 * n, OUT_LINK at
-    /// 0xe0 + 0xc0 * n (ahb_dma_reg.h:1616,1964 and the CH1/CH2 twins).
-    fn c5_link(off: u32) -> Option<(bool, usize)> {
+    /// (out, channel) of a v2 LINK register: IN_LINK at 0x80 + 0xc0 * n, OUT_LINK at
+    /// 0xe0 + 0xc0 * n (C5 ahb_dma_reg.h:1616,1964; C61's header the same offsets).
+    fn c5_link(&self, off: u32) -> Option<(bool, usize)> {
         if !(0x80..0x80 + 3 * 0xc0).contains(&off) { return None; }
         let rel = off - 0x80; let (n, k) = ((rel / 0xc0) as usize, rel % 0xc0);
-        match k { 0x00 => Some((false, n)), 0x60 => Some((true, n)), _ => None }
+        match k { 0x00 if n < self.channels() => Some((false, n)), 0x60 if n < self.channels() => Some((true, n)), _ => None }
     }
-    /// (out, channel) of a C5 DONE_DES_ADDR register at 0x410 + 4 * (2n + out)
-    /// (ahb_dma_reg.h:3863-3933): IN_CH0 0x410, OUT_CH0 0x414, IN_CH1 0x418, ...
-    fn c5_done_des(off: u32) -> Option<(bool, usize)> {
+    /// (out, channel) of a DONE_DES_ADDR register: on the C5 at 0x410 + 4 * (2n + out)
+    /// (ahb_dma_reg.h:3863-3933, IN_CH0 0x410, OUT_CH0 0x414, IN_CH1 0x418, ...); on
+    /// the C61 inside each channel block at IN +0x40 / OUT +0x40 (IN_CH0 0xb0,
+    /// OUT_CH0 0x110, IN_CH1 0x170, OUT_CH1 0x1d0).
+    fn c5_done_des(&self, off: u32) -> Option<(bool, usize)> {
+        if self.layout == AhbLayout::C61 {
+            for out in [false, true] {
+                let base = if out { 0x110 } else { 0xb0 };
+                if (base..base + self.channels() as u32 * 0xc0).contains(&off) && (off - base).is_multiple_of(0xc0) {
+                    return Some((out, ((off - base) / 0xc0) as usize));
+                }
+            }
+            return None;
+        }
         if (0x410..0x428).contains(&off) && off.is_multiple_of(4) { let i = ((off - 0x410) / 4) as usize; Some((i % 2 == 1, i / 2)) } else { None }
     }
-    /// (out, channel) of a C5 FIFO_STATUS register: IN at 0x78 + 0xc0 * n, OUT at 0xd8 + 0xc0 * n
-    /// (ahb_dma_reg.h:1527-1530,1882-1885 and the CH1/CH2 twins).
-    fn c5_fifo_status(off: u32) -> Option<(bool, usize)> {
+    /// (out, channel) of a v2 FIFO_STATUS register: IN at 0x78 + 0xc0 * n, OUT at 0xd8 + 0xc0 * n
+    /// (C5 ahb_dma_reg.h:1527-1530,1882-1885; C61's header the same offsets).
+    fn c5_fifo_status(&self, off: u32) -> Option<(bool, usize)> {
         for out in [false, true] {
             let base = if out { 0xd8 } else { 0x78 };
-            if (base..base + 3 * 0xc0).contains(&off) && (off - base).is_multiple_of(0xc0) { return Some((out, ((off - base) / 0xc0) as usize)); }
+            if (base..base + 3 * 0xc0).contains(&off) && (off - base).is_multiple_of(0xc0) {
+                let n = ((off - base) / 0xc0) as usize;
+                if n < self.channels() { return Some((out, n)); }
+            }
         }
         None
     }
@@ -137,37 +176,37 @@ impl GdmaAhb {
     /// int block mapping exposes them verbatim). Called by the SoC bus on a detected
     /// bus fault; logic faults (cycle, not-owned, length) never reach here.
     pub fn note_resp_err(&mut self, out: bool, wr: bool, ch: usize, addr: u32) {
-        if self.layout != AhbLayout::C5 || ch >= 3 { return; }
+        if !matches!(self.layout, AhbLayout::C5 | AhbLayout::C61) || ch >= self.channels() { return; }
         self.ram.write(0x408, addr);
         // STATUS1 bit0 is WR ("error is a write request", ahb_dma_reg.h:3824+) —
         // descriptor/buffer reads fault with wr=0, writeback faults with wr=1.
         self.ram.write(0x40c, u32::from(wr) | (15 << 1) | (((ch as u32) | u32::from(out) << 2) << 5));
         if out { self.gdma.out[ch].int_raw |= 1 << 6; } else { self.gdma.inp[ch].int_raw |= 1 << 7; }
     }
-    /// (out, channel) of a C5 LINK_ADDR register: IN at 0x3ac + 4 * n, OUT at 0x3b8 + 4 * n
-    /// (ahb_dma_reg.h:3637-3697).
-    fn c5_link_addr(off: u32) -> Option<(bool, usize)> {
-        if (0x3ac..0x3b8).contains(&off) && off.is_multiple_of(4) { Some((false, ((off - 0x3ac) / 4) as usize)) }
-        else if (0x3b8..0x3c4).contains(&off) && off.is_multiple_of(4) { Some((true, ((off - 0x3b8) / 4) as usize)) }
-        else { None }
+    /// (out, channel) of a v2 LINK_ADDR register: IN at 0x3ac + 4 * n, OUT at 0x3b8 + 4 * n
+    /// (C5 ahb_dma_reg.h:3637-3697; on the C61 only n < 2 exist).
+    fn c5_link_addr(&self, off: u32) -> Option<(bool, usize)> {
+        if (0x3ac..0x3b8).contains(&off) && off.is_multiple_of(4) { let n = ((off - 0x3ac) / 4) as usize; if n < self.channels() { return Some((false, n)); } }
+        else if (0x3b8..0x3c4).contains(&off) && off.is_multiple_of(4) { let n = ((off - 0x3b8) / 4) as usize; if n < self.channels() { return Some((true, n)); } }
+        None
     }
 }
 
 impl Device for GdmaAhb {
     fn read(&mut self, off: u32) -> u32 {
-        if self.layout == AhbLayout::C5 {
-            if let Some((out, ch)) = Self::c5_link_addr(off) { return self.link_addr[out as usize][ch]; }
-            if let Some((out, ch)) = Self::c5_link(off) {
+        if matches!(self.layout, AhbLayout::C5 | AhbLayout::C61) {
+            if let Some((out, ch)) = self.c5_link_addr(off) { return self.link_addr[out as usize][ch]; }
+            if let Some((out, ch)) = self.c5_link(off) {
                 // LINK reads back AUTO_RET (IN only) and PARK = channel idle (the WT
                 // STOP/START/RESTART bits read 0); same PARK convention as AhbDmaV2.
                 let running = if out { self.gdma.out[ch].running } else { self.gdma.inp[ch].running };
                 return if out { u32::from(!running) << 3 } else { self.link_auto_ret[ch] | (u32::from(!running) << 4) };
             }
-            if let Some((out, ch)) = Self::c5_done_des(off) {
+            if let Some((out, ch)) = self.c5_done_des(off) {
                 // Last completed (EOF) descriptor, published by the shared engines.
                 return if out { self.gdma.out[ch].eof_desc } else { self.gdma.inp[ch].eof_desc };
             }
-            if let Some((out, ch)) = Self::c5_fifo_status(off) {
+            if let Some((out, ch)) = self.c5_fifo_status(off) {
                 // V2 FIFO status: FULL 0 (the modelled count is 0), EMPTY follows the
                 // shared model (IN always empty; OUT empty unless a channel holds a
                 // descriptor), CNT [14:8] = 0, REMAIN_UNDER_1..4B [23:26] at their
@@ -185,9 +224,9 @@ impl Device for GdmaAhb {
         match self.map(off) { Some(o) => self.gdma.read(o), None => self.ram.read(off) }
     }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
-        if self.layout == AhbLayout::C5 {
-            if let Some((out, ch)) = Self::c5_link_addr(off) { self.link_addr[out as usize][ch] = v; return WriteEffect::NONE; }
-            if let Some((out, ch)) = Self::c5_link(off) {
+        if matches!(self.layout, AhbLayout::C5 | AhbLayout::C61) {
+            if let Some((out, ch)) = self.c5_link_addr(off) { self.link_addr[out as usize][ch] = v; return WriteEffect::NONE; }
+            if let Some((out, ch)) = self.c5_link(off) {
                 // v2 control bits (IN: AUTO_RET 0, STOP 1, START 2, RESTART 3; OUT: STOP 0,
                 // START 1, RESTART 2) over the LINK_ADDR word, translated to the shared
                 // model's high-bit LINK (the AhbDmaV2 translation, at C6/C5 offsets).
@@ -292,6 +331,35 @@ mod tests {
         let mut g = GdmaAhb::new(AhbLayout::C5, 0x4080_0000);
         g.write(0xe0, (1 << 21) | 0x1_2340);
         assert_eq!((g.gdma.out[0].running, g.gdma.out[0].desc), (true, 0x4081_2340));
+    }
+
+    /// C61 v2: LINK_ADDR/LINK/FIFO at the C5 offsets, but only two channel pairs and
+    /// DONE_DES_ADDR inside each channel block (IN +0x40 / OUT +0x40); pair-2 offsets
+    /// are plain storage and never start a channel.
+    #[test]
+    fn c61_v2_two_pairs_done_des_in_block() {
+        let mut g = GdmaAhb::new(AhbLayout::C61, 0x4080_0000);
+        assert_eq!(g.read(0x80), (1 << 4) | 1, "IN_LINK reset: AUTO_RET + PARK");
+        g.write(0x3ac, 0x4081_2340);                            // IN_LINK_ADDR_CH0
+        g.write(0x80, (1 << 2) | 1);                            // IN_LINK START
+        assert_eq!((g.gdma.inp[0].running, g.gdma.inp[0].desc), (true, 0x4081_2340));
+        g.write(0x3b8 + 4, 0x4080_4000);                        // OUT_LINK_ADDR_CH1
+        g.write(0xe0 + 0xc0, 1 << 1);                           // OUT_LINK_CH1 START
+        assert_eq!((g.gdma.out[1].running, g.gdma.out[1].desc), (true, 0x4080_4000));
+        // DONE_DES_ADDR: C61 block offsets read the EOF descriptor; the C5's
+        // 0x410 block is plain storage here.
+        g.gdma.inp[0].eof_desc = 0x4081_1000; g.gdma.out[1].eof_desc = 0x4080_2000;
+        assert_eq!((g.read(0xb0), g.read(0x110 + 0xc0)), (0x4081_1000, 0x4080_2000));
+        g.write(0x410, 0xdead_beef);
+        assert_eq!(g.read(0x410), 0xdead_beef);
+        // No pair 2: CH2 LINK_ADDR/LINK writes are storage, channel 2 stays idle.
+        g.write(0x3ac + 8, 0x4080_9000);
+        g.write(0x80 + 2 * 0xc0, (1 << 2) | 1);
+        assert!(!g.gdma.inp[2].running);
+        g.write(0x70 + 2 * 0xc0, 1 << 2);                       // IN_CONF0_CH2 storage
+        assert_eq!(g.read(0x70 + 2 * 0xc0), 1 << 2);
+        assert_eq!(g.gdma.inp[2].conf0, 0);
+        assert_eq!(g.read(0x404), 0x7fff, "MODULE_CLK_EN reset");
     }
 
     /// A register outside the model reads back on its own: before the shared adapter the C3

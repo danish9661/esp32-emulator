@@ -815,7 +815,7 @@ impl SocBus {
         // window) is a response error, distinct from descriptor-logic faults (cycle,
         // not-owned, length), which stay DSCR_ERR only.
         let resp_addr = match result {
-            Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; None }
+            Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); None }
             Err(fault) => { c.int_raw |= 1 << 2; fault.resp_err_addr() }
         };
         if let Some((addr, wr)) = resp_addr { self.periph.gdma.note_resp_err(true, wr, ch, addr); }
@@ -1072,7 +1072,7 @@ impl SocBus {
                 self.irq_dirty = true;
                 c.int_raw |= 1; // OUT_DONE
                 if d.eof { c.int_raw |= 1 << 1; c.eof_desc = desc_addr; } // OUT_EOF
-                if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; break 'transfer; } // OUT_TOTAL_EOF
+                if d.next == 0 { c.running = false; c.desc = 0; c.int_raw |= 1 << 3; c.etm_fires[2] = c.etm_fires[2].saturating_add(1); break 'transfer; } // OUT_TOTAL_EOF
                 c.desc = d.next; c.buf_pos = 0;
                 continue;
             }

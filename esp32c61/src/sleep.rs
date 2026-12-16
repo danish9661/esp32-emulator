@@ -5,26 +5,27 @@
 //! machine. `pmu_sleep_start` (esp_hw_support/port/esp32c61/pmu_sleep.c:363-386)
 //! latches the deep/light flag, writes the wakeup-enable word, clears the
 //! wakeup/reject status and sets `PMU_SLP_WAKEUP_CNTL0.SLEEP_REQ`
-//! (`pmu_ll_hp_set_sleep_enable`, hal/esp32c61/include/hal/pmu_ll.h:464-467;
-//! CNTL0 at PMU+0x120, SLEEP_REQ bit 31 WT, soc/esp32c61/register/soc/
-//! pmu_reg.h:2257-2267), then polls `PMU_HP_EXT.INT_RAW.wakeup` (PMU+0x15c
-//! PMU_SOC_WAKEUP_INT_RAW bit 31, pmu_reg.h:2517,2549). Entry here is
+//! (`pmu_ll_hp_set_sleep_enable`, hal/esp32c61/include/hal/pmu_ll.h:465;
+//! CNTL0 at PMU+0x124, SLEEP_REQ bit 31 WT, soc/esp32c61/register/soc/
+//! pmu_reg.h:2360), then polls `PMU_HP_EXT.INT_RAW.wakeup` (PMU+0x160
+//! PMU_SOC_WAKEUP_INT_RAW bit 31, pmu_reg.h:2631; `pmu_ll_hp_is_sleep_wakeup`
+//! pmu_ll.h:501). Entry here is
 //! synchronous at that write, as on S3; the HP_SLEEP power/clock tables the
 //! firmware programmed beforehand (PMU+0x68.., pmu_reg.h:837+) are register
 //! RAM and their analog sequencing is not simulated.
 //! Deep vs light: `pmu_sleep_start` first calls
-//! `lp_aon_hal_inform_wakeup_type(dslp)` (pmu_sleep.c:367), which sets/clears
-//! LP_AON_STORE9 bit 0 (`lp_aon_ll_inform_wakeup_type`,
+//! `lp_aon_hal_inform_wakeup_type(dslp)` (pmu_sleep.c:363), which sets/clears
+//! LP_AON_STORE8 bit 0 (`lp_aon_ll_inform_wakeup_type`,
 //! hal/esp32c61/include/hal/lp_aon_ll.h:78-86; `RTC_SLEEP_MODE_REG` is
-//! LP_AON_STORE9, esp_rom/esp32c61/include/esp32c61/rom/rtc.h:68; STORE9 at
-//! LP_AON+0x24, lp_aon_reg.h:122-125) — the discriminator used here, in place
+//! LP_AON_STORE8, esp_rom/esp32c61/include/esp32c61/rom/rtc.h:75; STORE8 at
+//! LP_AON+0x20, soc/esp32c61/register/soc/lp_aon_reg.h:113) — the discriminator used here, in place
 //! of S3's DIG_PWC.DG_WRAP_PD_EN. Deep sleep also forces PD_CPU/PD_TOP/PD_MEM
 //! (sleep_modes.c:1260-1261) so the core never returns; light sleep resumes
 //! at the next pc with no reset cause.
-//! Wake causes live in `PMU_SLP_WAKEUP_STATUS0` (PMU+0x140, RO,
-//! pmu_reg.h:2388-2398; `pmu_ll_hp_get_wakeup_cause`, pmu_ll.h:525-528),
-//! enabled per-source in `PMU_SLP_WAKEUP_CNTL2` (PMU+0x128 WAKEUP_ENA,
-//! pmu_reg.h:2288-2298; pmu_ll.h:480-483). Only the LP-timer source is wired:
+//! Wake causes live in `PMU_SLP_WAKEUP_STATUS0` (PMU+0x144, RO,
+//! pmu_reg.h:2491; `pmu_ll_hp_get_wakeup_cause`, pmu_ll.h:526),
+//! enabled per-source in `PMU_SLP_WAKEUP_CNTL2` (PMU+0x12c WAKEUP_ENA,
+//! pmu_reg.h:2391; pmu_ll.h:481). Only the LP-timer source is wired:
 //! `timer_wakeup_prepare` arms LP_TIMER target 0 (sleep_modes.c:1812-1837,
 //! lp_timer_hal.c:18-23, lp_timer_ll.h:25-38; TAR0_LO PMU..LP_TIMER+0x0 and
 //! TAR_EN0 bit 31, lp_timer_reg.h:14-43) and `RTC_TIMER_TRIG_EN` is
@@ -47,25 +48,25 @@ const LP_TIMER_WAKEUP_EN: u32 = 1 << 4;
 impl SocBus {
     #[inline(never)]
     pub(crate) fn enter_sleep(&mut self) {
-        // LP_AON_STORE9 bit 0 (LpSys +0x424): set iff deep, see module doc.
-        self.sleep_mode = if self.periph.lpsys.ram.read(0x424) & 1 != 0 { SLEEP_DEEP } else { SLEEP_LIGHT };
+        // LP_AON_STORE8 bit 0 (LpSys +0x420): set iff deep, see module doc.
+        self.sleep_mode = if self.periph.lpsys.ram.read(0x420) & 1 != 0 { SLEEP_DEEP } else { SLEEP_LIGHT };
         self.timer_wake();
     }
 
     /// Called only on entry and from the tick while asleep: one branch while awake.
     pub(crate) fn timer_wake(&mut self) {
-        if self.sleep_mode != 0 && self.periph.pmu.read(0x128) & LP_TIMER_WAKEUP_EN != 0 && self.periph.lpsys.lp_timer_hp_raw & (1 << 31) != 0 { self.wake(LP_TIMER_WAKEUP_EN); }
+        if self.sleep_mode != 0 && self.periph.pmu.read(0x12c) & LP_TIMER_WAKEUP_EN != 0 && self.periph.lpsys.lp_timer_hp_raw & (1 << 31) != 0 { self.wake(LP_TIMER_WAKEUP_EN); }
     }
 
     fn wake(&mut self, cause: u32) {
         let deep = self.sleep_mode == SLEEP_DEEP;
-        // PMU_SLP_WAKEUP_STATUS0 (+0x140) latches the cause; the HP
-        // SOC_WAKEUP raw bit (INT_RAW +0x15c bit 31) is what firmware polls.
-        self.periph.pmu.write(0x140, cause);
+        // PMU_SLP_WAKEUP_STATUS0 (+0x144) latches the cause; the HP
+        // SOC_WAKEUP raw bit (INT_RAW +0x160 bit 31) is what firmware polls.
+        self.periph.pmu.write(0x144, cause);
         self.periph.pmu.hp_int_raw |= 1 << 31;
         // SLEEP_REQ is write-only/self-clearing (CNTL0 bit 31 WT).
-        let cntl0 = self.periph.pmu.read(0x120);
-        self.periph.pmu.write(0x120, cntl0 & !(1 << 31));
+        let cntl0 = self.periph.pmu.read(0x124);
+        self.periph.pmu.write(0x124, cntl0 & !(1 << 31));
         self.sleep_mode = 0;
         if deep {
             self.periph.lpsys.reset_cause = 5; // RESET_REASON_CORE_DEEP_SLEEP
@@ -87,9 +88,9 @@ mod tests {
         // lp_timer_hal_set_alarm_target(0, target): TAR0_LO + TAR0_HI|EN.
         b.write32(LPT, target as u32).unwrap();
         b.write32(LPT + 4, (((target >> 32) & 0xffff) as u32) | (1 << 31)).unwrap();
-        b.write32(PMU + 0x128, LP_TIMER_WAKEUP_EN).unwrap(); // WAKEUP_ENA: LP_TIMER
-        if deep { b.write32(LPAON + 0x24, 1).unwrap(); } // STORE9 bit 0: inform_wakeup_type(true)
-        b.write32(PMU + 0x120, 1 << 31).unwrap(); // CNTL0.SLEEP_REQ
+        b.write32(PMU + 0x12c, LP_TIMER_WAKEUP_EN).unwrap(); // WAKEUP_ENA: LP_TIMER
+        if deep { b.write32(LPAON + 0x20, 1).unwrap(); } // STORE8 bit 0: inform_wakeup_type(true)
+        b.write32(PMU + 0x124, 1 << 31).unwrap(); // CNTL0.SLEEP_REQ
     }
     fn tick(b: &mut SocBus) { b.tick(1); }
 
@@ -104,10 +105,10 @@ mod tests {
         b.tick(4096); // > one 1067-cycle slow tick: crosses TAR0=100, latching the alarm
         assert_eq!(b.sleep_mode, 0);
         assert!(!b.periph.lpsys.sw_reset && b.periph.lpsys.reset_cause == 1, "resume keeps the old cause");
-        assert_eq!(b.read32(PMU + 0x140).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_CAUSE lp_timer");
-        assert_ne!(b.read32(PMU + 0x15c).unwrap() & (1 << 31), 0, "HP SOC_WAKEUP raw latches");
-        assert_eq!(b.read32(PMU + 0x120).unwrap() & (1 << 31), 0, "SLEEP_REQ self-clears");
-        assert_eq!(b.read32(PMU + 0x128).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_ENA kept");
+        assert_eq!(b.read32(PMU + 0x144).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_CAUSE lp_timer");
+        assert_ne!(b.read32(PMU + 0x160).unwrap() & (1 << 31), 0, "HP SOC_WAKEUP raw latches");
+        assert_eq!(b.read32(PMU + 0x124).unwrap() & (1 << 31), 0, "SLEEP_REQ self-clears");
+        assert_eq!(b.read32(PMU + 0x12c).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_ENA kept");
     }
 
     #[test]
@@ -119,13 +120,13 @@ mod tests {
         b.tick(4096);
         assert!(b.periph.lpsys.sw_reset);
         assert_eq!(b.periph.lpsys.reset_cause, 5);
-        assert_eq!(b.read32(PMU + 0x140).unwrap(), LP_TIMER_WAKEUP_EN);
-        assert_eq!(b.read32(PMU + 0x120).unwrap() & (1 << 31), 0);
+        assert_eq!(b.read32(PMU + 0x144).unwrap(), LP_TIMER_WAKEUP_EN);
+        assert_eq!(b.read32(PMU + 0x124).unwrap() & (1 << 31), 0);
         // The cause survives the reboot it triggered: LP_CLKRST reports 5 and
         // STATUS0 is carried across (soc.rs reboot), as firmware reads it.
         assert_eq!(esp_soc::SocBus::reboot(&mut b, [0; 6]), 5);
         assert_eq!(b.sleep_mode, 0);
-        assert_eq!(b.read32(PMU + 0x140).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_CAUSE survives deep reboot");
+        assert_eq!(b.read32(PMU + 0x144).unwrap(), LP_TIMER_WAKEUP_EN, "WAKEUP_CAUSE survives deep reboot");
         assert_eq!(b.read32(PMU + 0x410).unwrap() & 0x1f, 5, "LP_CLKRST_RESET_CAUSE (+0x10)");
     }
 
@@ -133,7 +134,7 @@ mod tests {
     /// esp32c61/pmu_sleep.c:364-386 pmu_sleep_start): the LP-timer alarm is
     /// armed, the wakeup-enable word and the deep/light flag are written,
     /// SLEEP_REQ is set, and the guest polls PMU_HP_EXT.INT_RAW's SOC_WAKEUP
-    /// bit (PMU+0x15c bit 31) until the wake. The APB domain must freeze for
+    /// bit (PMU+0x160 bit 31) until the wake. The APB domain must freeze for
     /// the whole sleep (silicon gates the HP clocks; IDF re-adjusts
     /// esp_timer after wake because the APB timers stopped), so TG0's
     /// interrupt watchdog must not fire while asleep.
@@ -157,7 +158,7 @@ mod tests {
             if b.sleep_mode == 0 { woke = true; break; }
         }
         assert!(woke, "LP timer woke light sleep within budget");
-        assert_ne!(b.read32(PMU + 0x15c).unwrap() & (1 << 31), 0, "SOC_WAKEUP raw latched for the guest poll");
+        assert_ne!(b.read32(PMU + 0x160).unwrap() & (1 << 31), 0, "SOC_WAKEUP raw latched for the guest poll");
         let mut fired = false;
         for _ in 0..10 {
             b.tick(1_000);
@@ -177,17 +178,65 @@ mod tests {
         assert_eq!(e.read(0x1d0) & 0xf, 1, "EFUSE_STATUS.STATE == IDLE");
     }
 
+    /// C61 silicon offsets (evidence E3): CNTL0 +0x124, CNTL2 +0x12c,
+    /// STATUS0 +0x144, INT_RAW +0x160 (IDF v5.5.4
+    /// soc/esp32c61/register/soc/pmu_reg.h:2360,2391,2491,2631). The guest
+    /// writes WAKEUP_ENA/SLEEP_REQ there and polls INT_RAW bit 31
+    /// (`pmu_ll_hp_is_sleep_wakeup`, hal/esp32c61/include/hal/pmu_ll.h:501-504);
+    /// at the cloned C6 offsets (+0x120/+0x128/+0x140/+0x15c) sleep never
+    /// engages and this fails at the first assert.
+    #[test]
+    fn guest_sequence_c61_offsets_light_sleep_enters_and_timer_wakes() {
+        let mut b = SocBus::new(1024, [0; 6]);
+        b.periph.lpsys.slow_ticks = 99;
+        // lp_timer_hal_set_alarm_target(0, 100): TAR0_LO + TAR0_HI|EN.
+        b.write32(LPT, 100).unwrap();
+        b.write32(LPT + 4, 1 << 31).unwrap();
+        b.write32(PMU + 0x12c, LP_TIMER_WAKEUP_EN).unwrap(); // SLP_WAKEUP_CNTL2.WAKEUP_ENA
+        b.write32(PMU + 0x124, 1 << 31).unwrap(); // SLP_WAKEUP_CNTL0.SLEEP_REQ
+        assert_eq!(b.sleep_mode, SLEEP_LIGHT, "C61 +0x124 SLEEP_REQ engages light sleep");
+        b.tick(4096); // crosses TAR0=100: LP-timer alarm wakes
+        assert_eq!(b.sleep_mode, 0, "timer wake returns");
+        assert_eq!(b.read32(PMU + 0x144).unwrap(), LP_TIMER_WAKEUP_EN, "SLP_WAKEUP_STATUS0 cause");
+        assert_ne!(b.read32(PMU + 0x160).unwrap() & (1 << 31), 0, "INT_RAW SOC_WAKEUP bit 31 latched");
+        assert_eq!(b.read32(PMU + 0x124).unwrap() & (1 << 31), 0, "SLEEP_REQ self-clears");
+    }
+
+    /// Deep/light discriminator at the C61 register: `pmu_sleep_start` first
+    /// calls `lp_aon_ll_inform_wakeup_type(dslp)` (pmu_ll.h, via
+    /// hal/esp32c61/include/hal/lp_aon_ll.h:78-86), which sets bit 0 of
+    /// `RTC_SLEEP_MODE_REG` — on the C61 that is LP_AON_STORE8 at LP_AON+0x20
+    /// (esp-IDF v5.5.4 esp_rom/esp32c61/include/esp32c61/rom/rtc.h:75;
+    /// soc/esp32c61/register/soc/lp_aon_reg.h:113), not STORE9 (+0x24).
+    /// Reading STORE9 misclassifies deep as light: the wake resumes into
+    /// `ESP_INFINITE_LOOP()` instead of rebooting (native stop pc after
+    /// C61_SLEEP_DEEP_ARM). At STORE9 this fails: no reset is taken.
+    #[test]
+    fn guest_sequence_c61_deep_sleep_reboots_via_store8() {
+        let mut b = SocBus::new(1024, [0; 6]);
+        b.periph.lpsys.slow_ticks = 99;
+        b.write32(LPT, 100).unwrap();
+        b.write32(LPT + 4, 1 << 31).unwrap();
+        b.write32(PMU + 0x12c, LP_TIMER_WAKEUP_EN).unwrap();
+        b.write32(LPAON + 0x20, 1).unwrap(); // LP_AON_STORE8 bit 0: inform_wakeup_type(true)
+        b.write32(PMU + 0x124, 1 << 31).unwrap(); // CNTL0.SLEEP_REQ
+        assert_eq!(b.sleep_mode, SLEEP_DEEP, "STORE8 bit0 at LP_AON+0x20 engages deep sleep");
+        b.tick(4096);
+        assert!(b.periph.lpsys.sw_reset, "deep timer wake reboots");
+        assert_eq!(b.periph.lpsys.reset_cause, 5);
+    }
+
     #[test]
     fn an_awake_chip_has_no_sleep_wake_pending() {
         let mut b = SocBus::new(1024, [0; 6]);
         b.write32(LPT, 100).unwrap();
         b.write32(LPT + 4, 1 << 31).unwrap(); // TAR0_EN
-        b.write32(PMU + 0x128, LP_TIMER_WAKEUP_EN).unwrap();
+        b.write32(PMU + 0x12c, LP_TIMER_WAKEUP_EN).unwrap();
         b.periph.lpsys.slow_ticks = 99;
         b.tick(4096); // alarm latches awake, as the LP-timer interrupt path does
         assert_ne!(b.periph.lpsys.lp_timer_hp_raw & (1 << 31), 0, "alarm did latch");
         assert_eq!(b.sleep_mode, 0);
         assert!(!b.periph.lpsys.sw_reset);
-        assert_eq!(b.read32(PMU + 0x140).unwrap(), 0, "no wakeup cause while awake");
+        assert_eq!(b.read32(PMU + 0x144).unwrap(), 0, "no wakeup cause while awake");
     }
 }

@@ -36,3 +36,10 @@ build them; the script verifies them, and rebuilds them when a hash does not mat
   `agent/s31-misaligned-load` — native boot now reaches Ethernet
   Link Up. See `docs/evidence/eth-fixtures/README.md`
   (S31 stretch section + update).
+- `lp-s31.bin`, `lp-s31-merged.bin`: ESP-IDF v6.1 (`fff9895c82d7`)
+  `lp_core/lp_timer_interrupt` adapted (`tools/s31-lp`), built by
+  `tools/build-lp-fixtures.sh` (offsets from `flasher_args.json`:
+  0x2000/0x8000/0x10000). Boots on `esp32sim-s31` to `LP5_BOOT_S31` +
+  banner, but the LP timer count never increments in the engine
+  (guest-path BLOCKED-engine, 0 counts in 30 s emulated).
+  `docs/evidence/lp-fixtures/README.md`.

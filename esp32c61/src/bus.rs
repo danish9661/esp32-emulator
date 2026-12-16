@@ -32,8 +32,10 @@ pub const LP_HZ: u64 = 16_000_000;
 pub const FLASH_LOW: u32 = 0x4200_0000;
 pub const FLASH_HIGH: u32 = 0x4400_0000;
 pub const MMU_ENTRIES: usize = 512;
-/// bit 10 marks an entry valid (bit 9 is ACCESS_SPIRAM, ext_mem_defs.h:49-50); bits 8:0 are the flash page
+/// bit 10 marks an entry valid, bit 9 is ACCESS_SPIRAM (IDF v5.5.4
+/// soc/esp32c61/include/soc/ext_mem_defs.h:49-50); bits 8:0 are the physical page
 pub const MMU_VALID: u32 = 1 << 10;
+pub const MMU_PSRAM: u32 = 1 << 9;
 /// SPI0 registers the MMU is driven through (IDF v5.5.4 soc/esp32c61/register/soc/spi_mem_reg.h:3002-3018)
 pub const SPI_MMU_ITEM_CONTENT: u32 = 0x37c;
 pub const SPI_MMU_ITEM_INDEX: u32 = 0x380;
@@ -65,16 +67,78 @@ pub(crate) fn bump_code(ver: &mut [u32], base: u32, addr: u32, n: usize) {
     for v in ver.iter_mut().take(last.saturating_add(1)).skip(first) { *v = v.wrapping_add(1); }
 }
 
-/// A GDMA OUT walk over HP SRAM whose descriptor write-backs move the code versions.
-struct VersionedOut<'a> { out: esp_periph::gdma::SramOut<'a>, ver: &'a mut [u32] }
-impl esp_periph::gdma::OutMemory for VersionedOut<'_> {
-    fn out_channel(&mut self) -> &mut esp_periph::gdma::GdmaOutCh { self.out.out_channel() }
-    fn word(&mut self, address: u32) -> Result<u32, Fault> { self.out.word(address) }
-    fn append(&mut self, address: u32, count: usize, out: &mut Vec<u8>) -> Result<(), (u32, Fault)> { self.out.append(address, count, out) }
-    fn writeback(&mut self, address: u32, value: u32) -> Result<(), Fault> {
-        self.out.writeback(address, value)?;
-        bump_code(self.ver, SRAM_LOW, address, 4);
+/// GDMA OUT memory (C61-PSRAM seam, mirroring esp32c5's `PsramOut`): HP SRAM plus valid
+/// `MMU_PSRAM` window entries into the fitted PSRAM array, the same bit-9 resolve the CPU
+/// path uses (`resolve`), so DMA buffers in the PSRAM window work when one is sized
+/// (`SOC_PSRAM_DMA_CAPABLE`, IDF v5.5.4 soc/esp32c61/include/soc/soc_caps.h:340;
+/// `SOC_AHB_GDMA_SUPPORT_PSRAM`, :156) while flash entries and unfitted window addresses
+/// still fault rather than aliasing. Descriptor write-backs move code versions: SRAM
+/// pages for SRAM, the window version for PSRAM (the window may be executing). The page
+/// size is POWER_CTRL-selected on the C61 (`mmu_ll.h:74-81` returns 64/32/16/8 KB by
+/// `SPI_MMU_PAGE_SIZE`), so the shift is snapshotted at construction. The GDMA IN scatter
+/// needs no seam here: it already runs through the `Bus` (`write32` -> `store` ->
+/// `psram_window_store`).
+struct PsramOut<'a> { sram: &'a mut [u8], psram: &'a mut [u8], mmu: &'a [u32; MMU_ENTRIES], shift: u32, channel: &'a mut esp_periph::gdma::GdmaOutCh, ver: &'a mut [u32], flash_ver: &'a mut u32 }
+impl PsramOut<'_> {
+    fn sram_range(&self, address: u32, count: usize) -> Option<std::ops::Range<usize>> {
+        let start = address.checked_sub(SRAM_LOW)? as usize;
+        let end = start.checked_add(count).filter(|&n| n <= self.sram.len())?;
+        Some(start..end)
+    }
+    /// (physical offset, bytes left in this window page) for a valid PSRAM entry.
+    fn window(&self, address: u32) -> Option<(usize, usize)> {
+        if !(FLASH_LOW..FLASH_HIGH).contains(&address) { return None; }
+        let entry = *self.mmu.get(((address - FLASH_LOW) >> self.shift) as usize)?;
+        if entry & (MMU_VALID | MMU_PSRAM) != MMU_VALID | MMU_PSRAM { return None; }
+        let mask = (1u32 << self.shift) - 1;
+        let off = (((entry & 0x1ff) as usize) << self.shift) + (address & mask) as usize;
+        Some((off, (1usize << self.shift) - (address & mask) as usize))
+    }
+    /// Whether the whole `count` bytes at `address` lie in fitted PSRAM window pages.
+    fn psram_fits(&self, address: u32, mut left: usize) -> bool {
+        let mut at = address;
+        while left > 0 {
+            let Some((off, room)) = self.window(at) else { return false };
+            let take = room.min(left);
+            if off.checked_add(take).is_none_or(|end| end > self.psram.len()) { return false; }
+            at = at.wrapping_add(take as u32);
+            left -= take;
+        }
+        true
+    }
+}
+impl esp_periph::gdma::OutMemory for PsramOut<'_> {
+    fn out_channel(&mut self) -> &mut esp_periph::gdma::GdmaOutCh { self.channel }
+    fn word(&mut self, address: u32) -> Result<u32, Fault> {
+        if let Some(range) = self.sram_range(address, 4) { return Ok(u32::from_le_bytes(self.sram[range].try_into().unwrap())); }
+        match self.window(address).filter(|&(off, room)| room >= 4 && off + 4 <= self.psram.len()) {
+            Some((off, _)) => Ok(u32::from_le_bytes(self.psram[off..off + 4].try_into().unwrap())),
+            None => Err(Fault::Unmapped),
+        }
+    }
+    fn append(&mut self, address: u32, count: usize, out: &mut Vec<u8>) -> Result<(), (u32, Fault)> {
+        if let Some(range) = self.sram_range(address, count) { out.extend_from_slice(&self.sram[range]); return Ok(()); }
+        if !self.psram_fits(address, count) { return Err((address, Fault::Unmapped)); }
+        let (mut at, mut left) = (address, count);
+        while left > 0 {
+            let (off, room) = self.window(at).unwrap();
+            let take = room.min(left);
+            out.extend_from_slice(&self.psram[off..off + take]);
+            at = at.wrapping_add(take as u32);
+            left -= take;
+        }
         Ok(())
+    }
+    fn writeback(&mut self, address: u32, value: u32) -> Result<(), Fault> {
+        if let Some(range) = self.sram_range(address, 4) {
+            self.sram[range].copy_from_slice(&value.to_le_bytes());
+            bump_code(self.ver, SRAM_LOW, address, 4);
+            return Ok(());
+        }
+        match self.window(address).filter(|&(off, room)| room >= 4 && off + 4 <= self.psram.len()) {
+            Some((off, _)) => { self.psram[off..off + 4].copy_from_slice(&value.to_le_bytes()); *self.flash_ver = self.flash_ver.wrapping_add(1); Ok(()) }
+            None => Err(Fault::Unmapped),
+        }
     }
 }
 
@@ -84,6 +148,9 @@ pub struct SocBus {
     pub sram: Vec<u8>,
     pub lp_sram: Vec<u8>,
     pub flash: Vec<u8>,
+    /// The PSRAM array behind the `MMU_PSRAM` window entries; empty (none fitted) until
+    /// `set_psram_size` sizes it, so a machine that never sizes PSRAM behaves as before.
+    pub psram: Vec<u8>,
     pub mmu: [u32; MMU_ENTRIES],
     pub mmu_index: u32,
     /// SPI_MEM_MMU_POWER_CTRL: bits 4:3 select the page size (0 = 64 KB, 1 = 32, 2 = 16, 3 = 8)
@@ -160,6 +227,7 @@ impl SocBus {
             sram: vec![0; (SRAM_HIGH - SRAM_LOW) as usize],
             lp_sram: vec![0; (LP_SRAM_HIGH - LP_SRAM_LOW) as usize],
             flash: vec![0xff; flash_size],
+            psram: Vec::new(),
             mmu: [0; MMU_ENTRIES], mmu_index: 0, mmu_power_ctrl: 0,
             periph: Peripherals::new(mac), code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES], board: Box::new(esp_soc::NoBoard), uart_pins: false,
             cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None,
@@ -196,10 +264,14 @@ impl SocBus {
         }
     }
 
-    /// A guest store of the low `n` bytes of `v` to HP or LP SRAM, moving its pages' versions.
+    /// A guest store of the low `n` bytes of `v` to HP or LP SRAM (or a fitted PSRAM
+    /// window entry, see `psram_window_store`), moving its pages' versions.
     /// False where there is no writable memory (the caller faults).
     #[inline(always)]
     fn store(&mut self, addr: u32, v: u32, n: usize) -> bool {
+        if !(SRAM_LOW..SRAM_HIGH).contains(&addr) && !(LP_SRAM_LOW..LP_SRAM_HIGH).contains(&addr) {
+            return self.psram_window_store(addr, v, n);
+        }
         let (mem, ver, base) = match addr {
             SRAM_LOW..SRAM_HIGH => (&mut self.sram[..], &mut self.code_ver[..SRAM_PAGES], SRAM_LOW),
             LP_SRAM_LOW..LP_SRAM_HIGH => (&mut self.lp_sram[..], &mut self.code_ver[SRAM_PAGES..ROM_CODE], LP_SRAM_LOW),
@@ -216,6 +288,48 @@ impl SocBus {
     #[inline]
     pub fn page_shift(&self) -> u32 { 16 - ((self.mmu_power_ctrl >> 3) & 3) }
 
+    /// Fit a PSRAM array of `bytes` (0 = none fitted) behind the MMU's PSRAM entries and
+    /// the SPI1 command engine's CS1 device, mirroring the C5 bus's sizing call
+    /// (`esp32c5` SocBus). Presence flips `SpiMem::has_psram` on both SPI engines (the
+    /// shared engine then executes CS1 commands against the backing slice `run_spi`
+    /// passes it) and sizes its octal MR2 density field with the array. C61 PSRAM:
+    /// `SOC_SPIRAM_SUPPORTED`/`SOC_PSRAM_DMA_CAPABLE` (IDF v5.5.4
+    /// soc/esp32c61/include/soc/soc_caps.h:68,340); ESP-IDF's C61 mode choice is quad
+    /// only (components/esp_psram/esp32c61/Kconfig.spiram, the shared engine's quad
+    /// 2/4/8 MiB DEVICE_ID densities — device/esp_psram_impl_ap_quad.c). Capped at
+    /// 64 MiB, and reserved without aborting when the host cannot.
+    pub fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > 64 << 20 { return Err("C61 PSRAM input exceeds 64 MiB".into()); }
+        let mut psram = Vec::new();
+        psram.try_reserve_exact(bytes).map_err(|e| e.to_string())?;
+        psram.resize(bytes, 0);
+        self.psram = psram;
+        let present = bytes != 0;
+        self.periph.spi0.0.has_psram = present;
+        self.periph.spi1.0.has_psram = present;
+        self.periph.spi0.0.set_psram_size(bytes);
+        self.periph.spi1.0.set_psram_size(bytes);
+        self.invalidate_flash_code();
+        Ok(())
+    }
+
+    /// A guest store to the flash window: only a valid PSRAM entry (`MMU_PSRAM`) with the
+    /// fitted array behind it is writable, and the write moves the window's code version
+    /// as a flash-window change would (the window may be executing from PSRAM). Flash
+    /// entries stay read-only here, as before.
+    fn psram_window_store(&mut self, addr: u32, v: u32, n: usize) -> bool {
+        if !(FLASH_LOW..FLASH_HIGH).contains(&addr) { return false; }
+        let shift = self.page_shift();
+        let idx = ((addr - FLASH_LOW) >> shift) as usize;
+        let Some(&entry) = self.mmu.get(idx) else { return false };
+        if entry & (MMU_VALID | MMU_PSRAM) != MMU_VALID | MMU_PSRAM { return false; }
+        let off = (((entry & 0x1ff) as usize) << shift) + (addr & ((1 << shift) - 1)) as usize;
+        let Some(dst) = self.psram.get_mut(off..off.saturating_add(n)) else { return false };
+        dst.copy_from_slice(&v.to_le_bytes()[..n]);
+        self.invalidate_flash_code();
+        true
+    }
+
     /// Resolve to (buffer, offset, writable). The flash window goes through the MMU.
     fn resolve(&mut self, addr: u32) -> Option<(&mut Vec<u8>, usize, bool)> {
         match addr {
@@ -229,7 +343,12 @@ impl SocBus {
                 let entry = self.mmu[idx];
                 if entry & MMU_VALID == 0 { return None; }
                 let off = (((entry & 0x1ff) as usize) << shift) + (addr & ((1 << shift) - 1)) as usize;
-                if off < self.flash.len() { Some((&mut self.flash, off, false)) } else { None }
+                // Bit 9 picks the array (ext_mem_defs.h:49): a PSRAM entry resolves into
+                // the fitted PSRAM array (writable), faulting where no array backs it
+                // rather than aliasing flash.
+                if entry & MMU_PSRAM != 0 {
+                    if off < self.psram.len() { Some((&mut self.psram, off, true)) } else { None }
+                } else if off < self.flash.len() { Some((&mut self.flash, off, false)) } else { None }
             }
             _ => None,
         }
@@ -346,8 +465,8 @@ impl SocBus {
         if self.periph.pmu.hp_trigger { self.periph.pmu.hp_trigger = false; self.periph.pmu.lp_int_raw |= 1 << 31; }
         if self.periph.pmu.lp_trigger { self.periph.pmu.lp_trigger = false; self.periph.pmu.hp_int_raw |= 1 << 29; }
         // HP sleep-entry hook (sleep.rs): PMU SLP_WAKEUP_CNTL0.SLEEP_REQ write
-        // (0x600B_0000 + 0x120 bit 31, pmu_reg.h:2257-2267), decode on write only
-        if a == 0x600B_0120 && v & (1 << 31) != 0 { self.enter_sleep(); }
+        // (0x600B_0000 + 0x124 bit 31, pmu_reg.h:2360), decode on write only
+        if a == 0x600B_0124 && v & (1 << 31) != 0 { self.enter_sleep(); }
         if matches!(a & !0xfff, 0x6009_0000 | 0x6009_1000) && self.board.uses_gpio_waveform() {
             self.board.gpio_waveform_at(self.cycles, esp_soc::pins::ChipPins::C61.routes(&self.periph.gpio, &self.periph.io_mux));
         }
@@ -393,8 +512,11 @@ impl SocBus {
     fn sha_dma_write(&mut self, a: u32) {
         if !matches!(a & !0xfff, 0x6008_9000 | 0x6008_0000) { return; }
         if let Some(ch) = self.periph.gdma.gdma.out_channel_for(7) {
-            let out = esp_periph::gdma::SramOut { base: SRAM_LOW, bytes: &mut self.sram, channel: &mut self.periph.gdma.gdma.out[ch] };
-            self.periph.sha.dma_step(&mut VersionedOut { out, ver: &mut self.code_ver[..SRAM_PAGES] });
+            // C61-PSRAM seam: see `PsramOut`.
+            let shift = self.page_shift();
+            let (ver, rest) = self.code_ver.split_at_mut(SRAM_PAGES);
+            let mut mem = PsramOut { sram: &mut self.sram, psram: &mut self.psram, mmu: &self.mmu, shift, channel: &mut self.periph.gdma.gdma.out[ch], ver, flash_ver: &mut rest[FLASH_CODE - SRAM_PAGES] };
+            self.periph.sha.dma_step(&mut mem);
         }
     }
 
@@ -548,14 +670,21 @@ impl SocBus {
     }
 
     /// One received frame into the next RX descriptor, behind the control header this MAC puts in
-    /// front. The layout is the one `wDev_ProcessRxSucData` reads, which is not the public
-    /// `esp_wifi_rxctrl_t`: 84 fixed bytes (byte 0 the RSSI, byte 3 bits 4 and 5 the address
-    /// match, byte 8 the end state, bytes 12..15 the timestamp, bytes 33..34 bits 9:0 the length
-    /// of a channel-estimate dump), that dump, then 8 bytes with the frame length (14 bits, FCS
-    /// included) and the receive state, then the frame and its FCS. No channel estimate is
-    /// produced, so the header is 92 bytes. The library writes the channel into byte 21 itself.
+    /// front. The layout is the one the C61's `wDev_ProcessRxSucData` reads (IDF v5.5.4
+    /// `components/esp_wifi/lib/esp32c61/libpp.a`, `wdev.o`), which is not the public
+    /// `esp_wifi_rxctrl_t` and not the C6's: 56 fixed bytes (byte 0 the RSSI, byte 3 bits 4 and 5
+    /// the address match, bytes 12..15 the timestamp, byte 43 bit 7 announcing a
+    /// channel-estimate dump), then 8 bytes with the frame length (14 bits, FCS included) and
+    /// the receive state, then the frame and its FCS. `get_sublen_offset` in the same object
+    /// returns 56 with no dump (`li s1,56`; byte 43 negative takes the dump path, and
+    /// MAC+0x98 bit 11 enables the bytes 37..39 dump-length path — both zero in the header
+    /// produced here), and `wDev_ProcessRxSucData` calls it at +0x52 and reads the length back
+    /// from bytes 56..57 (+0x280), so the header is 64 bytes and the length sits at byte 56 —
+    /// the C5/S31 layout, whose `get_sublen_offset` is byte-identical. The C6-cloned 92-byte
+    /// header put every frame 28 bytes late for this library: it read sig_len 0 at byte 56,
+    /// discarded each beacon/probe response/ESP-NOW frame, and a scan always came back empty.
     fn wifi_rx_deliver(&mut self, frame: &[u8], now_us: u64) {
-        const RX_CTRL: usize = 92;
+        const RX_CTRL: usize = 64;
         let mac = &self.periph.wifi_mac;
         if mac.rx_next == 0 { self.periph.wifi_mac.link.drop_rx_unarmed(); return; }
         let desc = mac.addr(mac.rx_next);
@@ -569,8 +698,8 @@ impl SocBus {
         words[0] = (link.rx_meta(frame).1 as u8 as u32) | link.rx_match(frame);   // rssi (-40 dBm for the access point), 1 Mbps legacy; the address match (`StationLink::rx_match`)
         words[3] = now_us as u32;                                       // timestamp
         words[5] = 0xa6;                                                // noise floor -90 dBm
-        words[21] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 84: the frame's length with its FCS
-        words[22] = 0;                                                  // byte 88: receive state, 0 = good
+        words[14] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 56: the frame's length with its FCS
+        words[15] = 0;                                                  // byte 60: receive state, 0 = good
         let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         b.extend_from_slice(frame);
         b.extend_from_slice(&esp_soc::wifi::fcs(frame).to_le_bytes());
@@ -582,13 +711,16 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
-    /// Finite SRAM-backed OUT transfers for SPI2, AES and PARLIO through the shared gather:
+    /// Finite SRAM/PSRAM-window-backed OUT transfers for SPI2, AES and PARLIO through the shared gather:
     /// one transaction per start, so the channel stops after it with OUT_TOTAL_EOF, or with
     /// OUT_DSCR_ERR on a descriptor fault. `out` keeps what was gathered before a fault.
     /// GDMA fields: IDF v5.5.4 soc/esp32c61/register/soc/gdma_reg.h:1665-1716.
     fn gather_dma_out(&mut self, ch: usize, limit: usize, out: &mut Vec<u8>) -> bool {
-        let out_mem = esp_periph::gdma::SramOut { base: SRAM_LOW, bytes: &mut self.sram, channel: &mut self.periph.gdma.gdma.out[ch] };
-        let result = esp_periph::gdma::gather_out(&mut VersionedOut { out: out_mem, ver: &mut self.code_ver[..SRAM_PAGES] }, limit, out);
+        // C61-PSRAM seam: see `PsramOut` (OUT buffers/descriptors may sit in the window).
+        let shift = self.page_shift();
+        let (ver, rest) = self.code_ver.split_at_mut(SRAM_PAGES);
+        let mut out_mem = PsramOut { sram: &mut self.sram, psram: &mut self.psram, mmu: &self.mmu, shift, channel: &mut self.periph.gdma.gdma.out[ch], ver, flash_ver: &mut rest[FLASH_CODE - SRAM_PAGES] };
+        let result = esp_periph::gdma::gather_out(&mut out_mem, limit, out);
         let c = &mut self.periph.gdma.gdma.out[ch];
         c.running = false; c.buf_pos = 0;
         match result {
@@ -756,12 +888,12 @@ impl SocBus {
         self.irq_dirty = true;
     }
 
-    /// Execute a pending SPI1 command against the flash image.
+    /// Execute a pending SPI1 command against the flash image and the fitted PSRAM array
+    /// (empty until `set_psram_size` fits one: CS1 commands then answer as no device).
     fn run_spi(&mut self) {
         self.periph.spi_exec = false;
-        let mut no_psram = Vec::new();
-        self.periph.spi1.0.execute(&mut self.flash, &mut no_psram);
-        // Only a program or erase (a dirty range) changes what the flash window shows.
+        self.periph.spi1.0.execute(&mut self.flash, &mut self.psram);
+        // Only a program or erase (a dirty range, flash or PSRAM) changes what the flash window shows.
         if !self.periph.spi1.0.dirty.is_empty() { self.invalidate_flash_code(); }
         self.periph.spi1.0.dirty.clear();
         self.periph.refresh_work();
@@ -778,6 +910,10 @@ impl SocBus {
 
     pub(crate) fn flash_off(&mut self, addr: u32) -> Option<usize> {
         if !(FLASH_LOW..FLASH_HIGH).contains(&addr) { return None; }
+        // A PSRAM entry's offset indexes `psram`, not `flash`: the BLE flash patcher
+        // must not alias it, so only flash entries resolve here.
+        let idx = ((addr - FLASH_LOW) >> self.page_shift()) as usize;
+        if self.mmu.get(idx).is_some_and(|e| e & MMU_PSRAM != 0) { return None; }
         self.resolve(addr).map(|(_, off, _)| off)
     }
 
@@ -860,7 +996,7 @@ impl SocBus {
     /// OUT_AUTO_WRBACK (conf0 bit 2) returning the descriptor to the CPU;
     /// a descriptor or buffer outside HP SRAM raises OUT_DSCR_ERR (bit 2)
     /// and stops the channel. Buffers are read from HP SRAM (the only DMA
-    /// memory `gather_dma_out`'s SramOut covers on the C61; I2S TX buffers
+    /// memory `gather_dma_out`'s `PsramOut` covers on the C61; I2S TX buffers
     /// in IDF are internal-SRAM DMA buffers).
     #[cold]
     #[inline(never)]
@@ -1063,7 +1199,8 @@ impl Bus for SocBus {
         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 4)); }
         rd!(self, addr, 4, |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()))
     }
-    // Only HP and LP SRAM are writable (`resolve`); the mask ROM and the flash window fault.
+    // HP and LP SRAM are writable, and PSRAM through a valid `MMU_PSRAM` window entry
+    // (`psram_window_store`); the mask ROM and flash entries fault.
     fn write8(&mut self, addr: u32, v: u8) -> Result<(), Fault> {
         if Self::is_periph(addr) { self.periph_write(addr, v as u32, 1); return Ok(()); }
         if self.store(addr, v as u32, 1) { Ok(()) } else { self.last_fault = Some((addr, true)); Err(Fault::Prohibited) }
@@ -1498,5 +1635,46 @@ mod radio154_tests {
         }
         assert_eq!(bus.periph.radio.state, crate::radio::RadioState::Idle, "TX_DONE (no AR) returns to idle");
         assert_ne!(bus.read32(BASE + 0x64).unwrap() & crate::radio::EVENT_TX_DONE, 0);
+    }
+}
+
+#[cfg(test)]
+mod psram_gdma_tests {
+    use super::*;
+    use emu_core::Bus;
+
+    /// One EOF OUT descriptor in SRAM whose buffer sits in PSRAM window entry 5
+    /// (physical page 2): the gather reads the fitted array when one is sized
+    /// (OUT_DONE|OUT_EOF|OUT_TOTAL_EOF), and faults OUT_DSCR_ERR where none is
+    /// fitted — never the flash bytes at the same physical offset.
+    #[test]
+    fn gather_reads_psram_window_buffers_and_faults_unfitted() {
+        let plain: [u8; 16] = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let setup = |b: &mut SocBus| {
+            b.mmu[5] = MMU_VALID | MMU_PSRAM | 2;
+            let (desc, buf) = (SRAM_LOW + 0x2000, FLASH_LOW + 5 * 0x1_0000 + 0x40);
+            for (a, w) in [(desc, (1 << 31) | (1 << 30) | (16 << 12) | 16), (desc + 4, buf), (desc + 8, 0)] { b.write32(a, w).unwrap(); }
+            let c = &mut b.periph.gdma.gdma.out[0];
+            c.running = true; c.desc = desc; c.peri_sel = 0;
+        };
+
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.set_psram_size(4 << 20).unwrap();
+        b.psram[0x2_0040..0x2_0050].copy_from_slice(&plain);
+        setup(&mut b);
+        let mut out = Vec::new();
+        assert!(b.gather_dma_out(0, 16, &mut out), "window buffer gathers");
+        assert_eq!(out, plain.to_vec(), "and reads the PSRAM bytes");
+        let c = &b.periph.gdma.gdma.out[0];
+        assert_eq!((c.int_raw & 0xf, c.running), (0b1011, false), "OUT_DONE, OUT_EOF, OUT_TOTAL_EOF");
+
+        let mut b = SocBus::new(4 << 20, [0; 6]);
+        b.write_flash(0x2_0000, &[0x5a; 16]).unwrap();
+        setup(&mut b);
+        let mut out = Vec::new();
+        assert!(!b.gather_dma_out(0, 16, &mut out), "unfitted window faults instead of aliasing flash");
+        assert!(out.is_empty(), "nothing gathered");
+        let c = &b.periph.gdma.gdma.out[0];
+        assert_eq!((c.int_raw & 0xc, c.running), (1 << 2, false), "OUT_DSCR_ERR, no OUT_TOTAL_EOF");
     }
 }

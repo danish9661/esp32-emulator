@@ -105,6 +105,33 @@ fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutco
     StepOutcome { pc, next_pc: cpu.pc, bytes: None, length: 0, kind: StepKind::TrapBefore(Trap::Interrupt(raw | (irq & CLIC_IRQ_INTERNAL))), control: None }
 }
 
+/// Virtual quanta (EX133): true when this load/store must not execute yet. While the machine
+/// runs a core across scheduling quanta the bus defers device-register accesses, so the access
+/// lands at exact device time when its quantum closes; the caller stops in front of the
+/// instruction without counting it. Plain-memory accesses never defer. A faulting translation
+/// does not defer: execution proceeds and raises the fault as usual.
+#[inline(always)]
+pub(crate) fn defer_stop<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn) -> bool {
+    if !bus.defer_armed() { return false; }
+    use Op::*;
+    let (addr, store) = match i.op {
+        Lb | Lh | Lw | Lbu | Lhu | Flw => (cpu.get(i.rs1).wrapping_add(i.imm as u32), false),
+        Sb | Sh | Sw | Fsw => (cpu.get(i.rs1).wrapping_add(i.imm as u32), true),
+        LrW | ScW | AmoSwapW | AmoAddW | AmoXorW | AmoAndW | AmoOrW | AmoMinW | AmoMaxW | AmoMinuW | AmoMaxuW => (cpu.get(i.rs1).wrapping_add(i.imm as u32), i.op != LrW),
+        CmPush => (cpu.x[2].wrapping_sub(4), true),
+        CmPop | CmPopret | CmPopretz => (cpu.x[2].wrapping_add(i.imm as u32).wrapping_sub(4), false),
+        EspVmulU16LdIncp | EspVaddU16LdIncp | EspVst128Ip | EspVld128Ip | EspVldbc16Ip | EspLd128UsarIp => (cpu.get(i.rs1), false),
+        _ => return false,
+    };
+    let pa = if cpu.privileged {
+        match cpu.translate(bus, addr, if store { crate::mmu::Access::Store } else { crate::mmu::Access::Load }) {
+            Ok(pa) => pa,
+            Err(_) => return false,
+        }
+    } else { addr };
+    bus.defer_access(pa)
+}
+
 /// Execute one slow-path event and retain its exact fetch window and trap timing.
 pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
     let pc = cpu.pc;
@@ -179,6 +206,9 @@ pub fn step_outcome<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> StepOutcome {
         }
     };
     let i = decode_for(cpu.isa(), pc, bytes);
+    if defer_stop(cpu, bus, &i) {
+        return StepOutcome { pc, next_pc: pc, bytes: Some(bytes), length: 0, kind: StepKind::Deferred, control: None };
+    }
     cpu.insn_count += 1; cpu.cycle_count += 1;
     let control = if i.op == Op::FenceI {
         Some(ControlEvent { kind: ControlEventKind::Cache(CacheOperation::FenceInstruction), address: 0 })

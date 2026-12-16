@@ -22,7 +22,11 @@
 //!   faults and all.
 //! - On the privileged profile (S31) blocks run only where fetch is untranslated
 //!   (`Cpu::blocks_allowed`); a translating fetch takes the interpreter's step, and compiled
-//!   regions are never entered with the profile on (their helpers do not translate).
+//!   regions are entered only where data accesses are untranslated too
+//!   (`Cpu::translating(Access::Load)` false at entry: their load/store helpers do not
+//!   translate). M-mode firmware (satp on or off) and satp-off S/U code therefore jit;
+//!   privilege, satp and MPP/MPRV change only through CSR writes, `mret` and traps, which
+//!   end a block (and so a region), so the entry check covers the whole region.
 use crate::bus::Bus;
 use crate::decode::{decode_for, Comp, Insn, Op};
 use crate::exec::{exec_insn_inline, step_outcome, Trap};
@@ -327,10 +331,15 @@ fn jit_compile<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: usize) -> Option<Code> {
 
 /// One instruction through the interpreter, with `Core::run`'s stop tests.
 #[inline(always)]
-fn step_one<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<bool, Trap> {
-    step_outcome(cpu, bus).result()?;
-    Ok(bus.block_break() || (cpu.boundary_bloom != 0 && cpu.boundary_bloom & pc_bit(cpu.pc) != 0))
+fn step_one<B: Bus>(cpu: &mut Cpu, bus: &mut B) -> Result<StepOne, Trap> {
+    let o = step_outcome(cpu, bus);
+    if o.kind == emu_core::StepKind::Deferred { return Ok(StepOne::Deferred); }
+    o.result()?;
+    Ok(StepOne::Ran(bus.block_break() || (cpu.boundary_bloom != 0 && cpu.boundary_bloom & pc_bit(cpu.pc) != 0)))
 }
+
+/// `step_one`'s outcome: ran (with the stop test) or stopped in front of a deferred access.
+enum StepOne { Ran(bool), Deferred }
 
 /// `Core::run` with blocks: the same iterations, state and stops as a loop over `step`.
 pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap>) {
@@ -341,16 +350,25 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
     while used < budget {
         let e = if again.is_some() && cpu.blocks_allowed() { again.take() } else if cpu.waiting || cpu.irq_acts() || !cpu.blocks_allowed() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
         let Some(e) = e else {
-            used += 1;
             match step_one(cpu, bus) {
-                Err(t) => return (used, Some(t)),
-                Ok(true) => return (used, None),
-                Ok(false) => continue,
+                Err(t) => return (used + 1, Some(t)),
+                // stopped in front of a deferred device access: not executed, not counted
+                Ok(StepOne::Deferred) => return (used, None),
+                Ok(StepOne::Ran(true)) => return (used + 1, None),
+                Ok(StepOne::Ran(false)) => { used += 1; continue; }
             }
         };
         let n = (e.n as u32).min(budget - used);
-        // a whole block, no hardware loop counting, no break pending: its compiled code
-        if cpu.blocks.jit.is_some() && !cpu.privileged && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break() {
+        // a whole block, no hardware loop counting, no break pending: its compiled code.
+        // While virtual quanta arm deferral only the x86-64 backend may enter compiled
+        // code (its load/store helpers answer DEFER); the a64/wasm regions have no
+        // defer exit and would execute the access at stale device time. Compiled
+        // helpers take the effective address untranslated, so entry requires the
+        // current privilege to not translate data accesses (M-mode on a privileged
+        // profile included); a mid-region privilege change exits via the Exec
+        // instructions that cause it (CSR writes, mret), which end their block.
+        if cpu.blocks.jit.is_some() && !cpu.translating(crate::mmu::Access::Load) && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break()
+            && (!bus.defer_armed() || cfg!(all(target_arch = "x86_64", target_os = "linux"))) {
             if let Some(code) = jit_code(cpu, bus, (e.pc >> 1) as usize & (ENTRIES - 1)) {
                 let mut ctx = Ctx::new(bus);
                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and
@@ -363,6 +381,10 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
                 match status {
                     TRAP => return (used + done, ctx.trap),
                     STOP => return (used + done, None),
+                    // stopped in front of a deferred device access (x86-64 regions):
+                    // the machine's deferral check ends this run exactly as the
+                    // interpreter's defer_stop does; never spin here re-entering.
+                    crate::jit::DEFER => return (used + done, None),
                     _ => {}
                 }
                 used += done;
@@ -374,6 +396,8 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
         while done < n {
             let i = cpu.blocks.arena[(e.start + done) as usize];
             let pc = cpu.pc;
+            // virtual quanta: stop in front of a deferred device access, uncounted
+            if crate::exec::defer_stop(cpu, bus, &i) { return (used + done, None); }
             bus.note_pc(pc);
             cpu.insn_count += 1; cpu.cycle_count += 1;
             done += 1;

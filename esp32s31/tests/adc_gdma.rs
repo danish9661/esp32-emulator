@@ -97,6 +97,55 @@ fn start_continuous(bus: &mut SocBus, unit: u32, ch: u32, eof_words: u32, desc: 
     rmw(bus, ADC + 0x08, |v| v | (1 << 24)); // TIMER_EN=1
 }
 
+/// Two-entry variant of `start_continuous`: programs `channels` (in guest
+/// pattern order) into the used unit's table the way the guest HAL does
+/// (adc_ll.h adc_ll_digi_set_pattern_table: per item, read the tab word,
+/// clear `(0xFC0000 >> (6*(i%4)))`, OR `((ch<<2)<<18) >> (6*(i%4))`, write
+/// back; item0 at [23:18] for BOTH units, adc_ll.h:393-437 at f055aa28),
+/// patt_len = count-1 on the used unit / 15+OFF on the other, SCAN on the
+/// used unit only. The other unit is left exactly as in `start_continuous`.
+fn start_continuous_patt(bus: &mut SocBus, unit: u32, channels: &[u32], eof_words: u32, desc: u32, buf: u32, ndesc: u32) {
+    let frame_bytes = eof_words * 4;
+    let (ctrl_used, ctrl_other, tab_used) = if unit == 0 { (0x00, 0x04, 0x1c) } else { (0x04, 0x00, 0x2c) };
+    bus.write32(LP_DMA + 0x138, 0).unwrap();
+    rmw(bus, LP_DMA + 0x104, |v| v | (1 << 12));
+    rmw(bus, LP_DMA + 0x08, |v| v | (1 << 1));
+    rmw(bus, ADC + 0x74, |v| (v & !0xffff) | eof_words);
+    for ctrl in [0x00, 0x04] {
+        rmw(bus, ADC + ctrl, |v| v | (1 << 22));
+        rmw(bus, ADC + ctrl, |v| v & !(1 << 22));
+    }
+    for (i, &ch) in channels.iter().enumerate() {
+        let off = 6 * (i % 4) as u32;
+        let six_bit = (ch & 0xf) << 2;
+        rmw(bus, ADC + tab_used + 4 * (i / 4) as u32, |tab| {
+            ((tab & !(0xFC0000u32 >> off)) | ((six_bit << 18) >> off)) & 0xffffff
+        });
+    }
+    let len_field = (channels.len() as u32 - 1) & 0xf;
+    rmw(bus, ADC + ctrl_used, |v| (v & !(0xf << 14)) | (len_field << 14));
+    rmw(bus, ADC + ctrl_other, |v| (v & !(0xf << 14)) | (15 << 14));
+    rmw(bus, ADC + ctrl_used, |v| (v & !((3 << 2) | (1 << 23) | (1 << 25))) | (1 << 2) | (1 << 24));
+    rmw(bus, ADC + ctrl_other, |v| (v & !((3 << 2) | (1 << 23) | (1 << 25))) | (1 << 24));
+    rmw(bus, ADC + 0x08, |v| (v & !(0xfff << 12)) | (250 << 12));
+    for i in 0..ndesc {
+        bus.write32(desc + 12 * i, (1 << 31) | frame_bytes).unwrap();
+        bus.write32(desc + 12 * i + 4, buf + frame_bytes * i).unwrap();
+        bus.write32(desc + 12 * i + 8, desc + 12 * ((i + 1) % ndesc)).unwrap();
+    }
+    rmw(bus, ADC + 0x08, |v| v & !(1 << 24));
+    rmw(bus, LP_DMA + 0x110, |v| v | (1 << 1));
+    rmw(bus, ADC + 0x74, |v| v & !(1 << 31));
+    bus.write32(LP_DMA + 0x100, 1).unwrap();
+    bus.write32(LP_DMA + 0x100, 0).unwrap();
+    rmw(bus, ADC + 0x74, |v| v | (1 << 16));
+    rmw(bus, ADC + 0x74, |v| v & !(1 << 16));
+    bus.write32(LP_DMA + 0x114, desc).unwrap();
+    rmw(bus, LP_DMA + 0x110, |v| (v & !(1 << 1)) | (1 << 2));
+    rmw(bus, ADC + 0x74, |v| v | (1 << 31));
+    rmw(bus, ADC + 0x08, |v| v | (1 << 24));
+}
+
 fn tick_until_suc_eof(bus: &mut SocBus) -> bool {
     for _ in 0..400 {
         bus.tick(8192);
@@ -195,4 +244,148 @@ fn oneshot_hal_sequence_reads_back_stimulus_on_s31() {
     assert_eq!(status & 0x1_ffff, 1234, "SAR1_DATA_STATUS data");
     assert_eq!((status >> 17) & 0x1f, 0, "SAR1_DATA_STATUS channel field ch0");
     assert_ne!(bus.read32(ADC + 0x68).unwrap() & (1 << 31), 0, "SAR1_DONE raw");
+}
+
+/// Discriminating two-entry ADC2 pattern (the reported "crossed" symptom):
+/// pattern [ch1, ch0] on ADC2 must yield alternating
+/// (raw=0x555,ch1,unit2),(raw=0x111,ch0,unit2) words in programmed order,
+/// parse_type2 and raw hex included in the failure message so a crossed
+/// sequence is verbatim. ADC1 two-entry control in the next test.
+#[test]
+fn adc2_two_entry_pattern_ch1_ch0_not_crossed_on_s31() {
+    let mut bus = SocBus::new(1 << 20, [0; 6]);
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 51, 0x555), "ADC2 CH1 = GPIO51 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 50, 0x111), "ADC2 CH0 = GPIO50 stimulus");
+    start_continuous_patt(&mut bus, 1, &[1, 0], 8, DESC, BUF, 2);
+    let eof = tick_until_suc_eof(&mut bus);
+    let (raw, fifo) = (bus.inner.lp_dma.gdma.inp[0].int_raw, bus.inner.adc.digi_fifo_len());
+    assert!(eof, "ADC2 two-entry frame EOFs (gdma int_raw={raw:#x} fifo={fifo})");
+    let words: Vec<u32> = (0..8u32).map(|i| bus.read32(BUF + 4 * i).unwrap()).collect();
+    let parsed: Vec<(u32, u32, u32)> = words.iter().map(|&w| parse_type2(w)).collect();
+    let want: Vec<(u32, u32, u32)> = (0..8).map(|i| if i % 2 == 0 { (0x555, 1, 1) } else { (0x111, 0, 1) }).collect();
+    assert_eq!(parsed, want, "ADC2 [ch1,ch0] frame words hex={words:08x?} parsed={parsed:?}");
+}
+
+/// Reverse guest order: ADC2 pattern [ch0, ch1] must not come back swapped
+/// either (a phase-flipped engine would show [ch1,ch0] here).
+#[test]
+fn adc2_two_entry_pattern_ch0_ch1_not_crossed_on_s31() {
+    let mut bus = SocBus::new(1 << 20, [0; 6]);
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 51, 0x555), "ADC2 CH1 = GPIO51 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 50, 0x111), "ADC2 CH0 = GPIO50 stimulus");
+    start_continuous_patt(&mut bus, 1, &[0, 1], 8, DESC, BUF, 2);
+    let eof = tick_until_suc_eof(&mut bus);
+    let (raw, fifo) = (bus.inner.lp_dma.gdma.inp[0].int_raw, bus.inner.adc.digi_fifo_len());
+    assert!(eof, "ADC2 two-entry frame EOFs (gdma int_raw={raw:#x} fifo={fifo})");
+    let words: Vec<u32> = (0..8u32).map(|i| bus.read32(BUF + 4 * i).unwrap()).collect();
+    let parsed: Vec<(u32, u32, u32)> = words.iter().map(|&w| parse_type2(w)).collect();
+    let want: Vec<(u32, u32, u32)> = (0..8).map(|i| if i % 2 == 0 { (0x111, 0, 1) } else { (0x555, 1, 1) }).collect();
+    assert_eq!(parsed, want, "ADC2 [ch0,ch1] frame words hex={words:08x?} parsed={parsed:?}");
+}
+
+/// ADC1 two-entry control: pattern [ch1, ch0] on ADC1 (GPIO43=0x555,
+/// GPIO42=0x111) alternates (0x555,ch1,unit1),(0x111,ch0,unit1). If this
+/// passes while an ADC2 case fails, the cross is ADC2-table/pin specific;
+/// if both fail identically, the cross is generic pattern phase/packing.
+#[test]
+fn adc1_two_entry_pattern_ch1_ch0_not_crossed_on_s31() {
+    let mut bus = SocBus::new(1 << 20, [0; 6]);
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 43, 0x555), "ADC1 CH1 = GPIO43 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 42, 0x111), "ADC1 CH0 = GPIO42 stimulus");
+    start_continuous_patt(&mut bus, 0, &[1, 0], 8, DESC, BUF, 2);
+    let eof = tick_until_suc_eof(&mut bus);
+    let (raw, fifo) = (bus.inner.lp_dma.gdma.inp[0].int_raw, bus.inner.adc.digi_fifo_len());
+    assert!(eof, "ADC1 two-entry frame EOFs (gdma int_raw={raw:#x} fifo={fifo})");
+    let words: Vec<u32> = (0..8u32).map(|i| bus.read32(BUF + 4 * i).unwrap()).collect();
+    let parsed: Vec<(u32, u32, u32)> = words.iter().map(|&w| parse_type2(w)).collect();
+    let want: Vec<(u32, u32, u32)> = (0..8).map(|i| if i % 2 == 0 { (0x555, 1, 0) } else { (0x111, 0, 0) }).collect();
+    assert_eq!(parsed, want, "ADC1 [ch1,ch0] frame words hex={words:08x?} parsed={parsed:?}");
+}
+
+/// Same-bus fixture-family shape for ADC2: a one-shot ADC2_CH0 read
+/// (TRIGGER_START pass, patt_len=0) first, then continuous ADC2
+/// [ch1, ch0]. A stale pattern pointer or stale FIFO word from the
+/// one-shot phase would phase-flip the standard frame by one slot.
+#[test]
+fn adc2_oneshot_then_continuous_two_entry_not_crossed_on_s31() {
+    let mut bus = SocBus::new(1 << 20, [0; 6]);
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 51, 0x555), "ADC2 CH1 = GPIO51 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 50, 0x111), "ADC2 CH0 = GPIO50 stimulus");
+    // One-shot HAL sequence on ADC2 ch0 (adc_ll_s31.h oneshot program/start):
+    // tab1=(ch0<<2)<<18, patt_type=1, patt_len=0, patt_p_clear pulse, SW, START.
+    bus.write32(ADC + 0x2c, 0).unwrap();
+    rmw(&mut bus, ADC + 0x04, |v| v | (1 << 23) | (2 << 2));
+    rmw(&mut bus, ADC + 0x04, |v| v | (1 << 22));
+    rmw(&mut bus, ADC + 0x04, |v| (v & !(1 << 22)) | (1 << 1));
+    let status = bus.read32(ADC + 0x44).unwrap();
+    assert_eq!(parse_type2(status), (0x111, 0, 1), "one-shot ADC2 ch0 readback (status={status:#x})");
+    assert_ne!(bus.read32(ADC + 0x68).unwrap() & (1 << 30), 0, "SAR2_DONE raw");
+    // Continuous [ch1, ch0] on the same bus.
+    start_continuous_patt(&mut bus, 1, &[1, 0], 8, DESC, BUF, 2);
+    let eof = tick_until_suc_eof(&mut bus);
+    let (raw, fifo) = (bus.inner.lp_dma.gdma.inp[0].int_raw, bus.inner.adc.digi_fifo_len());
+    assert!(eof, "ADC2 frame EOFs after one-shot (gdma int_raw={raw:#x} fifo={fifo})");
+    let words: Vec<u32> = (0..8u32).map(|i| bus.read32(BUF + 4 * i).unwrap()).collect();
+    let parsed: Vec<(u32, u32, u32)> = words.iter().map(|&w| parse_type2(w)).collect();
+    let want: Vec<(u32, u32, u32)> = (0..8).map(|i| if i % 2 == 0 { (0x555, 1, 1) } else { (0x111, 0, 1) }).collect();
+    assert_eq!(parsed, want, "ADC2 [ch1,ch0] after one-shot words hex={words:08x?} parsed={parsed:?}");
+}
+
+/// Mixed BOTH_UNIT shape: ADC1 [ch0] + ADC2 [ch1, ch0] running together
+/// (driver partitions a mixed guest pattern per unit, adc_hal.c:172-190).
+/// The sourced headers give no FIFO interleave order for the two units
+/// (adc_ll_digi_set_convert_mode writes identical bits for BOTH and
+/// ALTER, adc_ll.h:349-356), so the contract asserted here is the one a
+/// guest can rely on: each unit's subsequence, attributed by the TYPE2
+/// unit/channel fields, stays in its programmed order.
+#[test]
+fn adc_both_units_subsequences_not_crossed_on_s31() {
+    let mut bus = SocBus::new(1 << 20, [0; 6]);
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 42, 0x111), "ADC1 CH0 = GPIO42 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 51, 0x555), "ADC2 CH1 = GPIO51 stimulus");
+    assert!(esp_soc::SocBus::adc_set_raw(&mut bus, 50, 0x222), "ADC2 CH0 = GPIO50 stimulus");
+    // GDMA alloc/config + EOF_NUM (12 words = 6 ticks x 2 units).
+    bus.write32(LP_DMA + 0x138, 0).unwrap();
+    rmw(&mut bus, LP_DMA + 0x104, |v| v | (1 << 12));
+    rmw(&mut bus, LP_DMA + 0x08, |v| v | (1 << 1));
+    rmw(&mut bus, ADC + 0x74, |v| (v & !0xffff) | 12);
+    for ctrl in [0x00, 0x04] {
+        rmw(&mut bus, ADC + ctrl, |v| v | (1 << 22));
+        rmw(&mut bus, ADC + ctrl, |v| v & !(1 << 22));
+    }
+    // SAR1: [ch0] len0. SAR2: HAL RMW items [ch1, ch0] len1. Both SCAN.
+    bus.write32(ADC + 0x1c, 0).unwrap();
+    bus.write32(ADC + 0x2c, (1u32 << 2) << 18).unwrap(); // items [ch1, ch0]: item1 ch0 field is 0
+    rmw(&mut bus, ADC, |v| v & !(0xf << 14));
+    rmw(&mut bus, ADC + 0x04, |v| (v & !(0xf << 14)) | (1 << 14));
+    for ctrl in [0x00, 0x04] {
+        rmw(&mut bus, ADC + ctrl, |v| (v & !((3 << 2) | (1 << 23) | (1 << 25))) | (1 << 2) | (1 << 24));
+    }
+    rmw(&mut bus, ADC + 0x08, |v| (v & !(0xfff << 12)) | (250 << 12));
+    for i in 0..2u32 {
+        bus.write32(DESC + 12 * i, (1 << 31) | 48).unwrap();
+        bus.write32(DESC + 12 * i + 4, BUF + 48 * i).unwrap();
+        bus.write32(DESC + 12 * i + 8, DESC + 12 * ((i + 1) % 2)).unwrap();
+    }
+    rmw(&mut bus, ADC + 0x08, |v| v & !(1 << 24));
+    rmw(&mut bus, LP_DMA + 0x110, |v| v | (1 << 1));
+    rmw(&mut bus, ADC + 0x74, |v| v & !(1 << 31));
+    bus.write32(LP_DMA + 0x100, 1).unwrap();
+    bus.write32(LP_DMA + 0x100, 0).unwrap();
+    rmw(&mut bus, ADC + 0x74, |v| v | (1 << 16));
+    rmw(&mut bus, ADC + 0x74, |v| v & !(1 << 16));
+    bus.write32(LP_DMA + 0x114, DESC).unwrap();
+    rmw(&mut bus, LP_DMA + 0x110, |v| (v & !(1 << 1)) | (1 << 2));
+    rmw(&mut bus, ADC + 0x74, |v| v | (1 << 31));
+    rmw(&mut bus, ADC + 0x08, |v| v | (1 << 24));
+    let eof = tick_until_suc_eof(&mut bus);
+    let (raw, fifo) = (bus.inner.lp_dma.gdma.inp[0].int_raw, bus.inner.adc.digi_fifo_len());
+    assert!(eof, "BOTH_UNIT frame EOFs (gdma int_raw={raw:#x} fifo={fifo})");
+    let words: Vec<u32> = (0..12u32).map(|i| bus.read32(BUF + 4 * i).unwrap()).collect();
+    let parsed: Vec<(u32, u32, u32)> = words.iter().map(|&w| parse_type2(w)).collect();
+    let adc1: Vec<(u32, u32, u32)> = parsed.iter().copied().filter(|&(_, _, u)| u == 0).collect();
+    let adc2: Vec<(u32, u32, u32)> = parsed.iter().copied().filter(|&(_, _, u)| u == 1).collect();
+    assert_eq!(adc1, vec![(0x111, 0, 0); 6], "ADC1 subsequence hex={words:08x?} parsed={parsed:?}");
+    let want2: Vec<(u32, u32, u32)> = (0..6).map(|i| if i % 2 == 0 { (0x555, 1, 1) } else { (0x222, 0, 1) }).collect();
+    assert_eq!(adc2, want2, "ADC2 subsequence hex={words:08x?} parsed={parsed:?}");
 }

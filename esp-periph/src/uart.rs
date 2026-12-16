@@ -31,6 +31,10 @@ pub struct UartLayout {
     pub thrhd_mask: u32,
     /// CONF0 (CONF0_SYNC on the C6) rxfifo_rst bit
     pub rxfifo_rst: u32,
+    /// CONF0 (CONF0_SYNC on the C6) loopback bit: while set, the transmitter feeds the
+    /// receiver, as the TXD-to-RXD wire it stands in for would. 0 where unsourced (the
+    /// S31's layout is seeded from v6.1 defaults without a cited LOOPBACK bit).
+    pub loopback: u32,
     /// STATUS rxfifo_cnt: mask of the field at bit 0
     pub rxfifo_cnt_mask: u32,
     /// CONF0 autobaud_en bit, or 0 where the autobaud detector is not modelled. The mask ROM's UART download mode
@@ -42,9 +46,11 @@ pub struct UartLayout {
     pub autobaud_clock_hz: u32,
 }
 impl UartLayout {
-    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000 };
+    // LOOPBACK: S3/C3 CONF0 bit 14 (uart_reg.h UART_LOOPBACK), C6 CONF0_SYNC bit 12;
+    // the C5/H2/C61/P4 maps carry the same bit 12 and mount the C6 layout.
+    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
+    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
+    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, loopback: 1 << 12, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000 };
 }
 
 // ------------------------------------------------------------------ UART
@@ -199,7 +205,16 @@ impl Uart {
     }
     pub fn write(&mut self, off: u32, v: u32) {
         match off {
-            0x0 => self.tx_out.push(v as u8),
+            0x0 => {
+                self.tx_out.push(v as u8);
+                // LOOPBACK: the byte also arrives at the own receiver, behind any host
+                // bytes still queued, overrunning a full FIFO like a wire byte. The
+                // RXFIFO_TOUT level then follows the last looped byte as it does a wire one.
+                if self.layout.loopback != 0 && self.ram.read(0x20) & self.layout.loopback != 0 {
+                    let b = v as u8;
+                    self.wire_input(&[b]);
+                }
+            }
             0xc => self.int_ena = v,
             0x10 => { self.int_raw &= !v | INT_ALWAYS; self.refresh_rx_full(); }
             0x20 => {
@@ -419,6 +434,66 @@ mod tests {
         assert_eq!(u.read(0x1c) & 0xff, 1);
         u.write(0x20, 1 << 22);
         assert_eq!(u.read(0x1c) & 0xff, 0);
+    }
+
+    /// CONF0 LOOPBACK (UART_LOOPBACK, IDF v5.5.4 esp32s3 uart_reg.h:822-828 bit 14; esp32c6
+    /// uart_reg.h:806-812 bit 12 of CONF0_SYNC): a transmitted byte is received by the own
+    /// receiver. Short looped traffic below the full threshold wakes the driver through
+    /// RXFIFO_TOUT after the last byte, as a wire byte does; the byte still leaves on TX.
+    #[test]
+    fn loopback_tx_byte_is_received_and_times_out_after_the_last_byte() {
+        let mut u = Uart::new(UartLayout::S3);
+        u.write(0x20, 1 << 14);                   // LOOPBACK
+        u.write(0x24, 120);                       // rxfifo_full_thrhd above one byte
+        u.write(0xc, INT_RXFIFO_FULL | INT_RXFIFO_TOUT);
+        u.write(0x0, b'A' as u32);
+        assert_eq!(u.tx_out, b"A", "the byte still transmits on the pin");
+        assert_eq!(u.read(0x1c) & 0x3ff, 1, "and arrives in the own RX FIFO");
+        assert_ne!(u.read(0x4) & INT_RXFIFO_TOUT, 0, "timeout interrupt after the byte");
+        assert_eq!(u.read(0x4) & INT_RXFIFO_FULL, 0, "below the full threshold");
+        assert!(u.irq());
+        assert_eq!(u.read(0x0), b'A' as u32);
+        u.write(0x10, INT_RXFIFO_TOUT);
+        assert!(!u.irq(), "drained and cleared: the timeout drops");
+    }
+
+    #[test]
+    fn loopback_off_by_default_and_still_overflows_a_full_fifo() {
+        let mut u = Uart::new(UartLayout::S3);
+        u.write(0x0, b'B' as u32);
+        assert_eq!(u.read(0x1c) & 0x3ff, 0, "no loopback without the CONF0 bit");
+        u.write(0x20, 1 << 14);
+        u.host_input(&[b'x'; RX_FIFO_SIZE]);
+        u.write(0x0, b'C' as u32);
+        assert_eq!(u.tx_out, b"BC");
+        assert_eq!(u.read(0x1c) & 0x3ff, RX_FIFO_SIZE as u32, "the full FIFO keeps its bytes");
+        assert_ne!(u.read(0x4) & INT_RXFIFO_OVF, 0, "the looped byte overruns like a wire byte");
+    }
+
+    /// The C6 map loops back on CONF0_SYNC bit 12 (uart_reg.h:806-812); the S3's bit 14 means
+    /// nothing there. A looped byte also queues behind host bytes still being paced in.
+    #[test]
+    fn loopback_bit_is_per_layout_and_queues_behind_paced_host_bytes() {
+        let mut c6 = Uart::new(UartLayout::C6);
+        c6.write(0x20, 1 << 14);
+        c6.write(0x0, b'D' as u32);
+        assert_eq!(c6.read(0x1c) & 0xff, 0, "bit 14 is not LOOPBACK on the C6 map");
+        c6.write(0x20, 1 << 12);
+        c6.write(0x0, b'D' as u32);
+        assert_eq!(c6.read(0x0), b'D' as u32, "bit 12 loops back on the C6 map");
+        let mut u = Uart::new(UartLayout::S3);
+        u.write(0x20, 1 << 14);
+        let data: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        u.host_input_queued(&data);
+        u.write(0x0, 0xff);
+        let mut got = Vec::new();
+        while u.has_queued() || u.read(0x1c) & 0x3ff != 0 {
+            while u.read(0x1c) & 0x3ff != 0 { got.push(u.read(0x0) as u8); }
+            u.advance(160_000_000 * 10 / 115_200 * 200, 160_000_000, None);
+        }
+        assert_eq!(got.len(), 201);
+        assert_eq!(&got[..200], &data[..]);
+        assert_eq!(got[200], 0xff, "the looped byte arrives after the paced host bytes");
     }
 
     /// A one-character command (below rxfifo_full_thrhd) still wakes the IDF / Arduino driver:

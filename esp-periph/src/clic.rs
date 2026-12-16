@@ -71,6 +71,7 @@ impl ClicCore {
     /// A new matrix input: edge-triggered IDs latch the rising edges (TRIG bit 18 selects the
     /// falling edge, not used by IDF).
     pub fn set_input(&mut self, input: u64) {
+        if input == self.input { return; }
         let rising = input & !self.input;
         for id in 0..CLIC_IDS { if rising & (1 << id) != 0 && self.edge(id) { self.ip_latch |= 1 << id; } }
         self.input = input;

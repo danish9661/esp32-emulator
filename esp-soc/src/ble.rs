@@ -413,7 +413,7 @@ impl Controller {
             // the command is answered instead of falling through to an error.
             INQUIRY => Some(5),
             CREATE_CONNECTION => Some(13),
-            ESP_SET_LE_EVENT_MASK => Some(4),
+            ESP_SET_LE_EVENT_MASK | WRITE_INQUIRY_SCAN_ACTIVITY => Some(4),
             SET_EVENT_MASK | SET_EVENT_MASK_PAGE_2 | LE_SET_EVENT_MASK | LE_SET_PRIVACY_MODE => Some(8),
             LE_SET_RANDOM_ADDRESS => Some(6),
             LE_SET_ADVERTISING_PARAMETERS => Some(15),
@@ -426,9 +426,14 @@ impl Controller {
             WRITE_LOCAL_NAME => Some(248),
             ESP_SET_ADV_REPORT_FLOW_CONTROL | LE_SET_HOST_CHANNEL_CLASSIFICATION => Some(5),
             HOST_COMPLETED_PACKETS => p.first().map(|n| 1 + 4 * *n as usize),
+            // Num_Current_IAC_LAP, then that many 3-octet LAPs.
+            WRITE_CURRENT_IAC_LAP => p.first().map(|n| 1 + 3 * *n as usize),
             _ => None,
         };
-        if expected.is_some_and(|n| n != p.len()) || (op == HOST_COMPLETED_PACKETS && p.is_empty()) {
+        if expected.is_some_and(|n| n != p.len())
+            || (op == HOST_COMPLETED_PACKETS && p.is_empty())
+            || (op == WRITE_CURRENT_IAC_LAP && p.is_empty())
+        {
             self.complete(op, &[0x12]);
             return;
         }
@@ -681,6 +686,8 @@ impl Controller {
             | WRITE_CONNECTION_ACCEPT_TIMEOUT
             | WRITE_PAGE_TIMEOUT
             | WRITE_SCAN_ENABLE
+            | WRITE_INQUIRY_SCAN_ACTIVITY
+            | WRITE_CURRENT_IAC_LAP
             | WRITE_CLASS_OF_DEVICE
             | WRITE_SYNCHRONOUS_FLOW_CONTROL_ENABLE
             | SET_CONTROLLER_TO_HOST_FLOW_CONTROL

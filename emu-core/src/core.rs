@@ -57,6 +57,9 @@ pub enum StepKind {
     Idle,
     TrapBefore(Trap),
     TrapDuring(Trap),
+    /// Virtual quanta (EX133): a load/store stopped in front of a device-register
+    /// access before execution; the instruction did not retire and is not counted.
+    Deferred,
 }
 
 /// Allocation-free facts produced by one slow-path core step. `bytes` supplies the conceptual
@@ -77,7 +80,7 @@ impl StepOutcome {
     #[inline]
     pub fn result(self) -> Result<(), Trap> {
         match self.kind {
-            StepKind::Retired | StepKind::Idle => Ok(()),
+            StepKind::Retired | StepKind::Idle | StepKind::Deferred => Ok(()),
             StepKind::TrapBefore(trap) | StepKind::TrapDuring(trap) => Err(trap),
         }
     }
@@ -85,7 +88,7 @@ impl StepOutcome {
     #[inline]
     pub fn trap(&self) -> Option<Trap> {
         match self.kind {
-            StepKind::Retired | StepKind::Idle => None,
+            StepKind::Retired | StepKind::Idle | StepKind::Deferred => None,
             StepKind::TrapBefore(trap) | StepKind::TrapDuring(trap) => Some(trap),
         }
     }

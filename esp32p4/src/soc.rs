@@ -108,7 +108,7 @@ impl<R: Revision> Soc for Esp32p4<R> {
     const ROM_ELF: &'static str = R::ROM_ELF;
     const CPU_HZ: u64 = periph::CPU_HZ;
     const CORES: usize = 2;
-    const IDLE_CHUNK: u64 = 64;
+    const IDLE_CHUNK: u64 = 512;
     const ROM_BOOT_DEFAULT: bool = true;
     /// 12-byte (dst_start, dst_end, rom_src) entries, as on the C6.
     const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
@@ -172,6 +172,11 @@ impl esp_soc::SocBus for SocBus {
         match c { u32::MAX => uart, c => Some((c.max(1) as u64).min(uart.unwrap_or(u64::MAX))) }
     }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
+    // EX133 virtual quanta: the RISC-V executor stops in front of a non-plain access
+    // while armed (exec::defer_stop), so a core runs across quanta at exact device time.
+    fn can_defer(&self) -> bool { true }
+    fn set_defer(&mut self, on: bool) { self.defer_mmio = on; self.mmio_deferred = false; }
+    fn take_deferred(&mut self) -> bool { std::mem::take(&mut self.mmio_deferred) }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }

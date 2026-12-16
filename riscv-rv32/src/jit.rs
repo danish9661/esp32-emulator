@@ -23,11 +23,10 @@
 //!   `h_exec` (which may read them) and at every exit. `note_pc` is made before every access (in
 //!   the helpers) and for the last instruction at exit (`Ctx::last_pc`).
 //!
-//! Backends: AArch64 on macOS and Linux, WebAssembly with the `wasm-jit-host` feature (the page
-//! compiles the modules). Elsewhere [`AVAILABLE`] is false.
-// Without a backend (x86-64, wasm without a page to compile for) only the shared front end is
-// built, and nothing calls it.
-#![cfg_attr(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "wasm32", feature = "wasm-jit-host"))), allow(dead_code))]
+//! Backends: AArch64 on macOS and Linux, x86-64 on Linux, WebAssembly with the
+//! `wasm-jit-host` feature (the page compiles the modules). Elsewhere [`AVAILABLE`]
+//! is false, and nothing calls the shared front end.
+#![cfg_attr(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "wasm32", feature = "wasm-jit-host"))), allow(dead_code))]
 use crate::block::{decode_block, ends_block, Decoded};
 use crate::bus::Bus;
 use crate::decode::{Insn, Op};
@@ -48,6 +47,11 @@ pub const TRAP: u32 = 1;
 pub const STOP: u32 = 2;
 /// The rest of the block must not run (stale code, a hardware loop): look up `pc` again.
 pub const LEAVE: u32 = 3;
+/// Virtual quanta (EX133): a load/store stopped in front of a deferred device access,
+/// unexecuted and uncounted, exactly as the interpreter's `defer_stop` leaves it. Only
+/// the x86-64 backend's regions can return this (the dispatch loop gates the a64/wasm
+/// backends off while deferral is armed).
+pub const DEFER: u32 = 4;
 
 /// Whole runs of a block before its region is compiled (`Blocks::set_jit_hot`); compiling a wasm
 /// module costs the page far more than a native region.
@@ -96,6 +100,7 @@ extern "C" fn h_exec<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, i: *cons
 extern "C" fn h_load<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32, pc: u32, kind: u32) -> u64 {
     // SAFETY: as `h_exec`.
     let (cpu, bus, ctx) = unsafe { (&mut *cpu, &mut *bus, &mut *ctx) };
+    if bus.defer_armed() && bus.defer_access(va) { return (DEFER as u64) << 32; }
     bus.note_pc(pc);
     let r = match kind {
         0 => bus.read8(va).map(|v| v as i8 as i32 as u32),
@@ -117,6 +122,7 @@ extern "C" fn h_load<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32,
 extern "C" fn h_store<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32, v: u32, pc: u32, kind: u32) -> u32 {
     // SAFETY: as `h_exec`.
     let (cpu, bus, ctx) = unsafe { (&mut *cpu, &mut *bus, &mut *ctx) };
+    if bus.defer_armed() && bus.defer_access(va) { return DEFER; }
     bus.note_pc(pc);
     let r = match kind { 0 => bus.write8(va, v as u8), 1 => bus.write16(va, v as u16), _ => bus.write32(va, v) };
     if r.is_err() {
@@ -125,6 +131,16 @@ extern "C" fn h_store<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32
     }
     cpu.retired_count += 1;
     if bus.block_break() { STOP } else { END }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+/// EX133 pre-check for an Exec-kind memory instruction (AMO/LR/SC) in compiled code:
+/// `DEFER` when the access must not execute yet, else `END`. Does not `note_pc` or retire,
+/// matching the interpreter block loop's `defer_stop` (which runs before `note_pc`).
+extern "C" fn h_defer<B: Bus>(bus: *mut B, va: u32) -> u32 {
+    // SAFETY: as `h_exec`; compiled code passes the exclusive bus pointer `run` received.
+    let bus = unsafe { &mut *bus };
+    if bus.defer_armed() && bus.defer_access(va) { DEFER } else { END }
 }
 
 // ---------------------------------------------------------------- regions
@@ -143,8 +159,9 @@ fn kind(op: Op) -> Kind {
         | Add | Sub | Sll | Slt | Sltu | Xor | Srl | Sra | Or | And
         | Mul | Mulh | Mulhu | Div | Divu | Rem | Remu | Fence
         | Sh1add | Sh2add | Sh3add | Andn | Orn | Xnor | Clz | Ctz | Max | Maxu | Min | Minu
-        | SextB | SextH | ZextH | Rol | Ror | Rori | Rev8
-        | Bclr | Bclri | Bext | Bexti | Binv | Binvi | Bset | Bseti => Kind::Native,
+        | Bclr | Bclri | Bext | Bexti | Binv | Binvi | Bset | Bseti
+        | SextB | SextH | ZextH | Rol | Ror | Rev8
+        => Kind::Native,
         _ => Kind::Exec,
     }
 }
@@ -214,10 +231,12 @@ pub(crate) fn region<B: Bus>(cpu: &Cpu, bus: &mut B, pc: u32, insns: &[Insn], vi
 
 #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 pub use a64::{Jit, AVAILABLE};
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+pub use x86_64::{Jit, AVAILABLE};
 #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-host"))]
 pub use wasm::{Jit, AVAILABLE};
 
-#[cfg(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "wasm32", feature = "wasm-jit-host"))))]
+#[cfg(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "wasm32", feature = "wasm-jit-host"))))]
 mod none {
     use super::*;
     pub const AVAILABLE: bool = false;
@@ -234,7 +253,7 @@ mod none {
         pub unsafe fn call<B: Bus>(_code: Code, _cpu: &mut Cpu, _bus: &mut B, _ctx: &mut Ctx, _budget: u32) -> u64 { unreachable!() }
     }
 }
-#[cfg(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "wasm32", feature = "wasm-jit-host"))))]
+#[cfg(not(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux"), all(target_arch = "wasm32", feature = "wasm-jit-host"))))]
 pub use none::{Jit, AVAILABLE};
 
 /// Counts not yet added to the Cpu: instructions (`insn_count`, `cycle_count`) and those retired
@@ -635,6 +654,563 @@ mod a64 {
         }
         st(a, 2, i.rd);
     }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod x86_64 {
+    //! x86-64 Linux backend: the aarch64 contract (same helpers, exits and region
+    //! protocol) with SysV AMD64 code generation. Entered anywhere the a64 backend
+    //! is — including while virtual quanta arm deferral, whose load/store helpers
+    //! answer `DEFER` (see `super::h_load`); Exec-kind memory ops (AMO/LR/SC) get an
+    //! explicit `h_defer` pre-check in the emitted code.
+    use super::*;
+    use crate::block::may_write;
+    use std::ffi::{c_int, c_void};
+    use std::mem::offset_of;
+
+    pub const AVAILABLE: bool = true;
+
+    /// The helper table compiled code calls through (field order = the offsets below).
+    #[repr(C)]
+    pub struct Helpers { exec: *const (), load: *const (), store: *const (), defer: *const () }
+    const H_EXEC: u32 = 0;
+    const H_LOAD: u32 = 8;
+    const H_STORE: u32 = 16;
+    const H_DEFER: u32 = 24;
+    impl Helpers {
+        fn new<B: Bus>() -> Helpers {
+            Helpers { exec: h_exec::<B> as *const (), load: h_load::<B> as *const (), store: h_store::<B> as *const (), defer: h_defer::<B> as *const () }
+        }
+    }
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    }
+
+    /// Executable memory for one core's regions, and the instruction tables `h_exec` reads.
+    pub struct Jit { base: *mut u8, size: usize, used: usize, tables: Vec<Box<[Insn]>> }
+    // SAFETY: the mapping and the tables are owned by this value and only reached through it.
+    unsafe impl Send for Jit {}
+
+    impl Drop for Jit {
+        // SAFETY: the mapping was created by `new` with this size and is not used afterwards.
+        fn drop(&mut self) { unsafe { munmap(self.base as *mut c_void, self.size); } }
+    }
+
+    const CODE_BYTES: usize = 32 << 20;
+
+    impl Jit {
+        pub fn new() -> Option<Box<Jit>> {
+            // SAFETY: a fresh anonymous RWX mapping (x86-64 Linux needs no W^X dance
+            // and no icache maintenance); failure is checked before the pointer is kept.
+            let p = unsafe { mmap(std::ptr::null_mut(), CODE_BYTES, 7, 0x0002 | 0x0020, -1, 0) };
+            if p as isize == -1 || p.is_null() { return None; }
+            Some(Box::new(Jit { base: p as *mut u8, size: CODE_BYTES, used: 0, tables: Vec::new() }))
+        }
+        /// Forget all code (the caller forgets every block that refers to it).
+        pub fn reset(&mut self) { self.used = 0; self.tables.clear(); }
+        pub fn bytes(&self) -> usize { self.used }
+
+        fn write(&mut self, bytes: &[u8]) -> Option<u32> {
+            if self.used + bytes.len() > self.size { return None; }
+            let off = self.used;
+            // SAFETY: the range is inside the mapping (checked above) and nothing runs
+            // code from it while it is written.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.add(off), bytes.len()); }
+            self.used += bytes.len();
+            Some(off as u32)
+        }
+
+        /// The block's code `compile` returned as `code`.
+        pub fn entry(&self, code: u32) -> Code { Code(self.base.wrapping_add(code as usize)) }
+
+        /// Run the region at `code` with `budget` instructions left (at least its entry block's).
+        /// # Safety
+        /// `code` must come from `entry` of a live `Jit` since its last `reset`, for a block that
+        /// is still the one in memory (the caller's version check).
+        pub unsafe fn call<B: Bus>(code: Code, cpu: &mut Cpu, bus: &mut B, ctx: &mut Ctx, budget: u32) -> u64 {
+            let h = Helpers::new::<B>();
+            type F<B> = unsafe extern "C" fn(*mut Cpu, *mut B, *const Helpers, *mut Ctx, u32) -> u64;
+            let f: F<B> = std::mem::transmute::<*const u8, F<B>>(code.0);
+            f(cpu, bus, &h, ctx, budget)
+        }
+
+        /// Compile a region: the code of each of its blocks as an entry (`Region::members`
+        /// order). Entries are byte offsets on this backend.
+        pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
+            let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+            let (bytes, entries) = emit(r, &tables);
+            let off = self.write(&bytes).ok_or(NoCode::Full)?;
+            self.tables.extend(tables);
+            Ok(entries.into_iter().map(|e| off + e as u32).collect())
+        }
+    }
+
+    // register plan (callee-saved, kept across helper calls)
+    const CPU: u8 = 3; // rbx
+    const BUS: u8 = 5; // rbp (named REG_BUS in the emitter to avoid clash with the Bus trait)
+    const HLP: u8 = 12; // r12
+    const CTX: u8 = 13; // r13
+    const DONE: u8 = 14; // r14
+    const PV: u8 = 15; // r15
+    const RSP: u8 = 4;
+    // scratch (caller-saved)
+    const A: u8 = 0; // rax
+    const B: u8 = 1; // rcx
+    const C: u8 = 2; // rdx
+    const T: u8 = 8; // r8
+    const STATUS: u8 = 10; // r10
+
+    fn xo(r: u8) -> u32 { offset_of!(Cpu, x) as u32 + 4 * r as u32 }
+
+    // ------------------------------------------------------------ tiny assembler
+    struct Asm { c: Vec<u8>, labels: Vec<Option<usize>>, fixups: Vec<(usize, usize)> }
+    impl Asm {
+        fn new() -> Asm { Asm { c: Vec::new(), labels: Vec::new(), fixups: Vec::new() } }
+        fn label(&mut self) -> usize { self.labels.push(None); self.labels.len() - 1 }
+        fn bind(&mut self, l: usize) { self.labels[l] = Some(self.c.len()); }
+        fn here(&self) -> usize { self.c.len() }
+        fn finish(mut self) -> Vec<u8> {
+            for &(pos, l) in &self.fixups {
+                let target = self.labels[l].expect("unbound label") as i64;
+                let rel = (target - (pos as i64 + 4)) as i32;
+                self.c[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            self.c
+        }
+        fn b8(&mut self, v: u8) { self.c.push(v); }
+        fn b32(&mut self, v: u32) { self.c.extend_from_slice(&v.to_le_bytes()); }
+        fn rex(&mut self, w: bool, r: u8, x: u8, b: u8) {
+            if w || r >= 8 || x >= 8 || b >= 8 {
+                self.c.push(0x40 | ((w as u8) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1));
+            }
+        }
+        fn modrm(&mut self, m: u8, reg: u8, rm: u8) { self.c.push((m << 6) | ((reg & 7) << 3) | (rm & 7)); }
+        /// disp32 memory operand `[base+disp]`; SIB when the base needs one (rsp/r12).
+        fn mem_disp(&mut self, reg: u8, base: u8, disp: i32) {
+            self.modrm(2, reg, base);
+            if base & 7 == 4 { self.b8(0x24); }
+            self.b32(disp as u32);
+        }
+        fn rr(&mut self, op: u8, w: bool, dst: u8, src: u8) { self.rex(w, src, 0, dst); self.b8(op); self.modrm(3, src, dst); }
+        fn ld32(&mut self, dst: u8, base: u8, disp: u32) { self.rex(false, dst, 0, base); self.b8(0x8b); self.mem_disp(dst, base, disp as i32); }
+        fn ld64(&mut self, dst: u8, base: u8, disp: u32) { self.rex(true, dst, 0, base); self.b8(0x8b); self.mem_disp(dst, base, disp as i32); }
+        fn st32(&mut self, src: u8, base: u8, disp: u32) { self.rex(false, src, 0, base); self.b8(0x89); self.mem_disp(src, base, disp as i32); }
+        fn st64(&mut self, src: u8, base: u8, disp: u32) { self.rex(true, src, 0, base); self.b8(0x89); self.mem_disp(src, base, disp as i32); }
+        fn mov_imm32(&mut self, dst: u8, imm: u32) { self.rex(false, 0, 0, dst); self.b8(0xb8 + (dst & 7)); self.b32(imm); }
+        fn mov_imm64(&mut self, dst: u8, imm: u64) { self.rex(true, 0, 0, dst); self.b8(0xb8 + (dst & 7)); self.c.extend_from_slice(&imm.to_le_bytes()); }
+        fn mov_rr32(&mut self, dst: u8, src: u8) { self.rr(0x89, false, dst, src); }
+        fn mov_rr64(&mut self, dst: u8, src: u8) { self.rr(0x89, true, dst, src); }
+        fn xor32(&mut self, dst: u8, src: u8) { self.rr(0x31, false, dst, src); }
+        fn add32(&mut self, dst: u8, src: u8) { self.rr(0x01, false, dst, src); }
+        fn sub32(&mut self, dst: u8, src: u8) { self.rr(0x29, false, dst, src); }
+        fn and32(&mut self, dst: u8, src: u8) { self.rr(0x21, false, dst, src); }
+        fn or32(&mut self, dst: u8, src: u8) { self.rr(0x09, false, dst, src); }
+        fn xor_rr32(&mut self, dst: u8, src: u8) { self.rr(0x31, false, dst, src); }
+        fn cmp32(&mut self, a: u8, b: u8) { self.rr(0x39, false, a, b); }
+        fn mov_rr_imm_alu(&mut self, digit: u8, dst: u8, imm: i32) {
+            if (-128..=127).contains(&imm) {
+                self.rex(false, 0, 0, dst); self.b8(0x83); self.modrm(3, digit, dst); self.b8(imm as u8);
+            } else {
+                self.rex(false, 0, 0, dst); self.b8(0x81); self.modrm(3, digit, dst); self.b32(imm as u32);
+            }
+        }
+        fn add_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(0, dst, imm); }
+        fn or_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(1, dst, imm); }
+        fn and_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(4, dst, imm); }
+        fn sub_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(5, dst, imm); }
+        fn xor_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(6, dst, imm); }
+        fn cmp_imm32(&mut self, dst: u8, imm: i32) { self.mov_rr_imm_alu(7, dst, imm); }
+        fn shift_imm32(&mut self, digit: u8, dst: u8, n: u32) { self.rex(false, 0, 0, dst); self.b8(0xc1); self.modrm(3, digit, dst); self.b8((n & 31) as u8); }
+        fn shift_cl32(&mut self, digit: u8, dst: u8) { self.rex(false, 0, 0, dst); self.b8(0xd3); self.modrm(3, digit, dst); }
+        fn shift_imm64(&mut self, digit: u8, dst: u8, n: u32) { self.rex(true, 0, 0, dst); self.b8(0xc1); self.modrm(3, digit, dst); self.b8(n as u8); }
+        fn setcc(&mut self, cc: u8, dst: u8) { self.rex(false, 0, 0, dst); self.b8(0x0f); self.b8(0x90 + cc); self.modrm(3, 0, dst); }
+        fn cmovcc(&mut self, cc: u8, dst: u8, src: u8) { self.rex(false, dst, 0, src); self.b8(0x0f); self.b8(0x40 + cc); self.modrm(3, dst, src); }
+        fn jmp(&mut self, l: usize) { self.b8(0xe9); self.fixups.push((self.c.len(), l)); self.b32(0); }
+        fn jcc(&mut self, cc: u8, l: usize) { self.b8(0x0f); self.b8(0x80 + cc); self.fixups.push((self.c.len(), l)); self.b32(0); }
+        fn call_disp(&mut self, base: u8, disp: u32) {
+            self.rex(false, 0, 0, base); self.b8(0xff); self.modrm(1, 2, base);
+            if base & 7 == 4 { self.b8(0x24); }
+            self.b8(disp as u8);
+        }
+        fn push(&mut self, r: u8) { if r >= 8 { self.b8(0x41); } self.b8(0x50 + (r & 7)); }
+        fn pop(&mut self, r: u8) { if r >= 8 { self.b8(0x41); } self.b8(0x58 + (r & 7)); }
+        fn ret(&mut self) { self.b8(0xc3); }
+    }
+
+    const CC_B: u8 = 2;
+    const CC_AE: u8 = 3;
+    const CC_E: u8 = 4;
+    const CC_NE: u8 = 5;
+    const CC_A: u8 = 7;
+    const CC_L: u8 = 12;
+    const CC_GE: u8 = 13;
+    const CC_G: u8 = 15;
+
+    fn ld(a: &mut Asm, d: u8, r: u8) { if r == 0 { a.xor32(d, d); } else { a.ld32(d, CPU, xo(r)); } }
+    fn st(a: &mut Asm, s: u8, r: u8) { if r != 0 { a.st32(s, CPU, xo(r)); } }
+    fn set_pc(a: &mut Asm, v: u32) { a.mov_imm32(T, v); a.st32(T, CPU, offset_of!(Cpu, pc) as u32); }
+    fn set_last(a: &mut Asm, v: u32) { a.mov_imm32(T, v); a.st32(T, CTX, offset_of!(Ctx, last_pc) as u32); }
+
+    fn add_counter(a: &mut Asm, off: u32, d: u32) {
+        if d == 0 { return; }
+        a.ld64(A, CPU, off); a.rex(true, 0, 0, A);
+        if d <= 127 { a.b8(0x83); a.modrm(3, 0, A); a.b8(d as u8); }
+        else { a.b8(0x81); a.modrm(3, 0, A); a.b32(d); }
+        a.st64(A, CPU, off);
+    }
+    fn flush(a: &mut Asm, p: &mut Pending) {
+        add_counter(a, offset_of!(Cpu, insn_count) as u32, p.insns);
+        add_counter(a, offset_of!(Cpu, cycle_count) as u32, p.insns);
+        add_counter(a, offset_of!(Cpu, retired_count) as u32, p.retired);
+        *p = Pending::default();
+    }
+    fn call_helper(a: &mut Asm, off: u32) { a.call_disp(HLP, off); }
+
+    /// An early exit: `done` instructions count into DONE (the deferred load/store excluded).
+    /// `dyn_status`: the exit returns the STATUS register's value (a helper's
+    /// STOP/LEAVE passthrough, as the a64 backend's STATUS shift does).
+    struct Exit { at: usize, done: u32, pc: u32, pend: Pending, set_pc: Option<u32>, status: Option<u32>, dyn_status: bool }
+
+    fn leave(a: &mut Asm, pc: u32, last: u32, epilogue: usize) {
+        set_pc(a, pc); set_last(a, last); a.mov_rr32(A, DONE); a.jmp(epilogue);
+    }
+
+    fn check_versions(a: &mut Asm, b: &RBlock, fail: usize) {
+        let n = if b.vidx[0] == b.vidx[1] { 1 } else { 2 };
+        for v in 0..n {
+            a.mov_imm32(B, b.vidx[v] * 4);
+            // mov eax, [PV+rcx]: REX.B + 8B /r mod=00 rm=100, SIB scale0 index=rcx base=r15.
+            a.rex(false, A, B, PV); a.b8(0x8b); a.modrm(0, A, 4); a.b8(0x0f);
+            a.cmp_imm32(A, b.ver[v] as i32); a.jcc(CC_NE, fail);
+        }
+    }
+
+    fn emit(r: &Region, tables: &[Box<[Insn]>]) -> (Vec<u8>, Vec<usize>) {
+        let mut a = Asm::new();
+        let epilogue = a.label();
+        let labels: Vec<usize> = r.blocks.iter().map(|_| a.label()).collect();
+        let mut entries = Vec::with_capacity(r.blocks.len());
+        for &l in &labels {
+            entries.push(a.here());
+            // rsp is 16-byte aligned after the pushes + sub (SysV at the helper calls)
+            for reg in [CPU, BUS, HLP, CTX, DONE, PV] { a.push(reg); }
+            a.rex(true, 0, 0, 0); a.b8(0x83); a.modrm(3, 5, 4); a.b8(24); // sub rsp, 24 (REM at [rsp+16], arg scratch at [rsp])
+            a.mov_rr64(CPU, 7); // rbx <- rdi (cpu)
+            a.mov_rr64(BUS, 6); // rbp <- rsi (bus)
+            a.mov_rr64(HLP, 2); // r12 <- rdx (helpers)
+            a.mov_rr64(CTX, 1); // r13 <- rcx (ctx)
+            a.xor32(DONE, DONE);
+            a.st32(T, RSP, 16); // REM slot: budget (r8d) at [rsp+16]
+            a.ld64(PV, CTX, offset_of!(Ctx, pv) as u32);
+            a.jmp(l);
+        }
+        let mut exits: Vec<Exit> = Vec::new();
+        for (bi, b) in r.blocks.iter().enumerate() {
+            a.bind(labels[bi]);
+            block(&mut a, r, b, &tables[bi], &labels, &mut exits, epilogue);
+        }
+        for e in exits {
+            a.bind(e.at);
+            let mut pend = e.pend;
+            flush(&mut a, &mut pend);
+            if let Some(n) = e.set_pc { set_pc(&mut a, n); }
+            set_last(&mut a, e.pc);
+            a.mov_rr32(A, DONE);
+            a.mov_rr_imm_alu(0, A, e.done as i32);
+            if e.dyn_status {
+                a.mov_rr64(C, STATUS); a.shift_imm64(4, C, 32); a.rr(0x09, true, A, C);
+            } else if let Some(s) = e.status {
+                if s != 0 { a.mov_imm64(C, (s as u64) << 32); a.rr(0x09, true, A, C); }
+            }
+            a.jmp(epilogue);
+        }
+        a.bind(epilogue);
+        a.rex(true, 0, 0, 0); a.b8(0x83); a.modrm(3, 0, 4); a.b8(24); // add rsp, 24
+        for reg in [PV, DONE, CTX, HLP, BUS, CPU] { a.pop(reg); }
+        a.ret();
+        (a.finish(), entries)
+    }
+
+    fn load_rem(a: &mut Asm) { a.ld32(A, RSP, 16); }
+    fn sub_rem(a: &mut Asm, n: u32) {
+        a.ld32(A, RSP, 16); a.sub_imm32(A, n as i32); a.st32(A, RSP, 16);
+    }
+
+    fn block(a: &mut Asm, r: &Region, b: &RBlock, table: &[Insn], labels: &[usize], exits: &mut Vec<Exit>, epilogue: usize) {
+        let pc_off = offset_of!(Cpu, pc) as u32;
+        let mut p = Pending::default();
+        let mut pc = b.pc;
+        let n = b.insns.len();
+        for (k, i) in b.insns.iter().enumerate() {
+            let next = pc.wrapping_add(i.len as u32);
+            let k32 = k as u32;
+            let more = k + 1 < n;
+            match kind(i.op) {
+                Kind::Native => { p.insns += 1; p.retired += 1; native(a, i, pc, next, pc_off); }
+                Kind::Load(w) => {
+                    p.insns += 1;
+                    ld(a, A, i.rs1);
+                    if i.imm != 0 { a.add_imm32(A, i.imm); }
+                    a.mov_rr64(7, CPU); a.mov_rr64(6, BUS); a.mov_rr64(2, CTX);
+                    a.mov_rr64(B, A); a.mov_imm32(T, pc); a.mov_imm32(9, w);
+                    call_helper(a, H_LOAD);
+                    a.mov_rr64(STATUS, A); a.shift_imm64(5, STATUS, 32);
+                    let trap = a.label();
+                    a.cmp_imm32(STATUS, TRAP as i32); a.jcc(CC_E, trap);
+                    let defer = a.label();
+                    a.cmp_imm32(STATUS, DEFER as i32); a.jcc(CC_E, defer);
+                    exits.push(Exit { at: trap, done: k32 + 1, pc, pend: p, set_pc: None, status: Some(TRAP), dyn_status: false });
+                    exits.push(Exit { at: defer, done: k32, pc, pend: Pending { insns: p.insns - 1, retired: p.retired }, set_pc: Some(pc), status: Some(DEFER), dyn_status: false });
+                    st(a, A, i.rd);
+                    let out = a.label();
+                    a.cmp_imm32(STATUS, 0); a.jcc(CC_NE, out);
+                    exits.push(Exit { at: out, done: k32 + 1, pc, pend: p, set_pc: Some(next), status: None, dyn_status: true });
+                }
+                Kind::Store(w) => {
+                    p.insns += 1;
+                    ld(a, A, i.rs1);
+                    if i.imm != 0 { a.add_imm32(A, i.imm); }
+                    ld(a, T, i.rs2);
+                    a.mov_rr64(7, CPU); a.mov_rr64(6, BUS); a.mov_rr64(2, CTX);
+                    a.mov_rr64(B, A); a.mov_imm32(9, pc);
+                    // 7th SysV argument (kind) goes on the stack at [rsp]
+                    a.mov_imm32(STATUS, w); a.st32(STATUS, RSP, 0);
+                    call_helper(a, H_STORE);
+                    a.mov_rr32(STATUS, A);
+                    let trap = a.label();
+                    a.cmp_imm32(STATUS, TRAP as i32); a.jcc(CC_E, trap);
+                    let defer = a.label();
+                    a.cmp_imm32(STATUS, DEFER as i32); a.jcc(CC_E, defer);
+                    exits.push(Exit { at: trap, done: k32 + 1, pc, pend: p, set_pc: None, status: Some(TRAP), dyn_status: false });
+                    exits.push(Exit { at: defer, done: k32, pc, pend: Pending { insns: p.insns - 1, retired: p.retired }, set_pc: Some(pc), status: Some(DEFER), dyn_status: false });
+                    let out = a.label();
+                    a.cmp_imm32(STATUS, 0); a.jcc(CC_NE, out);
+                    exits.push(Exit { at: out, done: k32 + 1, pc, pend: p, set_pc: Some(next), status: None, dyn_status: true });
+                    if more {
+                        let stale = a.label();
+                        check_versions(a, b, stale);
+                        exits.push(Exit { at: stale, done: k32 + 1, pc, pend: p, set_pc: Some(next), status: Some(LEAVE), dyn_status: false });
+                    }
+                }
+                Kind::Exec => {
+                    // AMO/LR/SC memory ops defer like a load: pre-check before counting
+                    if defer_check_op(i.op) {
+                        ld(a, A, i.rs1);
+                        a.mov_rr64(7, BUS); a.mov_rr64(B, A);
+                        call_helper(a, H_DEFER);
+                        let defer = a.label();
+                        a.cmp_imm32(A, DEFER as i32); a.jcc(CC_E, defer);
+                        exits.push(Exit { at: defer, done: k32, pc, pend: p, set_pc: Some(pc), status: Some(DEFER), dyn_status: false });
+                    }
+                    p.insns += 1;
+                    flush(a, &mut p);
+                    set_pc(a, pc);
+                    a.mov_rr64(7, CPU); a.mov_rr64(6, BUS); a.mov_rr64(2, CTX);
+                    a.mov_imm64(B, table.as_ptr().wrapping_add(k) as u64);
+                    a.mov_imm32(T, pc);
+                    call_helper(a, H_EXEC);
+                    a.mov_rr32(STATUS, A);
+                    let trap = a.label();
+                    a.cmp_imm32(STATUS, TRAP as i32); a.jcc(CC_E, trap);
+                    exits.push(Exit { at: trap, done: k32 + 1, pc, pend: p, set_pc: None, status: Some(TRAP), dyn_status: false });
+                    let out = a.label();
+                    a.cmp_imm32(STATUS, 0); a.jcc(CC_NE, out);
+                    exits.push(Exit { at: out, done: k32 + 1, pc, pend: p, set_pc: None, status: None, dyn_status: true });
+                    if more && may_write(i.op) {
+                        let stale = a.label();
+                        check_versions(a, b, stale);
+                        exits.push(Exit { at: stale, done: k32 + 1, pc, pend: p, set_pc: None, status: Some(LEAVE), dyn_status: false });
+                    }
+                }
+            }
+            pc = next;
+        }
+        flush(a, &mut p);
+        a.mov_rr_imm_alu(0, DONE, n as i32);
+        sub_rem(a, n as u32);
+        let last = b.last_pc();
+        match b.succ {
+            Succ::Gone => { set_last(a, last); a.mov_rr32(A, DONE); a.jmp(epilogue); }
+            Succ::To(t) => transition(a, r, t, last, labels, epilogue),
+            Succ::Branch { op, rs1, rs2, taken, not } => {
+                ld(a, A, rs1); ld(a, B, rs2); a.cmp32(A, B);
+                let c = match op { Op::Beq => CC_E, Op::Bne => CC_NE, Op::Blt => CC_L, Op::Bge => CC_GE, Op::Bltu => CC_B, _ => CC_AE };
+                let tlabel = a.label();
+                a.jcc(c, tlabel);
+                transition(a, r, not, last, labels, epilogue);
+                a.bind(tlabel);
+                transition(a, r, taken, last, labels, epilogue);
+            }
+        }
+    }
+
+    fn defer_check_op(op: Op) -> bool {
+        use Op::*;
+        matches!(op, LrW | ScW | AmoSwapW | AmoAddW | AmoXorW | AmoAndW | AmoOrW | AmoMinW | AmoMaxW | AmoMinuW | AmoMaxuW)
+    }
+
+    fn transition(a: &mut Asm, r: &Region, t: u32, last: u32, labels: &[usize], epilogue: usize) {
+        if let Some(m) = r.target(t) {
+            let b = &r.blocks[m];
+            let out = a.label();
+            load_rem(a); a.cmp_imm32(A, b.insns.len() as i32); a.jcc(CC_B, out);
+            check_versions(a, b, out);
+            a.jmp(labels[m]);
+            a.bind(out);
+        }
+        leave(a, t, last, epilogue);
+    }
+
+    /// Host code for a native instruction at `pc` (a conditional branch is the block's end;
+    /// `jal` writes its link here, `jalr` its link and the pc). Result in A (rax).
+    fn native(a: &mut Asm, i: &Insn, pc: u32, next: u32, pc_off: u32) {
+        use Op::*;
+        let imm = i.imm;
+        macro_rules! rr { () => {{ ld(a, A, i.rs1); ld(a, B, i.rs2); }} }
+        macro_rules! ri { () => {{ ld(a, A, i.rs1); a.mov_imm32(B, i.imm as u32); }} }
+        match i.op {
+            Fence | Beq | Bne | Blt | Bge | Bltu | Bgeu => return,
+            Lui => { a.mov_imm32(A, imm as u32); }
+            Auipc => { a.mov_imm32(A, pc.wrapping_add(imm as u32)); }
+            Jal => { if i.rd != 0 { a.mov_imm32(A, next); st(a, A, i.rd); } return; }
+            Jalr => {
+                ld(a, A, i.rs1);
+                a.add_imm32(A, imm);
+                a.mov_imm32(B, 0xffff_fffe); a.and32(A, B);
+                if i.rd != 0 { a.mov_imm32(C, next); st(a, C, i.rd); }
+                a.st32(A, CPU, pc_off);
+                return;
+            }
+            Addi => { ld(a, A, i.rs1); a.add_imm32(A, imm); }
+            Slti => { ri!(); a.cmp32(A, B); a.setcc(CC_L, A); a.b8(0x0f); a.b8(0xb6); a.modrm(3, A, A); }
+            Sltiu => { ri!(); a.cmp32(A, B); a.setcc(CC_B, A); a.b8(0x0f); a.b8(0xb6); a.modrm(3, A, A); }
+            Xori => { ld(a, A, i.rs1); a.xor_imm32(A, imm); }
+            Ori => { ld(a, A, i.rs1); a.or_imm32(A, imm); }
+            Andi => { ld(a, A, i.rs1); a.and_imm32(A, imm); }
+            Slli => { ld(a, A, i.rs1); a.shift_imm32(4, A, (imm & 31) as u32); }
+            Srli => { ld(a, A, i.rs1); a.shift_imm32(5, A, (imm & 31) as u32); }
+            Srai => { ld(a, A, i.rs1); a.shift_imm32(7, A, (imm & 31) as u32); }
+            Add => { rr!(); a.add32(A, B); }
+            Sub => { rr!(); a.sub32(A, B); }
+            Sll => { rr!(); a.shift_cl32(4, A); }
+            Srl => { rr!(); a.shift_cl32(5, A); }
+            Sra => { rr!(); a.shift_cl32(7, A); }
+            Slt => { rr!(); a.cmp32(A, B); a.setcc(CC_L, A); a.b8(0x0f); a.b8(0xb6); a.modrm(3, A, A); }
+            Sltu => { rr!(); a.cmp32(A, B); a.setcc(CC_B, A); a.b8(0x0f); a.b8(0xb6); a.modrm(3, A, A); }
+            Xor => { rr!(); a.xor_rr32(A, B); }
+            Or => { rr!(); a.or32(A, B); }
+            And => { rr!(); a.and32(A, B); }
+            Mul => { rr!(); a.rex(false, A, 0, B); a.b8(0x0f); a.b8(0xaf); a.modrm(3, A, B); }
+            Mulh => {
+                rr!();
+                a.rex(true, A, 0, A); a.b8(0x63); a.modrm(3, A, A);
+                a.rex(true, B, 0, B); a.b8(0x63); a.modrm(3, B, B);
+                a.rex(true, A, 0, B); a.b8(0x0f); a.b8(0xaf); a.modrm(3, A, B);
+                a.shift_imm64(5, A, 32);
+            }
+            Mulhu => {
+                rr!();
+                a.xor32(C, C);
+                a.rex(false, 0, 0, B); a.b8(0xf7); a.modrm(3, 4, B);
+                a.mov_rr32(A, C);
+            }
+            Div | Divu | Rem | Remu => {
+                rr!();
+                let signed = i.op == Div || i.op == Rem;
+                let is_rem = i.op == Rem || i.op == Remu;
+                let fix = a.label();
+                let done = a.label();
+                a.cmp_imm32(B, 0); a.jcc(CC_E, fix);
+                if signed {
+                    let do_div = a.label();
+                    a.mov_imm32(T, 0x8000_0000); a.cmp32(A, T); a.jcc(CC_NE, do_div);
+                    a.cmp_imm32(B, -1); a.jcc(CC_NE, do_div);
+                    if is_rem { a.mov_imm32(A, 0); }
+                    a.jmp(done);
+                    a.bind(do_div);
+                }
+                if signed {
+                    a.rex(true, A, 0, A); a.b8(0x63); a.modrm(3, A, A);
+                    a.rex(true, B, 0, B); a.b8(0x63); a.modrm(3, B, B);
+                    a.rex(true, 0, 0, 0); a.b8(0x99); // cqo: rdx:rax = sign-extended dividend
+                    a.rex(true, 0, 0, B); a.b8(0xf7); a.modrm(3, 7, B); // idiv rcx
+                    if is_rem { a.mov_rr32(A, C); }
+                } else {
+                    a.xor32(C, C);
+                    a.rex(false, 0, 0, B); a.b8(0xf7); a.modrm(3, 6, B); // div ecx
+                    if is_rem { a.mov_rr32(A, C); }
+                }
+                a.jmp(done);
+                a.bind(fix);
+                if is_rem { /* eax already holds the dividend */ } else { a.mov_imm32(A, 0xffff_ffff); }
+                a.bind(done);
+            }
+            Sh1add | Sh2add | Sh3add => {
+                let sh = match i.op { Sh1add => 1, Sh2add => 2, _ => 3 };
+                rr!(); a.shift_imm32(4, A, sh); a.add32(A, B);
+            }
+            Andn => { rr!(); a.rex(false, 0, 0, B); a.b8(0xf7); a.modrm(3, 2, B); a.and32(A, B); }
+            Orn => { rr!(); a.rex(false, 0, 0, B); a.b8(0xf7); a.modrm(3, 2, B); a.or32(A, B); }
+            Xnor => { rr!(); a.xor_rr32(A, B); a.rex(false, 0, 0, A); a.b8(0xf7); a.modrm(3, 2, A); }
+            Clz => {
+                ld(a, A, i.rs1);
+                let done = a.label(); let zero = a.label();
+                a.cmp_imm32(A, 0); a.jcc(CC_E, zero);
+                a.rex(false, A, 0, A); a.b8(0x0f); a.b8(0xbd); a.modrm(3, A, A); // bsr eax, eax
+                a.xor_imm32(A, 31); a.jmp(done);
+                a.bind(zero); a.mov_imm32(A, 32);
+                a.bind(done);
+            }
+            Ctz => {
+                ld(a, A, i.rs1);
+                let done = a.label(); let zero = a.label();
+                a.cmp_imm32(A, 0); a.jcc(CC_E, zero);
+                a.rex(false, A, 0, A); a.b8(0x0f); a.b8(0xbc); a.modrm(3, A, A); // bsf eax, eax
+                a.jmp(done);
+                a.bind(zero); a.mov_imm32(A, 32);
+                a.bind(done);
+            }
+            Max | Maxu | Min | Minu => {
+                rr!(); a.cmp32(A, B);
+                let c = match i.op { Max => CC_L, Maxu => CC_B, Min => CC_G, _ => CC_A };
+                a.cmovcc(c, A, B);
+            }
+            SextB => { ld(a, A, i.rs1); a.b8(0x0f); a.b8(0xbe); a.modrm(3, A, A); }
+            SextH => { ld(a, A, i.rs1); a.b8(0x0f); a.b8(0xbf); a.modrm(3, A, A); }
+            ZextH => { ld(a, A, i.rs1); a.b8(0x0f); a.b8(0xb7); a.modrm(3, A, A); }
+            Rol => { rr!(); a.shift_cl32(0, A); }
+            Ror => { rr!(); a.shift_cl32(1, A); }
+            Rori => { ld(a, A, i.rs1); a.shift_imm32(1, A, (imm & 31) as u32); }
+            Rev8 => { ld(a, A, i.rs1); a.rex(false, 0, 0, A); a.b8(0x0f); a.b8(0xc8 + (A & 7)); }
+            Bclr | Binv | Bset | Bext => {
+                rr!();
+                if i.op == Bext {
+                    a.shift_cl32(5, A); a.and_imm32(A, 1);
+                } else {
+                    a.mov_imm32(C, 1); a.shift_cl32(4, C);
+                    match i.op {
+                        Bclr => { a.rex(false, 0, 0, C); a.b8(0xf7); a.modrm(3, 2, C); a.and32(A, C); }
+                        Binv => { a.xor_rr32(A, C); }
+                        _ => { a.or32(A, C); }
+                    }
+                }
+            }
+            Bclri | Binvi | Bseti => {
+                ld(a, A, i.rs1); a.mov_imm32(C, 1u32 << (imm & 31));
+                match i.op {
+                    Bclri => { a.rex(false, 0, 0, C); a.b8(0xf7); a.modrm(3, 2, C); a.and32(A, C); }
+                    Binvi => { a.xor_rr32(A, C); }
+                    _ => { a.or32(A, C); }
+                }
+            }
+            Bexti => { ld(a, A, i.rs1); a.shift_imm32(5, A, (imm & 31) as u32); a.and_imm32(A, 1); }
+            _ => unreachable!("not a native instruction: {:?}", i.op),
+        }
+        st(a, A, i.rd);
+    }
+
 }
 
 #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-host"))]

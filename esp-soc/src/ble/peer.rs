@@ -2144,6 +2144,27 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| c.pop_packet()).count(), 1, "only ACL credit, no repeated discovery request");
     }
     #[test]
+    fn classic_iac_lap_and_inquiry_scan_activity_commands() {
+        // Write_Current_IAC_LAP (0x0C3A) and Write_Inquiry_Scan_Activity (0x0C1E),
+        // the scan-mode writes a Classic (BR/EDR) guest issues after SPP start
+        // (docs/evidence/s31-btc-fixture/README.md pinpoint). Bad lengths take
+        // the length gate's 0x12, as for Write_Local_Name above, not 0x01.
+        let mut c = Session::default();
+        cmd(&mut c, 0x0c3a, &[1, 0x33, 0x8b, 0x9e]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x3a, 0x0c, 0]);
+        cmd(&mut c, 0x0c3a, &[2, 0x33, 0x8b, 0x9e, 0x00, 0x8b, 0x9e]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x3a, 0x0c, 0]);
+        cmd(&mut c, 0x0c3a, &[2, 0x33, 0x8b, 0x9e]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x3a, 0x0c, 0x12]);
+        cmd(&mut c, 0x0c3a, &[]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x3a, 0x0c, 0x12]);
+        cmd(&mut c, 0x0c1e, &[0x00, 0x08, 0x12, 0x00]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x1e, 0x0c, 0]);
+        cmd(&mut c, 0x0c1e, &[0x00, 0x08, 0x12]);
+        assert_eq!(c.pop_packet().unwrap(), [4, 14, 4, 1, 0x1e, 0x0c, 0x12]);
+        assert!(!c.drain_log().iter().any(|l| l.contains("unsupported HCI opcode")));
+    }
+    #[test]
     fn acl_reassembly_rejects_bad_lengths_and_virtual_peripheral_answers_att() {
         let mut c = Session::default();
         let mut p = [0; 25];

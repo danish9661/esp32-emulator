@@ -94,8 +94,14 @@ impl Mwdt {
         if ticks == 0 || self.reset.is_some() || self.clock & 0x802 != 0x800 { return Ok(()); }
         if self.active.control & (1 << 14) != 0 { return Err(Fault::Prohibited); }
         if self.active.control & EN == 0 { return Ok(()); }
-        let total = u128::from(self.fraction) + u128::from(ticks); let div = u128::from(self.active.divisor);
-        self.fraction = (total % div) as u64; self.elapsed = self.elapsed.saturating_add((total / div) as u64);
+        // Exact u64 fast path; u128 below when fraction + ticks does not fit.
+        if let Some(total) = self.fraction.checked_add(ticks) {
+            let div = u64::from(self.active.divisor);
+            self.fraction = total % div; self.elapsed = self.elapsed.saturating_add(total / div);
+        } else {
+            let total = u128::from(self.fraction) + u128::from(ticks); let div = u128::from(self.active.divisor);
+            self.fraction = (total % div) as u64; self.elapsed = self.elapsed.saturating_add((total / div) as u64);
+        }
         for _ in 0..4 {
             if self.stage >= 4 { break; }
             let timeout = u64::from(self.active.hold[self.stage]); if self.elapsed < timeout { break; }

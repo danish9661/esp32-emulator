@@ -31,6 +31,15 @@ impl Soc for C61 {
         let mut c = Cpu::new_rv32imac();
         c.clic = true;
         c.clic_std = true;
+        // The 2nd-stage bootloader polls `rdcycle` for its entropy delay
+        // (`bootloader_fill_random`: XOR WDEV_RND_REG until the cycle delta
+        // passes the threshold, IDF v5.5.4 bootloader_random.c:52-55 via
+        // `esp_cpu_get_cycle_count` -> CSR cycle, rv_utils.h:106-108; the C61
+        // has no CSR_PC — soc_caps.h — so the cycle CSR is the path), so the
+        // C61 core must expose the user cycle/instret counters like the
+        // C5/P4/S31 cores do; with them off `rdcycle` reads 0 and the
+        // bootloader spins forever after mapping app segment 0.
+        c.user_counters = true;
         c
     }
     fn function_hooks(bus: &SocBus) -> &[u32] { &bus.ble.hooks }
@@ -244,11 +253,19 @@ impl esp_soc::SocBus for SocBus {
         // A deep-sleep wake (cause 5) leaves its latch in the always-on PMU:
         // carry STATUS0 across so `esp_sleep_get_wakeup_cause` reads it after
         // the reboot (sleep_modes.c reads it gated on CORE_DEEP_SLEEP).
-        if cause == 5 { p.pmu.write(0x140, old.pmu.read(0x140)); }
+        if cause == 5 { p.pmu.write(0x144, old.pmu.read(0x144)); }
         p.assist_debug.saved_pc = old.misc.cur_pc;   // where the core was when the reset took effect
         // The flash chip is on the board, not in the chip: its JEDEC capacity survives a reset.
         p.spi0.0.jedec = old.spi0.0.jedec;
         p.spi1.0.jedec = old.spi1.0.jedec;
+        // Nor is the PSRAM on CS1: the array (`self.psram`, in the bus) is untouched by a
+        // reboot like the S3's, and its presence/MR2 density re-arm on the fresh engines —
+        // `Peripherals::new` forces `has_psram` false on the C61, so both are carried over
+        // (mirrors esp32s3 soc.rs reboot: `psram_mr[2]` kept on both SPI engines).
+        p.spi0.0.has_psram = old.spi0.0.has_psram;
+        p.spi1.0.has_psram = old.spi1.0.has_psram;
+        p.spi0.0.psram_mr[2] = old.spi0.0.psram_mr[2];
+        p.spi1.0.psram_mr[2] = old.spi1.0.psram_mr[2];
         p.gpio.restore_external(&old.gpio);
         // Strapping pins are board wiring, not chip state: re-latch the strap word
         // from the restored pad levels (host/board drives carried by
@@ -319,6 +336,10 @@ impl esp_soc::SocBus for SocBus {
         self.invalidate_flash_code();
         let cap = bytes.trailing_zeros() as u8; self.periph.spi1.0.jedec[2] = cap; self.periph.spi0.0.jedec[2] = cap;
     }
+    /// The generic `SocBus::set_psram_size` override (esp-soc default: "this chip has no
+    /// PSRAM"), delegating to the inherent sizing in `bus.rs` — the array, both engines'
+    /// `has_psram` presence and their MR2 density (mirrors esp32s3 soc.rs trait impl).
+    fn set_psram_size(&mut self, bytes: usize) -> Result<(), String> { SocBus::set_psram_size(self, bytes) }
     fn set_strap(&mut self, v: u32) {
         // Host strap seam (the `--strap` CLI value): store the word the ROM will
         // read at GPIO_STRAP_REG and drive the strap pads to match, so a later

@@ -200,3 +200,96 @@ $ cargo clippy --release -p esp32s31 --all-targets -- -D warnings
 Native replay pre/post: identical engine code (test + docs only), same
 binary, same fixture bin — serial above; stdout byte-identical to
 `docs/evidence/s31-fixtures3/camcap-boot.stdout.txt` (`diff` clean).
+
+## Addendum (agent/s31-dvp-source): DVP signal source — frame completes
+
+Branch `agent/s31-dvp-source` from `md`. The fixtures#7 camcap2 boot
+(`CAM_RECV err=0x106`) decomposed into one guest-API shape and two
+engine-source seams; all three are now fixed, and the corrected guest
+completes a frame natively (below).
+
+### Decomposition verdict
+
+1. **Guest-API shape (fixture lane, fixed in `tools/s31-camcap2`).**
+   IDF v6.1 `esp_cam_ctlr_dvp_cam.c` installs `del/enable/start/stop/
+   disable/callbacks/get_internal_buffer/get_buffer_len/alloc_buffer/
+   format_conversion` on `base` — never `receive` — so
+   `esp_cam_ctlr_receive()` returns `ESP_ERR_NOT_SUPPORTED` on silicon
+   too. The sourced completion path is GDMA `on_recv_eof` →
+   `esp_cam_ctlr_recv_frame_done_isr` (`.c:281-310`): it re-arms via
+   `esp_cam_ctlr_dvp_start_trans` (`.c:154-190`), then calls
+   `cbs.on_trans_finished` with `received_size` from
+   `esp_cam_ctlr_dvp_get_recved_size`. EOF on the wire comes from
+   `cam_hal_init`'s `cam_ll_enable_vsync_generate_eof(...,1)`
+   (VS_EOF_EN, CAM_CTRL bit 8) — the GDMA desc chain itself carries
+   `suc_eof=0` everywhere (`esp_cam_ctlr_dvp_gdma.c`
+   `esp_cam_ctlr_dvp_config_dma_desc`). The guest now waits on a
+   semaphore given from `on_trans_finished` (which also records
+   `received_size` + an FNV-1a checksum) instead of polling `receive`.
+2. **Engine clock gate (fixed).** On the S31 the CAM clock
+   select/enable live in HP_SYS_CLKRST `lcdcam_cam_ctrl0` (+0x158:
+   CAM_CLK_SRC_SEL[1:0] `hp_sys_clkrst_reg.h:3471-3477`, CAM_CLK_EN
+   bit 2 `:3478`); `cam_ll_enable_clk`/`cam_ll_select_clk_src` write
+   there (esp_hal_cam `cam_ll.h:75-105`), never to CAM_CTRL[30:29].
+   The engine modelled +0x158 as unmodelled storage and gated
+   `cam_active` on the S3 CAM_CLK_SEL field, so `cam_step` never ran
+   for the real guest (boot CAM_CTRL=0x100 = VS_EOF_EN only). +0x158
+   is now routed into `LcdCam::cam_clock_write` (`bus.rs`,
+   `periph.rs` `LCDCAM_CAM_CLOCK`) and `refresh_cam_active` accepts
+   CAM_CLK_EN. Boot stderr confirms: `0 unmodelled peripheral
+   registers used as storage` (was `0x20587158=0x3d`).
+3. **Engine frame source (fixed).** S3 precedent: board-level sensor
+   (`esp32s3/src/board/waveshare_cam.rs` OV5640 over SCCB +
+   `esp_soc::camera::Ov5640Camera`; `HostFrameSource::frame` delivers
+   a black frame for a configured sensor with no host picture,
+   `esp-soc/src/camera.rs:131-143`). No S31 board carries a sensor
+   (`camera_frame()` = None) and the guest does no SCCB init (neither
+   does `tools/s31-cam`, init-only), so `SocBus::cam_step`
+   (`esp32s31/src/soc.rs`) now stages a deterministic synthetic frame
+   (`LcdCam::synthetic_cam_frame`: pixel p as u16 LE) sized to the
+   guest's armed GDMA IN chain capacity (`S31Bus::camera_in_capacity`)
+   when the board yields none. A board sensor frame still wins.
+
+### Native proof (this lane, verbatim)
+
+Rebuilt guest (sparse IDF v6.1 `fff9895c` fetch in scratch, script
+steps; app sha256 `fd49aa96…`, merged `e3fca796…`; bootloader
+`961c63ad…`/ptable `7f00b6c0…` unchanged pins), CLI built
+worktree-local. Boot `--board coreboard1 --console uart0
+--max-seconds 20` (full stdout `camcap2-dvp-source-boot.stdout.txt`
+beside this README; 0 exceptions):
+
+```text
+CAM_DVP_INIT err=0x0
+CAM_NEW err=0x0 handle=0x50000a1c
+CAM_BUF_PSRAM ptr=0x50000d80 ext_ram=1 ok=1
+CAM_ENABLE err=0x0
+CAM_START err=0x0 new_trans=1
+CAM_CTRL_AFTER_START=0x00000100 CAM_CTRL1_AFTER_START=0x20000000
+CAM_FRAME count=1 recv_size=153600 cksum=588180c5 new_trans=2
+CAM_STOP err=0x0
+CAMCAP_DONE
+CAMCAP2_DONE
+```
+
+`cksum=588180c5` was verified by independent recomputation (FNV-1a
+over the synthetic pattern, 153600 bytes) — the bytes the guest
+checksummed in `on_trans_finished` are exactly the bytes the engine
+scattered. Pre-fix serial: fixtures#7 README (`CAM_RECV err=0x106`).
+
+Tests (worktree-local target — the shared target cross-links sibling
+lanes' `esp32s31` lib artifacts, fixtures#5 warning):
+`camera_hp_sys_cam_clock_enables_capture_without_cam_clk_sel` (lib)
+and `dvp_guest_shape_hp_sys_clock_vs_eof_synthetic_frame_completes`
+(`tests/lcd_i80.rs`, real-guest register shape) added;
+`cargo test --release -p esp32s31 --lib` 340 passed;
+`--test lcd_i80` 13 passed; `cargo clippy --release -p esp32s31
+--all-targets -- -D warnings` clean.
+
+Environment note: sibling lanes held load1 ~25–35 and MemAvailable
+oscillated 2.1–7.0 GiB during this lane; the fixtures7 script's
+load≤12 gate blocked once after its 20 min bound, so the camcap2
+rebuild ran the script's exact steps manually (ninja -j2) inside a
+≥4096 MiB window (two readings 5.9/5.9 GiB; PSI full avg10 ≤0.31).
+Scratch (IDF fetch, build tree, CLI target) lived under
+`<wt>/.tmp-vitest/` and was deleted whole at lane end.

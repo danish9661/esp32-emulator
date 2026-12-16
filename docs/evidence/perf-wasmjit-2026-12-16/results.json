@@ -1,0 +1,47 @@
+{
+  "lane": "browser-jit (esp32sim engine wt agent/wasm-jit-browser + FE wt agent/wasm-jit-runner)",
+  "date": "2026-12-16",
+  "pins": {
+    "engineMd": "a8e687a9",
+    "engineFix": "cd2cbc1c",
+    "feMd": "63eaf01d",
+    "feFix": "020abe72",
+    "pinnedBridgeSha256": "bb8199dd0d06c25435845216e0ad30440a4cbb178ec92d30b8523b41779e6a26",
+    "fixedBridgeSha256": "7471e70dd675af0d8ee952bb34b1e71037bb457bd7c75e83248013ada029afa9",
+    "fixedBridgeRebuild": "bit-identical on rebuild from cd2cbc1c (cargo wasm32 release + wasm-opt -O3 -g, recipe FEATURES.md bridge line)"
+  },
+  "audit": {
+    "feActivation": "PRESENT: esp32sc-runner.ts createJitHost :610, instantiate imports :4297, attach :4301, esp32sim_set_jit(emu,1) :4423; pinned wasm imports env.host_jit_compile/host_jit_release/host_log",
+    "xtensaSidecar": "esp32sim_jit_prepare/commit (wasm/src/browser_jit.rs:48,189) never called by FE, but S3-only by construction (browser_jit.rs:55 s3_mut else 0; wasm-jit crate LX7 SRAM 5-opcode emitter) - irrelevant to P4/S31",
+    "s31Break": "riscv-rv32/src/block.rs pre-fix gate !cpu.privileged; privileged=true only on S31 profile (state.rs:305 new_esp32s31); rationale mmu.rs helpers do not translate",
+    "kernelCensusExport": "absent from pinned wasm exports (checked full export list); census via esp32sim_jit_stats + Node host counters; RV32 jit_retired_instructions is defined 0 (emu-core/src/core.rs:120)"
+  },
+  "node": {
+    "note": "jit-census.mjs (this dir) on pinned vs fixed bridge wasm; load1 17-25 during census phase (rates indicative, insn counts deterministic and identical on/off)",
+    "s31Hello10s": {"pinnedOn": {"compiled": 0, "hostCompileCalls": 0, "insns": 6398072064, "emuRate": 0.5996}, "pinnedOff": {"insns": 6398072064, "emuRate": 0.6657}, "fixedOn": {"compiled": 409, "insns": 6398072064, "emuRate": 0.7107}},
+    "s31Mosaico6s": {"pinnedOn": {"compiled": 0, "insns": 3825595264, "minsPerS": 73.44}, "gateFixedInstrOn": {"compiled": 3399, "insnsViaJit": 364752785, "jitCalls": 31028486, "gateEntries": 36170286, "insns": 3825595264, "minsPerS": 81.66, "compileMs": 6985.6}, "gateFixedInstrOff": {"insns": 3825595264, "minsPerS": 50.18}},
+    "p4Hello10s": {"pinnedOn": {"compiled": 193, "insns": 3600000000, "emuRate": 0.6313}, "pinnedOff": {"emuRate": 0.7601}, "fixedOn": {"compiled": 193, "emuRate": 0.8326}, "instrCoverage": {"calls": 420076, "insnsViaJit": 3897278, "gateEntries": 579514, "codeWarming": 148653, "gateHwlp": 0, "gateBlockBreak": 0}},
+    "p4Lcd35Active6s": {"pinnedOn": {"compiled": 2385, "insns": 4301153152, "emuRate": 0.2163}, "pinnedOff": {"emuRate": 0.1811}},
+    "c3Hello10s": {"pinnedOn": {"compiled": 154, "emuRate": 5.322}, "pinnedOff": {"emuRate": 5.4975}},
+    "classicHello10s": {"pinnedOn": {"hostCompiled": 338, "jitRetired": 1123882, "emuRate": 11.4548}, "fixedOn": {"hostCompiled": 338, "insns": 7061489}}
+  },
+  "browser": {
+    "note": "FE wt vite :5319, real Simulation Speed dialog, achieved = dsimMs/dwallMs from __simPaceByBoard over >=10s after simMs>=12000 settle; served wasm sha verified per phase (bb8199dd pre / 7471e70d post, copied in wt only, restored after); load1 ranges per cell",
+    "s31Hello2x": {"pre": 0.3161, "post": 0.3514, "postRepeatQuiet": 0.5395, "throttleprofRefPre": 0.439},
+    "s31Hello1xPost": 0.5011,
+    "p4Hello2x": {"pre": 0.4766, "post": 0.3202, "throttleprofRefPre": 0.388},
+    "p4Hello1xPost": 0.4642,
+    "classicHello2x": {"measuredThisLane": "blocked: sketch-compile boot blank in wt vite (3 attempts, backend :5000 up, FIXEDBIN cells fine)", "throttleprofRefPre": "1.329-1.387"}
+  },
+  "gates": {
+    "memAvailableMiB": "6799/5033 at rebuild; browser cells 3156 (small-task rule, PSI-full avg10 0.00) to 6109; one invalid post cell discarded after MemAvailable fell to 1142 MiB (sibling pressure) and rerun",
+    "psiMemoryFullAvg10": "<=0.14 in all kept phases",
+    "load1": "browser cells 5-16 (shared host, sibling lanes); Node census 17-25",
+    "mesa": "OpenGL renderer Mesa Intel(R) Graphics (RPL-S), 4.6 (glxinfo); headless Chromium",
+    "disk": ">=6.3G free throughout (abort guard 3G never hit)"
+  },
+  "criteria": {
+    "p4S31AtLeast1xAt2xBrowser": "NOT MET on hello fixtures (0.32-0.54 achieved); JIT activation/coverage fixed and proven, hello remains idle/slice-overhead-bound - see README pinpoint for rtspeed lane",
+    "classicMaintained": "by diff scope (riscv-only change) + Node census identical (338 compiles); browser classic cell blocked in wt (above)"
+  }
+}

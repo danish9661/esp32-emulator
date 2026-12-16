@@ -1,0 +1,26 @@
+# Pinned config for the ESP32-S31 Classic (Bluedroid BR/EDR over VHCI)
+# fixture (ESP-IDF v6.1, pin fff9895c82d744c7237be8847347bdd1b07c6643,
+# --preview esp32s31). Reproducible-build settings mirror tools/s31-ble.
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="s31-btc-1"
+# Bluedroid host over the BTDM controller in BR/EDR-only mode (the mode
+# choice the upstream bt_spp_acceptor example sdkconfig.defaults sets,
+# pin tree: examples/bluetooth/bluedroid/classic_bt/bt_spp_acceptor/
+# sdkconfig.defaults), HCI over VHCI/RAM (transport Kconfig default),
+# so the app links hci_driver_standard.c's esp_vhci_host_* trio — the
+# guest transport the emulator's VHCI seam intercepts
+# (esp32s31/src/ble.rs). BR_EDR_ONLY makes
+# BT_CONTROLLER_INIT_CONFIG_DEFAULT() fill bluetooth_mode =
+# ESP_BT_MODE_CLASSIC_BT (2); the guest enables with the same value
+# (the pairing the emulator hook requires). SPP acceptor profile only.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=y
+CONFIG_BT_CONTROLLER_ENABLED=y
+CONFIG_BTDM_CTRL_MODE_BR_EDR_ONLY=y
+CONFIG_BT_CLASSIC_ENABLED=y
+CONFIG_BT_SPP_ENABLED=y
+CONFIG_BT_BLE_ENABLED=n
+CONFIG_BT_CTRL_HCI_INTERFACE_USE_RAM=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

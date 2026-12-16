@@ -1,0 +1,15 @@
+# Pinned config for the ESP32-C61 SDIO-slave packet-echo fixture
+# (ESP-IDF v5.5.4, target esp32c61). Mirrors the classic ESP32 guest
+# build (FE esp32-sdio-slave-NOTICE.txt: CONFIG_APP_PROJECT_VER +
+# INFO log, needed so the per-buffer ESP_LOG_BUFFER_HEXDUMP at INFO
+# prints the received bytes) plus the c61-sec fixture conventions
+# (reproducible build, 4MB flash matching the engine CLI/FE runner
+# default, task watchdog off so the blocking packet-continuation
+# recv and the long RX-wait native runs never panic on TWDT).
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+CONFIG_APP_EXCLUDE_PROJECT_VER_VAR=n
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="c61-sdio-1"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_ESP_TASK_WDT_EN=n

@@ -14,39 +14,81 @@ use esp_periph::{Device, RegRam, WriteEffect};
 ///   13:7 and pulses bit 14 (start); the library's `ram_set_chan_freq_sw_start` then spins on
 ///   `+0xCC` bit 8 (done). The synthesiser settling is not modelled: the switch is done at the
 ///   start pulse, and stays done until the next one.
-/// - **IQ estimate.** `ram_iq_est_enable` (from `dc_iq_est_new`, which the scan runs on every
-///   channel) sets `+0x474` bit 0 (enable) then bit 1 (start) and spins on `+0x4A0` bit 16
-///   (done). There is no signal to estimate: done follows the start bit, and the result
-///   registers read as written, zero.
+/// - **Wi-Fi PHY channel switch (the pair the stock Wi-Fi library actually polls).**
+///   `phy_freq_chan_en_sw` (C61 libphy, IDF v5.5.4) clears `+0x1C` bits 6:0, writes the
+///   frequency index there, pulses bit 17, and the caller spins (`phy_set_chan_freq_sw_start`,
+///   `phy_wait_freq_set_busy`) on `+0x28` bit 8. Done follows the start pulse and stays
+///   done, as on the `+0xCC` pair; the raw index is kept in `freq_index`.
+/// - **IQ estimate.** `phy_iq_est_enable_new` (C61 libphy; IDF v5.5.4
+///   `components/esp_phy/lib/esp32c61/libphy.a`, `phy_rx_cal.o`) configures `+0x450`
+///   (sample-count field bits 17:2), sets bit 0 (enable), delays, sets bit 1 (start),
+///   then polls `+0x47C` bit 16 (done — checked first each iteration) and `+0x8D0`
+///   bits 21:20 (nonzero while estimating; the same field `phy_check_rx_sat` counts).
+///   `phy_iq_est_disable` clears `+0x450` bits 1:0. This is not the C6
+///   `ram_iq_est_enable` pair (`+0x474`/`+0x4A0`): no C61 libphy code references those
+///   offsets, and the C61 guest's `_new` poll read stored-zero forever under a
+///   C6-only model (see `docs/evidence/c61-wireless-fixture/`). There is no signal
+///   to estimate: done
+///   follows the start bit, bits 21:20 read `01` while started (both libphy readers
+///   test the field against zero only), and the result registers (`+0x464` and up)
+///   read as written, zero.
+/// - **PWDET tone.** `phy_pwdet_tone_start` sets `+0x808` bit 0 (`PWDET_CONF_REG`,
+///   `soc/esp32c61/register/soc/reg_base.h:64` — C6's is at `+0x810`) and spins on
+///   `+0x80C` bits 16:14 reading `7`. The rest of `+0x80C` is configuration written by
+///   `phy_pwdet_sar2_init`, so it reads as written; `+0x810`/`+0x814` are plain
+///   configuration registers (`phy_pwdet_reg_init` writes a constant to `+0x810`,
+///   `phy_txdc_cal_pwdet_init` masks and rewrites `+0x814`), not the tone status.
 pub struct ModemBb {
     ram: RegRam,
     chan_done: bool,
+    freq_done: bool,
     /// the channel index of the last switch, and how many there were (for `--debug` and tests)
     pub chan_index: u32,
+    /// the raw frequency index (`+0x1C` bits 6:0) of the last `phy_freq_chan_en_sw` switch
+    pub freq_index: u32,
     pub chan_switches: u32,
 }
 impl Default for ModemBb { fn default() -> Self { Self::new() } }
 impl ModemBb {
-    pub fn new() -> Self { ModemBb { ram: RegRam::new(), chan_done: false, chan_index: 0, chan_switches: 0 } }
+    pub fn new() -> Self { ModemBb { ram: RegRam::new(), chan_done: false, freq_done: false, chan_index: 0, freq_index: 0, chan_switches: 0 } }
 }
 
 const FREQ_CHAN: u32 = 0xc0;
 const FREQ_CHAN_START: u32 = 1 << 14;
 const FREQ_STATUS: u32 = 0xcc;
 const FREQ_STATUS_DONE: u32 = 1 << 8;
-const IQ_EST: u32 = 0x474;
+/// `phy_freq_chan_en_sw`: frequency index in `+0x1C` bits 6:0, start pulse bit 17;
+/// `phy_set_chan_freq_sw_start`/`phy_wait_freq_set_busy` spin on `+0x28` bit 8.
+const FREQ_SW_CHAN: u32 = 0x1c;
+const FREQ_SW_START: u32 = 1 << 17;
+const FREQ_SW_STATUS: u32 = 0x28;
+const FREQ_SW_DONE: u32 = 1 << 8;
+const IQ_EST_NEW: u32 = 0x450;
 const IQ_EST_START: u32 = 1 << 1;
-const IQ_EST_STATUS: u32 = 0x4a0;
+const IQ_EST_NEW_STATUS: u32 = 0x47c;
 const IQ_EST_DONE: u32 = 1 << 16;
+/// `+0x8D0` bits 21:20: nonzero while an estimate runs (`phy_iq_est_enable_new` polls
+/// it, `phy_check_rx_sat` counts polls of it); hardware-driven, value `01` here.
+const IQ_EST_RUNNING: u32 = 0x8d0;
+const IQ_EST_RUNNING_FIELD: u32 = 3 << 20;
+const IQ_EST_RUNNING_VALUE: u32 = 1 << 20;
+const PWDET_CONF: u32 = 0x808;
+const PWDET_STATUS: u32 = 0x80c;
+const PWDET_TONE: u32 = 7 << 14;
 
 impl Device for ModemBb {
     fn read(&mut self, off: u32) -> u32 {
         match off {
             // Inferred from libphy txdc_cal_new: ideal zero DC imbalance, synchronous completion.
             0x418 => self.ram.read(off) & 0x003f_ffff | (u32::from(self.ram.read(off) & 1 != 0) << 22),
-            0x814 => if self.ram.read(0x810) & 1 != 0 { 7 << 14 } else { 0 },
+            PWDET_STATUS => self.ram.read(off) & !PWDET_TONE | if self.ram.read(PWDET_CONF) & 1 != 0 { PWDET_TONE } else { 0 },
             FREQ_STATUS => self.ram.read(off) & !FREQ_STATUS_DONE | if self.chan_done { FREQ_STATUS_DONE } else { 0 },
-            IQ_EST_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
+            FREQ_SW_STATUS => self.ram.read(off) & !FREQ_SW_DONE | if self.freq_done { FREQ_SW_DONE } else { 0 },
+            IQ_EST_NEW_STATUS => self.ram.read(off) & !IQ_EST_DONE | if self.ram.read(IQ_EST_NEW) & IQ_EST_START != 0 { IQ_EST_DONE } else { 0 },
+            IQ_EST_RUNNING => {
+                let v = self.ram.read(off);
+                if self.ram.read(IQ_EST_NEW) & IQ_EST_START != 0 { v & !IQ_EST_RUNNING_FIELD | IQ_EST_RUNNING_VALUE } else { v }
+            }
             _ => self.ram.read(off),
         }
     }
@@ -55,6 +97,11 @@ impl Device for ModemBb {
             self.chan_index = (v >> 7) & 0x7f;
             self.chan_switches += 1;
             self.chan_done = true;
+        }
+        if off == FREQ_SW_CHAN && v & FREQ_SW_START != 0 && self.ram.read(off) & FREQ_SW_START == 0 {
+            self.freq_index = v & 0x7f;
+            self.chan_switches += 1;
+            self.freq_done = true;
         }
         self.ram.write(off, v);
         WriteEffect::NONE

@@ -58,7 +58,7 @@ pub use mcpwm::Mcpwm;
 pub use pcnt::{Pcnt, PcntLayout};
 pub use rtc_cntl::{reset_cause_name, RtcCntl, RST_DEEPSLEEP, RST_POWERON, RST_RTCWDT_CPU, RST_RTCWDT_RTC, RST_RTCWDT_SYS, RST_SW_CPU, RST_SW_SYS};
 pub use efuse::{coding34_decode, coding34_encode, coding_repeat_decode, coding_repeat_encode, flash_decrypt_block, flash_encrypt_block, flash_tweaked_key, hardware_key, rsa_pss_sha256_verify, sbv1_abstract, sbv1_feed, sbv2_digest, sbv2_rsa_public_key_digest, sbv2_verify_rsa, sbv2_verify_rsa_with_block_digest, Efuse};
-pub use flash_encrypt::{efuse_flash_crypt_cnt, efuse_flash_encryption_enabled, efuse_key_purpose, efuse_secure_boot_enabled, efuse_secure_boot_sha384_enabled, efuse_xts_key, xts_aes_crypt, EfuseSecurityLayout, FlashEncrypt, XtsLayout, EFUSE_SEC_LAYOUT_4BIT, EFUSE_SEC_LAYOUT_C5, KEY_BLOCK_BASES, KEY_PURPOSE_XTS_AES_128, KEY_PURPOSE_XTS_AES_256_1, KEY_PURPOSE_XTS_AES_256_2, XTS_LAYOUT_SPI_MEM, XTS_LAYOUT_STANDALONE_64, XTS_LAYOUT_STANDALONE_C3};
+pub use flash_encrypt::{efuse_flash_crypt_cnt, efuse_flash_encryption_enabled, efuse_key_purpose, efuse_secure_boot_aggressive_revoke_enabled, efuse_secure_boot_enabled, efuse_secure_boot_sha384_enabled, efuse_xts_key, xts_aes_crypt, EfuseSecurityLayout, FlashEncrypt, XtsLayout, EFUSE_SEC_LAYOUT_4BIT, EFUSE_SEC_LAYOUT_C5, EFUSE_SEC_LAYOUT_C61, KEY_BLOCK_BASES, KEY_PURPOSE_XTS_AES_128, KEY_PURPOSE_XTS_AES_256_1, KEY_PURPOSE_XTS_AES_256_2, XTS_LAYOUT_SPI_MEM, XTS_LAYOUT_STANDALONE_64, XTS_LAYOUT_STANDALONE_C3};
 pub use system::SystemRegs;
 pub use spi_mem::{flash_jedec, opi_psram_density, DirtyMem, SpiMem};
 pub use sha::{Sha, Sha512};

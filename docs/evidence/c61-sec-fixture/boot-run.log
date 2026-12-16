@@ -1,0 +1,103 @@
+[emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
+[emu] ROM boot from reset vector 0x40000000
+ESP-ROM:esp32c61-eco3-20250228
+Build:Feb 28 2025
+rst:0x1 (POWERON),boot:0xf (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x40845b90,len:0x1714
+load:0x4083bd70,len:0xd40
+load:0x4083ea70,len:0x319c
+entry 0x4083bd7a
+I (4) boot: ESP-IDF v5.5.4 2nd stage bootloader
+I (5) boot: chip revision: v1.0
+I (5) boot: efuse block revision: v0.3
+I (5) boot.esp32c61: SPI Speed      : 80MHz
+I (5) boot.esp32c61: SPI Mode       : DIO
+I (5) boot.esp32c61: SPI Flash Size : 4MB
+I (5) boot: Enabling RNG early entropy source...
+I (6) boot: Partition Table:
+I (6) boot: ## Label            Usage          Type ST Offset   Length
+I (6) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (6) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+I (7) boot:  2 factory          factory app      00 00 00010000 00100000
+I (7) boot: End of partition table
+I (7) esp_image: segment 0: paddr=00010020 vaddr=42040020 size=11bc0h ( 72640) map
+I (13) esp_image: segment 1: paddr=00021be8 vaddr=40800000 size=0e430h ( 58416) load
+I (19) esp_image: segment 2: paddr=00030020 vaddr=42000020 size=33cc8h (212168) map
+I (35) esp_image: segment 3: paddr=00063cf0 vaddr=4080e430 size=02044h (  8260) load
+I (36) esp_image: segment 4: paddr=00065d3c vaddr=40810480 size=01e38h (  7736) load
+I (41) boot: Loaded app from partition at offset 0x10000
+I (41) boot: Disabling RNG early entropy source...
+I (42) cpu_start: Unicore app
+W (50) clk: esp_perip_clk_init() has not been implemented yet
+I (50) cpu_start: GPIO 10 and 11 are used as console UART I/O pins
+I (51) cpu_start: Pro cpu start user code
+I (51) cpu_start: cpu freq: 160000000 Hz
+I (51) app_init: Application information:
+I (51) app_init: Project name:     c61_sec
+I (51) app_init: App version:      c61-sec-1
+I (51) app_init: ELF file SHA256:  6bb102dd9...
+I (51) app_init: ESP-IDF:          v5.5.4
+I (51) efuse_init: Min chip rev:     v1.0
+I (51) efuse_init: Max chip rev:     v1.99 
+I (51) efuse_init: Chip rev:         v1.0
+I (51) heap_init: Initializing. RAM available for dynamic allocation:
+I (52) heap_init: At 40813340 len 00039730 (229 KiB): RAM
+I (52) heap_init: At 4084CA70 len 00002B58 (10 KiB): RAM
+I (52) spi_flash: detected chip: generic
+I (52) spi_flash: flash io: dio
+I (52) sleep_gpio: Configure to isolate all GPIO pins in sleep state
+I (52) sleep_gpio: Enable automatic switching of GPIO sleep configuration
+I (53) main_task: Started on CPU0
+I (53) main_task: Calling app_main()
+C61SEC_START reset=1 stage=0x00000000
+C61_HASH err=0 digest=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+C61_SHA_BARE err=0 digest=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad busy0
+C61_ECC_MULT done=1 polls=1 x0=0x47669978 y0=0x227873d1 conf=0x00000004
+C61_ECC_MULT_X=7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978
+C61_ECC_HASH err=0 msg=c61sec-ecc-msg
+C61_ECC_DRBG err=0
+C61_ECC_KEYGEN err=0
+C61_ECC_EXPORT err=0
+C61_ECC_SIGN err=0 r0=d9ba93b0 s0=2b206c11
+C61_ECC_SIGN_OK
+C61_ECC_VERIFY err=0
+C61_ECC_VERIFY_OK
+C61_FLASHENC err=0x0 cnt=0 enabled=0 ll_cnt=0 bare_cnt=0 bare_parity=0 raw30=0x00000000 raw34=0x00000000 raw38=0x00000000
+C61_SECBOOT err=0x0 en=0 api=0 ll=0 bare26=0 field_bit=0 raw34=0x00000000
+C61_ETM_CHAN err=0x0
+C61_ETM_TASK err=0x0
+C61_ETM_TASK_ADD err=0x0 gpio=20
+C61_ETM_GPIO err=0x0
+C61_ETM_TIMER err=0x0
+C61_ETM_EVENT err=0x0
+C61_ETM_CONNECT err=0x0
+C61_ETM_ENABLE err=0x0
+C61_ETM_ALARMCFG err=0x0
+C61_ETM_CB err=0x0
+C61_ETM_TIMEREN err=0x0
+C61_ETM_TIMERSTART err=0x0
+C61_ETM_TOGGLES count=0 level=0 alarm_cb=1
+C61_ETM_COUNT err=0x0 value=64
+C61_PSRAM size=0 init=0 linked=0 ptr=0x0 pattern=0
+SDIO6_INIT err=0x0 mode=packet queue=4 recv=256
+C61_SDIO_START err=0x0
+C61_SDIO_DEINIT done
+C61_SDSPI_MOUNT_ENTER host=1 cs=8
+E (623) spi_master: spi_master_init_driver(299): host_id not initialized
+E (623) vfs_fat_sdmmc: Failed to attach sdspi device onto an SPI bus (rc=0x103), please initialize the bus first and check the device parameters.
+E (623) vfs_fat_sdmmc: slot init failed (0x103).
+C61_SDSPI_MOUNT err=0x103 card=0x0
+C61_SLEEP_LIGHT_ENTER
+C61_SLEEP_LIGHT_ARM err=0x0
+
+[emu] stop: Halted — 4800000000 insns in 41.0s wall = 117.0 Minsn/s; emulated 30.000s (4800000000 cycles); 0 exceptions, 61 interrupts
+[irq] per core, cpu-int: count (peripheral sources mapped to it)
+  core0 int3          3  sources [19]
+  core0 int4         57  sources [52]
+  core0 int5          1  sources []
+
+[emu] blocks: 19365 built (1 cache flushes) core0, 0 (0) core1; jit: 0 compiled, 0 KB code
+core0: pc=0x408064aa   mtvec=0x40800003 mcause=0x80000014 mepc=0x4080338a mstatus=0x00001889 insns=4800000000
+

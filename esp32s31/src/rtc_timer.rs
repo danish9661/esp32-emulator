@@ -25,6 +25,9 @@ impl RtcTimer {
     pub fn reset_write(&mut self, value: u32) { if value & (1 << 31) != 0 { *self = Self::default(); self.reset = true; } else { self.reset = false; } }
     pub fn hp_raw(&self) -> u32 { self.raw[0] }
     pub fn lp_raw(&self) -> u32 { self.raw[1] }
+    /// RTC_TIMER_LP_INT_ST (+0x3c): LP-side raw bits enabled in LP_INT_ENA (+0x40),
+    /// rtc_timer_reg.h:347-350,380-383. What the LP pump presents from.
+    pub fn lp_st(&self) -> u32 { self.raw[1] & self.ena[1] }
     pub fn advance(&mut self, ticks: u64) {
         if self.reset { return; }
         let before = self.counter;
@@ -44,6 +47,15 @@ impl RtcTimer {
         if self.reset || cpu_hz == 0 { return; }
         if self.phase_hz != 0 && self.phase_hz != cpu_hz { self.phase = self.phase * u128::from(cpu_hz) / u128::from(self.phase_hz); }
         self.phase_hz = cpu_hz;
+        // Exact u64 fast path (the per-tick case); the u128 form below is the
+        // same computation when the scaled product does not fit.
+        if let Some(scaled) = u64::try_from(self.phase).ok().and_then(|phase| cycles.checked_mul(slow_hz).and_then(|s| s.checked_add(phase))) {
+            self.phase = u128::from(scaled % cpu_hz);
+            let ticks = scaled / cpu_hz;
+            if ticks > MASK { for raw in &mut self.raw { *raw |= OVERFLOW; } }
+            self.advance(ticks & MASK);
+            return;
+        }
         let scaled = u128::from(cycles) * u128::from(slow_hz) + self.phase;
         self.phase = scaled % u128::from(cpu_hz);
         let ticks = scaled / u128::from(cpu_hz);
