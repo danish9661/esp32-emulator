@@ -1,8 +1,8 @@
 {
   "artifact": "wasm/esp32sim-bridge.wasm",
-  "bytes": 10310873,
-  "sha256": "bb8199dd0d06c25435845216e0ad30440a4cbb178ec92d30b8523b41779e6a26",
-  "md5": "61d6f43e98a3d4185b0a9c709b26c26c",
+  "bytes": 10336603,
+  "sha256": "3dd85acb1ae5145d77abeb0e4d129276227fa7910db34220a0a9149fd3fe0b6f",
+  "md5": "86a8184d0d28576601414b228d354027",
   "exports": [
     "esp32sim_new_bridge",
     "esp32sim_bridge_gpio_set",
