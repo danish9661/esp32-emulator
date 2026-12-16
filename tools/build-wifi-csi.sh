@@ -39,6 +39,12 @@ mem_gate() {
 }
 mem_gate
 disk_gate
+# IDF 5.5.4's export.sh only puts the Xtensa toolchain on PATH when its
+# tools.json version dir exists; a newer installed dir needs this.
+for xt in "$HOME"/.espressif/tools/xtensa-esp-elf/*/xtensa-esp-elf/bin; do
+  [ -x "$xt/xtensa-esp32s3-elf-gcc" ] && PATH="$xt:$PATH"
+done
+export PATH
 
 OUT=.scratch-csi/firmware
 mkdir -p "$OUT" .scratch-csi/logs .scratch-csi/projects
