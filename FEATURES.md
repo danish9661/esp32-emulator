@@ -133,7 +133,8 @@ stay high. @2× S31/P4 MIPS is saturation-scaled from measured uncapped
 (achieved≈uncapped when throughput-bound). Displayed @1× ratios
 rounded to 2dp (raw medians in evidence). Busy-MIPS rows use each
 chip's busiest measured workload: ESP32/S3/CAM = hello boot+run
-(10 s window, measured 2026-12-16;
+(10 s window, measured 2026-12-16; 2 s boot-window peaks: ESP32
+53.2, S3 57.4, CAM 36.0 MIPS);
 `docs/evidence/perf-busy-mips-2026-12-16/` — their heavy fixtures
 are idle-dominated so heavy-basis MIPS read low despite high
 emu-rates because the guest waits and the engine idle-skips; CAM
