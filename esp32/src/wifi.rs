@@ -718,10 +718,10 @@ mod tests {
         frame[4..10].fill(0xff);
         b.wifi_rx_deliver(&frame, 1234, false);
         assert_eq!(b.dma_read_word(buf + 20), Some(128 << 8), "word 5 bits 17:8: the dump length");
-        assert_eq!(b.dma_read_word(buf + 24), Some(0x0020_0020), "the synthetic (0, 32) pairs");
+        assert_eq!(b.dma_read_word(buf + 24), Some(0x2000_2000), "the synthetic (imaginary 0, real 32) pairs");
         assert_eq!(b.dma_read_word(buf + 24 + 128), Some(28 | (28 << 12)), "sig_len duplicated for wdev_csi_hw_bug_check");
         assert_eq!(b.dma_read_word(buf + 28 + 128), Some(0x80), "the frame follows the length word");
-        assert_eq!(b.dma_read_word(desc).unwrap() >> 12 & 0xfff, 28 + 128 + 24, "descriptor length covers header, dump, frame and FCS");
+        assert_eq!(b.dma_read_word(desc).unwrap() >> 12 & 0xfff, 28 + 128 + 28, "descriptor length covers header, dump, frame and FCS");
         let mac9c = b.periph.wifi.read(0x9c);
         b.periph.wifi.write(0x9c, mac9c & !(1 << 23));
         assert!(!b.periph.wifi.csi_enabled(), "hal_mac_set_csi(false) clears it");
