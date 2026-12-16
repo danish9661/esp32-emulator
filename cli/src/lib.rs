@@ -494,20 +494,12 @@ pub fn run_cli(default_chip: &str) {
         "c5" | "esp32c5" => { let m = setup_c5(&o); run(m, &o) }
         "h2" | "esp32h2" => { let m = setup_h2(&o); run(m, &o) }
         "c61" | "esp32c61" => { let m = setup_c61(&o); run(m, &o) }
-        "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
-        "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
-        "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, c61, p4 or s31", c); std::process::exit(2) }
         "h21" | "esp32h21" => { let m = setup_h21(&o); run(m, &o) }
-        "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
-        "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
-        "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, h21, p4 or s31", c); std::process::exit(2) }
         "h4" | "esp32h4" => { let m = setup_h4(&o); run(m, &o) }
         "p4" | "esp32p4" if p4_rev3(&o) => { let m = setup_p4::<esp32p4::RevGe3>(&o); run(m, &o) }
         "p4" | "esp32p4" => { let m = setup_p4::<esp32p4::RevLt3>(&o); run(m, &o) }
         "s31" | "esp32s31" => { let m = setup_s31(&o); run(m, &o) }
-        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, h4, p4 or s31", c); std::process::exit(2) }
+        c => { eprintln!("--chip {}: esp32, s3, c3, c6, c5, h2, c61, h21, h4, p4 or s31", c); std::process::exit(2) }
     }
 }
 
