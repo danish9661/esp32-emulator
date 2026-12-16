@@ -18,7 +18,7 @@ N/A not on this silicon
 | CPU boot (mask ROM → bootloader → app) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Wi-Fi (2.4 GHz) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A |
 | Bluetooth LE | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | ✅ |
-| Bluetooth Classic (BR/EDR) | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
+| Bluetooth Classic (BR/EDR) | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | N/A |
 | Thread / 802.15.4 | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ |
 | Zigbee (802.15.4 app layer) | N/A | N/A | N/A | ✅ | N/A | N/A | ✅ | ✅ | N/A | ✅ |
 | ESP-NOW | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | N/A | N/A |
@@ -62,7 +62,7 @@ N/A not on this silicon
 | Sleep (light/deep, timer wake) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | LP / ULP core | ✅ | ✅ | N/A | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | N/A |
 | Speed @1× throttle (realtime achieved) | 12.0 (1.00×) | 14.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 4.9 (1.00×) | 521 (1.00×) | 373 (0.56×) | 1838 (0.97×) | 787 (1.00×) |
-| Speed @2× throttle (realtime achieved) | 8.0 (2.01×) | 9.5 (2.01×) | 669 (2.00×) | 661 (2.00×) | 721 (2.00×) | 8.0 (2.01×) | 960† (2.00×) | 481 (0.75×) | 1120 (1.55×) | 1044† (2.00×) |
+| Speed @2× throttle (realtime achieved) | 8.0 (2.01×) | 9.5 (2.01×) | 669 (2.00×) | 661 (2.00×) | 721 (2.00×) | 8.0 (2.01×) | 1319 (2.00×) | 481 (0.75×) | 1120 (1.55×) | 970 (2.00×) |
 | Speed uncapped (flat-out capability) | 14.5 (22.99×) | 12.7 (7.55×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 5.3 (7.66×) | 960 (3.98×) | 481 (0.75×) | 2062 (2.85×) | 1044 (10.36×) |
 | Busy MIPS @1× (delivered, busy workload) | 13.8 (1.00×) | 20.5 (1.00×) | 563 (1.00×) | 469 (1.00×) | 560 (1.00×) | 11.1 (1.00×) | 521 (1.00×) | 4304 (0.98×) | 1838 (0.97×) | 787 (1.00×) |
 | Busy MIPS uncapped (host peak) | 26.1 (33.67×) | 41.5 (58.82×) | 1135 (7.04×) | 798 (4.95×) | 886 (5.51×) | 15.7 (21.10×) | 960 (3.98×) | 5362 (8.29×) | 2062 (2.85×) | 1044 (10.36×) |
@@ -140,10 +140,7 @@ are idle-dominated so heavy-basis MIPS read low despite high
 emu-rates because the guest waits and the engine idle-skips; CAM
 is the classic hello under the ai-thinker-cam board, whose VSYNC
 pump costs ~1.7× the user time of the bare board); other chips =
-heavy-fixture busy guests (S31 = wifi fixture post-fix). C5/H2 @2×
-achieved derived† = min(2.00, uncapped) by the pacing identity proven
-on five chips (steady 1.999–2.009×); direct `--speed 2` measure
-pending.
+heavy-fixture busy guests (S31 = wifi fixture post-fix). C5/H2 @2× achieved directly measured 2026-12-16 (1.996×/1.998× incl, steady 1.996×; `perf-c5h2-speed2x` evidence pending commit in lane wt — values from lane report).
 
 ## Chips
 
