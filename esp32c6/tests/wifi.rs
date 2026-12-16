@@ -107,6 +107,45 @@ fn a_beacon_fills_the_next_rx_descriptor() {
     assert!(m.bus.periph.wifi_mac.link.rx_dropped() > 0);
 }
 
+/// With CSI enabled the way `hal_mac_set_csi(true)` does it (MAC +0x98 bit 11), a received
+/// frame carries the synthetic channel-estimate dump behind the 84-byte control header: the
+/// length in bytes 33..34, the dump, then the length word and the frame where
+/// `get_sublen_offset` puts them, and the header's RSSI and noise floor are the record's.
+/// A replayed record replaces the synthetic bytes and figures, once.
+#[test]
+fn a_frame_with_csi_on_carries_the_dump_where_the_library_looks() {
+    let mut m = machine_with_ap();
+    let (d0, d1, b0, b1) = (0x4081_0000u32, 0x4081_000c, 0x4081_1000, 0x4081_2000);
+    let armed = 1 << 31 | 1700 << 14 | 1700;
+    for (d, b, next) in [(d0, b0, d1), (d1, b1, d0)] {
+        m.bus.write32(d, armed).unwrap(); m.bus.write32(d + 4, b).unwrap(); m.bus.write32(d + 8, next).unwrap();
+    }
+    m.bus.write32(MAC + 0x084, d0).unwrap();
+    let mac98 = m.bus.read32(MAC + 0x98).unwrap();
+    m.bus.write32(MAC + 0x98, mac98 | 0x800).unwrap();   // hal_mac_set_csi(true)
+    run_ms(&mut m, 101);
+    assert_eq!((m.bus.read8(b0 + 33).unwrap() as u32) | (m.bus.read8(b0 + 34).unwrap() as u32) << 8, 128, "bytes 33..34: the synthetic dump's length");
+    assert_eq!(m.bus.read8(b0).unwrap(), (-30i8) as u8, "the synthetic channel's RSSI");
+    assert_eq!(m.bus.read8(b0 + 20).unwrap(), (-95i8) as u8, "its noise floor");
+    for i in 0..64 {
+        assert_eq!(m.bus.read8(b0 + 84 + 2 * i).unwrap(), 0, "subcarrier {i} imaginary");
+        assert_eq!(m.bus.read8(b0 + 85 + 2 * i).unwrap(), 32, "subcarrier {i} real");
+    }
+    let sig_len = m.bus.read32(b0 + 212).unwrap() & 0x3fff;
+    assert_eq!(m.bus.read16(b0 + 220).unwrap(), 0x0080, "the frame follows the length word after the dump");
+    let dw0 = m.bus.read32(d0).unwrap();
+    assert_eq!((dw0 >> 14) & 0x3fff, 92 + 128 + sig_len, "descriptor length covers header, dump, frame and FCS");
+
+    // a recording takes the dump's place for one frame, then the wire is bare again
+    m.bus.periph.wifi_mac.link.set_csi_replay(vec![esp_soc::wifi::csi::CsiRecord { rssi: -42, noise: -88, buf: vec![0x0a, 0x1f, 0x0b, 0x1e] }], false);
+    run_ms(&mut m, 110);
+    assert_eq!((m.bus.read8(b1 + 33).unwrap() as u32) | (m.bus.read8(b1 + 34).unwrap() as u32) << 8, 4, "the record's length");
+    assert_eq!(m.bus.read8(b1).unwrap(), 214, "the record's RSSI (-42)");
+    assert_eq!(m.bus.read8(b1 + 20).unwrap(), (-88i8) as u8, "the record's noise floor");
+    assert_eq!((0..4).map(|i| m.bus.read8(b1 + 84 + i).unwrap()).collect::<Vec<_>>(), vec![0x0a, 0x1f, 0x0b, 0x1e], "the record's bytes");
+    assert_eq!(m.bus.read16(b1 + 96).unwrap(), 0x0080, "the frame follows the 4-byte dump and the length word");
+}
+
 /// A probe request leaves queue 0: the packet is an 8-byte header (the frame's length in its
 /// first word) and the frame; the queue completes, and the access point answers.
 #[test]
