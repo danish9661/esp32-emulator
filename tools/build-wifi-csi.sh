@@ -49,7 +49,7 @@ rm -rf "$B/build" "$B/sdkconfig" "$B/sdkconfig.old" "$B/managed_components"
 log="$PWD/.scratch-csi/logs/wifi-csi-$CHIP-build.log"
 : >"$log"
 (cd "$B" && idf.py set-target "$CHIP" >>"$log" 2>&1 && ninja -j2 -C build >>"$log" 2>&1)
-app="wifi_csi.bin"
+app="wifi-csi.bin"
 cp "$B/build/$app" "$OUT/$CHIP-csi.bin"
 echo "built $OUT/$CHIP-csi.bin"
 set -- $(python3 - "$B/build/flasher_args.json" "$app" <<'PYEOF'
