@@ -52,6 +52,8 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --wifi-radius H:P,secret=S   RADIUS server for an enterprise --wifi AP (EAP pass-through; secret is the shared secret)");
     eprintln!("  --wifi-sta ssid=…,psk=…   a virtual station that joins the guest's own access point (not the P4;");
     eprintln!("                        with --wifi too the guest is both, AP+STA)");
+    eprintln!("  --csi-replay F        CSI records to play into firmware that enabled CSI (one 'RSSI NOISE HEX'");
+    eprintln!("                        line per received frame; needs --wifi); --csi-replay-loop restarts the recording");
     eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
     eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi or --wifi-sta;");
     eprintln!("                        with --wifi-sta, through it to the guest's access point)");
@@ -224,6 +226,11 @@ pub struct Opts {
     /// `--wifi-radius HOST:PORT,secret=SECRET`: the native RADIUS authenticator for an
     /// enterprise `--wifi` access point (`mode=wpa2-ent`/`wpa3-ent`)
     pub wifi_radius: Option<String>,
+    /// `--csi-replay FILE`: CSI records (`RSSI NOISE_FLOOR HEX` per line) for a guest that
+    /// enabled CSI, one per received frame; without it such firmware gets the synthetic
+    /// flat channel. `--csi-replay-loop` restarts the recording when it runs out.
+    pub csi_replay: Option<String>,
+    pub csi_replay_loop: bool,
     /// whether `--net` was given, which `--wifi-sta` alone refuses: it configures `--wifi`'s network
     pub net_given: bool,
     pub board: String, pub devices: Vec<String>, pub wifi: Vec<String>, pub wifi_nearby: Vec<String>, pub ble_nearby: Vec<String>, pub ble: bool, pub ble_full: bool, pub ble_observe: bool, pub ble_scan: bool, pub net: String, pub hostfwd: Vec<String>, pub cam_image: Option<String>, pub cam_stream: Option<String>, pub cam_size: Option<String>, pub cam_fps: f64,
@@ -297,6 +304,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--wifi-nearby" => o.wifi_nearby.push(next()),
             "--wifi-sta" => if o.wifi_sta.replace(next()).is_some() { usage_error("--wifi-sta: one for now, a second station is not modelled") },
             "--wifi-radius" => if o.wifi_radius.replace(next()).is_some() { usage_error("--wifi-radius: one RADIUS server is modelled") },
+            "--csi-replay" => if o.csi_replay.replace(next()).is_some() { usage_error("--csi-replay: one recording is modelled") },
+            "--csi-replay-loop" => o.csi_replay_loop = true,
             "--ble-nearby" => o.ble_nearby.push(next()),
             "--ble-scan" => o.ble_scan = true,
             "--ble-observe" => o.ble_observe = true,
@@ -378,6 +387,8 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
         }
         i += 1;
     }
+    if o.csi_replay.is_some() && o.wifi.is_empty() { usage_error("--csi-replay needs --wifi (its frames are the ones that carry CSI)"); }
+    if o.csi_replay_loop && o.csi_replay.is_none() { usage_error("--csi-replay-loop needs --csi-replay"); }
     if !o.hostfwd.is_empty() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--hostfwd requires --wifi or --wifi-sta"); }
     if o.pcap.is_some() && o.wifi.is_empty() && o.wifi_sta.is_none() { usage_error("--pcap requires --wifi or --wifi-sta"); }
     if let Some(spec) = &o.wifi_sta {
@@ -792,6 +803,14 @@ fn attach_wifi<B: SocBus>(bus: &mut B, o: &Opts, net_log: bool) {
     let first = cfgs.next().expect("at least one --wifi");
     bus.attach_wifi(first, nat).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) });
     for cfg in cfgs { bus.add_wifi_ap(cfg).unwrap_or_else(|e| { eprintln!("--wifi: {e}"); std::process::exit(2) }); }
+    if let Some(file) = &o.csi_replay {
+        // loaded after the access points (attaching resets the link to the synthetic channel)
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("--csi-replay: {file}: {e}"); std::process::exit(2) });
+        let records = esp_soc::wifi::csi::parse_replay(&text).unwrap_or_else(|e| { eprintln!("--csi-replay: {file}: {e}"); std::process::exit(2) });
+        let n = records.len();
+        bus.set_wifi_csi_replay(records, o.csi_replay_loop).unwrap_or_else(|e| { eprintln!("--csi-replay: {e}"); std::process::exit(2) });
+        eprintln!("[emu] CSI replay: {n} record{} from {file}{}", if n == 1 { "" } else { "s" }, if o.csi_replay_loop { " (looping)" } else { "" });
+    }
     if let Some(spec) = &o.wifi_radius {
         let client = esp_soc::wifi::radius::RadiusClient::parse_spec(spec, net_log).unwrap_or_else(|e| usage_error(&format!("--wifi-radius: {e}")));
         bus.set_wifi_radius_client(client).unwrap_or_else(|e| { eprintln!("--wifi-radius: {e}"); std::process::exit(2) });
