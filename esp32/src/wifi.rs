@@ -231,8 +231,22 @@ impl SocBus {
         let (dw0, d) = self.read_dma_descriptor(desc).ok()?;
         let total = 28 + frame.len() + 4;
         if !d.owner_dma || d.eof || d.buf == 0 || d.size < total as u32 { return None; }
+        // CSI: when the guest enabled it (0x3ff7309c bit 23, `hal_mac_set_csi`), the
+        // channel-estimate dump sits between the 24 fixed control words and the sig_len
+        // word — `wdev_csi_len_align` reads the dump length from word 5 (+20) bits 17:8
+        // (IDF v5.5.4 `lib/esp32/libpp.a` `wdev.o`) and the frame after it. The record's
+        // RSSI and noise floor replace the header's, reported HT (sig_mode 1) as
+        // esp-emulator reports CSI frames.
+        let csi = if self.periph.wifi.csi_enabled() {
+            let room = (d.size as usize).saturating_sub(total) & !3;
+            self.periph.wifi.link.take_csi(room.min(0x3ff))
+        } else { None };
+        let dump_len = csi.as_ref().map_or(0, |d| d.buf.len());
+        let aligned = (dump_len + 3) & !3;
+        let total = total + aligned;
         let range = dma_range(d.buf, total)?;
         let (chan, rssi) = { let (c, r) = self.periph.wifi.link.rx_meta(frame); (c as u32, i32::from(r)) };
+        let (rssi, noise) = csi.as_ref().map_or((rssi, -90i32), |d| (i32::from(d.rssi), i32::from(d.noise)));
         // wDev_ProcessRxSucData subtracts the classic 96 dB RSSI offset.
         // libpp takes the interface a frame is for from bits 28 to 30 (inferred from
         // wDev_ProcessRxSucData and ppRxProtoProc in ESP-IDF v5.3.6's libpp; no header documents
@@ -247,20 +261,26 @@ impl SocBus {
         let slot1 = self.periph.wifi.slot_mac(1);
         let to_ap = slot1 != [0; 6] && slot1 != self.periph.wifi.slot_mac(0) && frame.get(4..10) == Some(&slot1[..]);
         let matched = if to_ap { 1 << 29 } else { 1 << 28 };
-        let w0 = ((rssi + 96) as u32 & 0xff) | matched;
-        // Classic rx_ctrl is 28 bytes: noise at +8, channel at +10, sig_len/state at +24.
+        let ht = if dump_len > 0 { 1 << 14 } else { 0 };   // sig_mode: HT when a dump is present
+        let w0 = ((rssi + 96) as u32 & 0xff) | matched | ht;
+        // Classic rx_ctrl is 28 bytes: noise at +8, channel at +10, the dump length at +20
+        // bits 17:8, sig_len/state at +24 (after any dump).
         let mut bytes = Vec::with_capacity(total);
         for w in [
             w0,
             0,
-            0xa6 | (chan << 16),
+            (noise as u32 & 0xff) | (chan << 16),
             now_us as u32,
             0,
-            0,
-            (frame.len() + 4) as u32,
+            (dump_len as u32) << 8,
         ] {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
+        if let Some(d) = &csi {
+            bytes.extend_from_slice(&d.buf);
+            bytes.resize(bytes.len() + aligned - dump_len, 0);
+        }
+        bytes.extend_from_slice(&((frame.len() + 4) as u32).to_le_bytes());
         bytes.extend_from_slice(frame);
         bytes.extend_from_slice(&wifi::fcs(frame).to_le_bytes());
         self.dram[range].copy_from_slice(&bytes);

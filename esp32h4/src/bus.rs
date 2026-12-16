@@ -706,17 +706,38 @@ impl SocBus {
         let desc = mac.addr(mac.rx_next);
         let log = mac.link.rx_log();
         let (dw0, buf, next) = (self.sram32(desc), self.sram32(desc.wrapping_add(4)), self.sram32(desc.wrapping_add(8)));
-        let total = RX_CTRL + frame.len() + 4;
+        let size = (dw0 & 0x3fff) as usize;
+        let bare = RX_CTRL + frame.len() + 4;
         // hardware-owned, empty, and big enough (size is the low 14 bits)
-        if dw0 & (1 << 31) == 0 || dw0 & (1 << 30) != 0 || ((dw0 & 0x3fff) as usize) < total { self.periph.wifi_mac.link.drop_rx(); return; }
+        if dw0 & (1 << 31) == 0 || dw0 & (1 << 30) != 0 || size < bare { self.periph.wifi_mac.link.drop_rx(); return; }
+        // CSI, as on the S31: when the guest's CSI enable bit reads set, the dump is encoded
+        // with the byte-43 path only (see `esp32s31::bus`), capped at 128 bytes, which every
+        // reading of this family's `get_sublen_offset` agrees on for locating the frame.
+        let csi = if self.periph.wifi_mac.csi_enabled() {
+            let room = (size - bare).min(128);
+            self.periph.wifi_mac.link.take_csi(room)
+        } else { None };
+        let dump_len = csi.as_ref().map_or(0, |d| d.buf.len());
+        let aligned = (dump_len + 3) & !3;
+        let total = bare + aligned;
         let mut words = [0u32; RX_CTRL / 4];
         let link = &self.periph.wifi_mac.link;
-        words[0] = (link.rx_meta(frame).1 as u8 as u32) | link.rx_match(frame);   // rssi (-40 dBm for the access point), 1 Mbps legacy; the address match (`StationLink::rx_match`)
+        let (rssi, noise) = csi.as_ref().map_or_else(|| (link.rx_meta(frame).1, -90), |d| (d.rssi, d.noise));
+        words[0] = (rssi as u8 as u32) | link.rx_match(frame);   // rssi (-40 dBm for the access point; the CSI record's when CSI is on), 1 Mbps legacy; the address match (`StationLink::rx_match`)
         words[3] = now_us as u32;                                       // timestamp
-        words[5] = 0xa6;                                                // noise floor -90 dBm
-        words[14] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 56: the frame's length with its FCS
+        words[5] = noise as u8 as u32;                                  // noise floor -90 dBm; the CSI record's when CSI is on
+        if dump_len > 0 {
+            words[10] |= ((0x80 | (dump_len.min(127) as u32)) << 24) | (if dump_len == 128 { 1 << 21 } else { 0 });
+        }
+        words[14] = (frame.len() as u32 + 4) & 0x3fff;                  // byte 56 (after any dump): the frame's length with its FCS
         words[15] = 0;                                                  // byte 60: receive state, 0 = good
-        let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut b: Vec<u8> = words[..14].iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Some(d) = &csi {
+            b.extend_from_slice(&d.buf);
+            b.resize(b.len() + aligned - dump_len, 0);
+        }
+        b.extend_from_slice(&words[14].to_le_bytes());
+        b.extend_from_slice(&words[15].to_le_bytes());
         b.extend_from_slice(frame);
         b.extend_from_slice(&esp_soc::wifi::fcs(frame).to_le_bytes());
         if !self.sram_store(buf, &b) { self.periph.wifi_mac.link.drop_rx(); return; }

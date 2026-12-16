@@ -608,22 +608,44 @@ impl SocBus {
         // Neither a head nor a pending base: no receive ring yet, counted apart from lost frames (#276).
         if self.periph.wifi.rx_next == 0 { self.periph.wifi.link.drop_rx_unarmed(); return; }
         let Some((desc, dw0, buf, next)) = armed else { self.periph.wifi.link.drop_rx(); return; };
+        // CSI: when the guest enabled it (MAC +0x9c bit 11, `hal_mac_set_csi` on the C3),
+        // the channel-estimate dump sits between the 44 fixed control words and the sig_len
+        // word — `wDev_ProcessRxSucData` reads the dump length from word 7 bits 17:8
+        // (`wdev_csi_len_align`, the C3 libpp identical to the S3's) and the frame at
+        // 48 + aligned length. The record's RSSI and noise floor replace the header's, and
+        // the frame reports HT (sig_mode 1), as esp-emulator reports CSI frames.
+        let csi = if self.periph.wifi.csi_enabled(1 << 11) {
+            let room = ((dw0 & 0xfff) as usize).saturating_sub(total) & !3;
+            self.periph.wifi.link.take_csi(room.min(0x3ff))
+        } else { None };
+        let dump_len = csi.as_ref().map_or(0, |d| d.buf.len());
+        let aligned = (dump_len + 3) & !3;
+        let total = total + aligned;
         // A network around's frames carry its own channel and signal (`VirtualAp::rx_meta`)
         let (chan, rssi, log) = { let link = &self.periph.wifi.link; let (c, r) = link.rx_meta(frame); (c as u32, r, link.rx_log()) };
+        let (rssi, noise) = csi.as_ref().map_or((rssi, -90i8), |d| (d.rssi, d.noise));
         let mut b = Vec::with_capacity(total);
         // address-match bits (`StationLink::rx_match`), as C3 silicon sets them (docs/evidence/wifi-softap-rx-match)
         let fm = self.periph.wifi.link.rx_match(frame);
-        let w0: u32 = fm | (rssi as u8 as u32);   // rssi (−40 dBm for the access point), 1 Mbps, legacy
+        let ht = if dump_len > 0 { 1 << 14 } else { 0 };   // sig_mode: HT when a dump is present
+        let w0: u32 = fm | ht | (rssi as u8 as u32);   // rssi (−40 dBm for the access point; the CSI record's when CSI is on), 1 Mbps, legacy unless CSI
         let w2: u32 = (chan << 16) | (chan << 20);                                        // channel, secondary
-        let w5: u32 = 0xa6;                                                                // noise floor -90
+        let w5: u32 = noise as u8 as u32;                                                                // noise floor -90; the CSI record's when CSI is on
         let w11: u32 = (frame.len() + 4) as u32 & 0xfff;                    // sig_len (incl. FCS), rx_state OK
-        for w in [w0, 0, w2, now_us as u32, 0, w5, 0, 0, 0, 0, 0, w11] { b.extend_from_slice(&w.to_le_bytes()); }
+        let w7: u32 = (dump_len as u32) << 8;                                             // word 7 bits 17:8: the dump length
+        for w in [w0, 0, w2, now_us as u32, 0, w5, 0, w7, 0, 0, 0] { b.extend_from_slice(&w.to_le_bytes()); }
+        if let Some(d) = &csi {
+            b.extend_from_slice(&d.buf);
+            b.resize(b.len() + aligned - dump_len, 0);
+        }
+        b.extend_from_slice(&w11.to_le_bytes());
         b.extend_from_slice(frame); b.extend_from_slice(&esp_soc::wifi::fcs(frame).to_le_bytes());
         if !self.sram_store(buf, &b) { self.periph.wifi.link.drop_rx(); return; }
         let ndw0 = (dw0 & !(0xfff << 12)) | ((total as u32) << 12) | (1 << 30) | (1 << 31);   // length; owner AND has_data set (S3-derived, checked with C3 firmware only)
         self.sram_store(desc, &ndw0.to_le_bytes());
         self.periph.wifi.rx_filled(desc, next);   // rx_last's 0x01 prefix is S3-derived
-        if log { let d = esp_soc::wifi::describe(frame); if d.contains("auth")||d.contains("assoc") { eprintln!("[wifi] RX AUTH/ASSOC -> desc {:#010x} buf {:#010x} {}", desc, buf, d); } else { eprintln!("[wifi] RX -> desc {:#010x} {}", desc, d); } }
+        if log { let d = esp_soc::wifi::describe(frame); let csi_note = if dump_len > 0 { format!(" csi={dump_len}B") } else { String::new() };
+            if d.contains("auth")||d.contains("assoc") { eprintln!("[wifi] RX AUTH/ASSOC -> desc {:#010x} buf {:#010x} {}{}", desc, buf, d, csi_note); } else { eprintln!("[wifi] RX -> desc {:#010x} {}{}", desc, d, csi_note); } }
         self.irq_dirty = true;
     }
 

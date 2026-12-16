@@ -834,25 +834,55 @@ impl S31Bus {
     /// One received frame into the next RX descriptor behind the control header the S31's
     /// `wDev_ProcessRxSucData` reads (`rxctrl:64`): 56 fixed bytes (the C6's first 21 at the same
     /// places: byte 0 the RSSI, byte 3 bits 4 and 5 the address match, bytes 12..15 the
-    /// timestamp; byte 43 bit 7 announces a channel-estimate dump, none here), then 8 bytes
+    /// timestamp; byte 43 bit 7 announces a channel-estimate dump), then 8 bytes
     /// (`get_sublen_offset`: 56 without a dump) with the frame's length, FCS included, in bits
     /// 13:0 and the receive state in byte 4 (0, good), then the frame and its FCS.
+    ///
+    /// CSI scope on the S31 (esp-emulator excludes it; this engine's RX path is the C5/C61
+    /// 64-byte shape): when the guest's CSI enable bit reads set, the dump is encoded with
+    /// the byte-43 path only — byte 43 bit 7 set, its low 7 bits the length, byte 42 bit 5
+    /// the length's eighth bit (128) — capped at 128 bytes. That encoding is the one both
+    /// readings of the family's `get_sublen_offset` agree on for locating the frame, so a
+    /// guest library that instead wants the bytes 38..39 form still finds its frame; it
+    /// simply never sees a callback. The enable bit is MAC +0x98 bit 11, the C6-family
+    /// encoding this cloned MAC model keeps; the S31's IDF 6.x library is not on disk in
+    /// this workspace, so the bit and the callback are unverified here (see
+    /// docs/evidence/wifi-csi-fixture/README.md).
     fn wifi_rx_deliver(&mut self, frame: &[u8], now_us: u64) {
         const RX_CTRL: usize = 64;
         if self.wifi_mac.rx_next == 0 { self.wifi_mac.link.drop_rx_unarmed(); return; }
         let desc = self.wifi_mac.addr(self.wifi_mac.rx_next);
         let log = self.wifi_mac.link.rx_log();
         let (dw0, buf, next) = (self.wifi_word(desc), self.wifi_word(desc.wrapping_add(4)), self.wifi_word(desc.wrapping_add(8)));
-        let total = RX_CTRL + frame.len() + 4;
-        if dw0 & (1 << 31) == 0 || dw0 & (1 << 30) != 0 || ((dw0 & 0x3fff) as usize) < total { self.wifi_mac.link.drop_rx(); return; }
+        let size = (dw0 & 0x3fff) as usize;
+        let bare = RX_CTRL + frame.len() + 4;
+        if dw0 & (1 << 31) == 0 || dw0 & (1 << 30) != 0 || size < bare { self.wifi_mac.link.drop_rx(); return; }
+        let csi = if self.wifi_mac.csi_enabled() {
+            let room = (size - bare).min(128);
+            self.wifi_mac.link.take_csi(room)
+        } else { None };
+        let dump_len = csi.as_ref().map_or(0, |d| d.buf.len());
+        let aligned = (dump_len + 3) & !3;
+        let total = bare + aligned;
         let mut words = [0u32; RX_CTRL / 4];
-        let rssi = self.wifi_mac.link.rx_meta(frame).1;
+        let (rssi, noise) = csi.as_ref().map_or_else(|| (self.wifi_mac.link.rx_meta(frame).1, -90), |d| (d.rssi, d.noise));
         words[0] = (rssi as u8 as u32) | self.wifi_mac.link.rx_match(frame);   // the address match (`StationLink::rx_match`)
         words[3] = now_us as u32;
-        words[5] = 0xa6;
+        words[5] = noise as u8 as u32;
+        if dump_len > 0 {
+            // byte 43: bit 7 set, bits 6:0 the length (127 when the length is 128, byte 42
+            // bit 5 carrying the eighth bit)
+            words[10] |= ((0x80 | (dump_len.min(127) as u32)) << 24) | (if dump_len == 128 { 1 << 21 } else { 0 });
+        }
         words[14] = (frame.len() as u32 + 4) & 0x3fff;
         words[15] = 0;
-        let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut b: Vec<u8> = words[..14].iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Some(d) = &csi {
+            b.extend_from_slice(&d.buf);
+            b.resize(b.len() + aligned - dump_len, 0);
+        }
+        b.extend_from_slice(&words[14].to_le_bytes());
+        b.extend_from_slice(&words[15].to_le_bytes());
         b.extend_from_slice(frame);
         b.extend_from_slice(&esp_soc::wifi::fcs(frame).to_le_bytes());
         if esp_periph::sdmmc::SdmmcMemory::write(&mut self.wifi_mem(), buf, &b).is_err() { self.wifi_mac.link.drop_rx(); return; }

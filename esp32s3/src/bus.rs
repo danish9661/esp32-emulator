@@ -741,18 +741,39 @@ impl SocBus {
             if self.periph.wifi.log { eprintln!("[wifi] RX dropped: rx_next {:#x} is not a usable descriptor (base {:#x}, last {:#x})", self.periph.wifi.rx_next, self.periph.wifi.rx_base & 0xf_ffff, self.periph.wifi.rx_last); }
             self.periph.wifi.link.drop_rx(); return;
         };
+        // CSI: when the guest enabled it (MAC +0x9c bit 23, `hal_mac_set_csi`), the
+        // channel-estimate dump sits between the 44 fixed control words and the sig_len
+        // word — `wDev_ProcessRxSucData` reads the dump length from word 7 bits 17:8
+        // (`wdev_csi_len_align`) and the frame at 48 + aligned length. The record's RSSI
+        // and noise floor replace the header's, and the frame reports HT (sig_mode 1,
+        // `wifi_pkt_rx_ctrl_t` word 0 bits 15:14), as esp-emulator reports CSI frames.
+        let csi = if self.periph.wifi.csi_enabled(1 << 23) {
+            let room = ((dw0 & 0xfff) as usize).saturating_sub(total) & !3;
+            self.periph.wifi.link.take_csi(room.min(0x3ff))
+        } else { None };
+        let dump_len = csi.as_ref().map_or(0, |d| d.buf.len());
+        let aligned = (dump_len + 3) & !3;
+        let total = total + aligned;
         // A network around's frames carry its own channel and signal (`VirtualAp::rx_meta`)
         let (chan, rssi, log) = { let link = &self.periph.wifi.link; let (c, r) = link.rx_meta(frame); (c as u32, r, link.rx_log()) };
+        let (rssi, noise) = csi.as_ref().map_or((rssi, -90i8), |d| (d.rssi, d.noise));
         let mut b = Vec::with_capacity(total);
         // rx_ctrl word 0 (silicon: a real broadcast beacon reads 0x111b20ad — bit 28 set, signed rssi in the low
         // byte). The address-match bits say which interface the frame is for (`StationLink::rx_match`): bit 28
         // alone for the station's, unicast or not, as S3 silicon flags them (docs/evidence/wifi-softap-rx-match).
         let fm = self.periph.wifi.link.rx_match(frame);
-        let w0: u32 = fm | (rssi as u8 as u32);   // rssi as the network reports it (`rx_meta`), 1 Mbps, legacy
+        let ht = if dump_len > 0 { 1 << 14 } else { 0 };   // sig_mode: HT when a dump is present
+        let w0: u32 = fm | ht | (rssi as u8 as u32);   // rssi as the network reports it (`rx_meta`), or the CSI record's; 1 Mbps, legacy unless CSI
         let w2: u32 = (chan << 16) | (chan << 20);                                        // channel, secondary
-        let w5: u32 = 0xa6;                                                                // noise floor -90
+        let w5: u32 = noise as u8 as u32;                                                                // noise floor -90; the CSI record's when CSI is on
         let w11: u32 = ((frame.len() + 4) as u32 & 0xfff) | (0 << 24);                    // sig_len (incl. FCS), rx_state OK
-        for w in [w0, 0, w2, now_us as u32, 0, w5, 0, 0, 0, 0, 0, w11] { b.extend_from_slice(&w.to_le_bytes()); }
+        let w7: u32 = (dump_len as u32) << 8;                                             // word 7 bits 17:8: the dump length
+        for w in [w0, 0, w2, now_us as u32, 0, w5, 0, w7, 0, 0, 0] { b.extend_from_slice(&w.to_le_bytes()); }
+        if let Some(d) = &csi {
+            b.extend_from_slice(&d.buf);
+            b.resize(b.len() + aligned - dump_len, 0);
+        }
+        b.extend_from_slice(&w11.to_le_bytes());
         b.extend_from_slice(frame); b.extend_from_slice(&crate::wifi::fcs(frame).to_le_bytes());
         let mut i = 0usize;
         while i + 4 <= b.len() { let v = u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]); let _ = self.write32_unpriced(buf + i as u32, v); i += 4; }
@@ -760,7 +781,8 @@ impl SocBus {
         let ndw0 = (dw0 & !(0xfff << 12)) | ((total as u32) << 12) | (1 << 30) | (1 << 31);   // length; owner AND has_data set (verified on silicon 2026-08-25: dw0=0xc0..)
         let _ = self.write32_unpriced(desc, ndw0);
         self.periph.wifi.rx_filled(desc, next);
-        if log { let d = crate::wifi::describe(frame); if d.contains("auth")||d.contains("assoc") { eprintln!("[wifi] RX AUTH/ASSOC -> desc {:#010x} buf {:#010x} {}", desc, buf, d); } else { eprintln!("[wifi] RX -> desc {:#010x} {}", desc, d); } }
+        if log { let d = crate::wifi::describe(frame); let csi_note = if dump_len > 0 { format!(" csi={dump_len}B") } else { String::new() };
+            if d.contains("auth")||d.contains("assoc") { eprintln!("[wifi] RX AUTH/ASSOC -> desc {:#010x} buf {:#010x} {}{}", desc, buf, d, csi_note); } else { eprintln!("[wifi] RX -> desc {:#010x} {}{}", desc, d, csi_note); } }
         self.irq_dirty = true;
     }
 
