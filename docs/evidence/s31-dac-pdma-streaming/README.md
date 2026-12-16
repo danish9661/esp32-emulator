@@ -159,6 +159,18 @@ and (4) checks PDMA_EMPTY (INT_RAW bit31) after drain. Run serially
 per AGENTS.md e2e rules; cite this ASSUMED depth/EMPTY framing in the
 spec comment so a future silicon-docs update touches one place.
 
+**Done 2026-12-16 (FE md):** implemented in
+`tests/e2e/esp32sim-sweepd3.spec.js` ("S31 DAC PDMA streaming: 8 u16
+codes in order via LP-GDMA+ADC2 loopback, gdma_raw=0xb
+dac_int_raw=0x80000000") with fixture
+`public/firmware/esp32s31-dacpdma-fixture.bin` (rebuilt byte-identical
+to the merged sha256 below from IDF v6.1 pin `fff9895c`; NOTICE
+beside it) and the ASSUMED FIFO/PDMA_EMPTY comment at the cell. PASS
+serially (`--workers=1`, `LIBGL_ALWAYS_SOFTWARE=1`) on repin-30 wasm
+pin `696796cd69a0bf609516efe0b588d7f7c87971a469942856533c39132780434d`,
+verdict `ok:true pass:true`, serial contains the verbatim native proof
+line; S31 DAC matrix cell flipped ✅.
+
 ## Reproduce
 
 ```sh

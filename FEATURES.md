@@ -45,7 +45,7 @@ N/A not on this silicon
 | I2S RX stimulus (host→guest) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | ADC one-shot | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | ADC continuous | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| DAC | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ⏳ | N/A | N/A |
+| DAC | ✅ | N/A | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | N/A |
 | Temperature sensor | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Touch sensor | ✅ | ✅ | N/A | N/A | N/A | ✅ | N/A | ✅ | N/A | N/A |
 | TWAI (CAN) | ✅ | ✅ | ✅ | ✅ | N/A | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -104,9 +104,11 @@ P4 scintilla 2.00× (1.9967), S31 mosaico 1.08× still throughput-bound
 the same day (+3.4% mosaico / −3.5% wifi, `perf-s31-inline` evidence),
 and the 30 s native real-time basis is now S31 0.9977× / P4 0.9993×
 (`perf-region-entry` evidence);
-browser measured on repin-29 pin 3dd85acb (fixed hello firmwares, 2 reps,
-≥10 s windows, load1 3.0–4.1): S31 0.99× @1× / 1.27× @2× (PASS ≥1.0×),
-P4 1.00× @1× / 1.22× @2× (PASS) — after the S31 block-JIT gate fix
+browser measured on repin-30 pin 696796cd (region-entry batching +
+Sized `has_inline_mem`; fixed hello firmwares, 2 reps, ≥10 s windows,
+load1 2.1–3.1): S31 1.00× @1× / 1.26× @2× (PASS ≥1.0×), P4 0.995× @1×
+/ 1.25× @2× (PASS); repin-29 3dd85acb gave S31 0.99×/1.27× and P4
+1.00×/1.22× — after the S31 block-JIT gate fix
 (`!privileged` → `!translating(Load)`, `65bbeebe`: S31 never entered the
 block JIT in any build before) and the tick/CLIC/chunk512 fixes in the
 same pin; classic post-cap-fix 1.33–1.39× @2× (pre-repin pin bb8199dd);
@@ -434,7 +436,7 @@ browser cells pending the next repin. Continuous (DIGI) mode is modelled on the 
   cell pending. S31 SARADC is modelled locally (one-shot + DIGI pattern/FIFO core
   at the sourced LP bases, GDMA drain wired via the LP-AHB-PDMA (trigger 0,
   sources 164-167; threshold monitor deferred named seam), with DAC
-  register-latch and PDMA streaming (implemented user-directed 2026-12-16 on the sourced driver mechanics — u16 samples, LP-GDMA OUT trigger-1 refill, GDMA-first start, SIMUL/ALTER routing per IDF master `dac_dma.c`/`dac_continuous.c` — with ASSUMED FIFO depth (16 u16) and PDMA_EMPTY underrun latch, both unsourced at master f4af9832 (`dac_reg.h` literally "need_des") and marked ASSUMED in code; hermetic table→ADC2 loopback + native raw-register guest `DACPDMA_STREAM n=8 crc=0x0e542535` proven, `docs/evidence/s31-dac-pdma-streaming`; browser cell pending — cell stays ⏳)
+  register-latch and PDMA streaming (implemented user-directed 2026-12-16 on the sourced driver mechanics — u16 samples, LP-GDMA OUT trigger-1 refill, GDMA-first start, SIMUL/ALTER routing per IDF master `dac_dma.c`/`dac_continuous.c` — with ASSUMED FIFO depth (16 u16) and PDMA_EMPTY underrun latch, both unsourced at master f4af9832 (`dac_reg.h` literally "need_des") and marked ASSUMED in code; hermetic table→ADC2 loopback + native raw-register guest `DACPDMA_STREAM n=8 crc=0x0e542535` proven, `docs/evidence/s31-dac-pdma-streaming`; browser cell `esp32sim-sweepd3.spec.js` "S31 DAC PDMA streaming" PASS on repin-30 pin 696796cd — S31 DAC cell ✅)
   at the pinned IDF rev - evidence in `analog_sensors.rs`), touch measure-count
   and TSENS models in `esp32s31/src/analog_sensors.rs`. DAC→ADC loopback is
   proven in-engine (powered DAC feeds ADC2 conversion) and the esp32-dac

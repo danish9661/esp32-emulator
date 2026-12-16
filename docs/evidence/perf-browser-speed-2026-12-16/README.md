@@ -56,3 +56,27 @@ browser measured on repin-29 pin 3dd85acb (fixed hello firmwares, 2 reps,
 ≥10 s windows, load1 3.0–4.1): S31 0.99× @1× / 1.27× @2× (PASS ≥1.0×),
 P4 1.00× @1× / 1.22× @2× (PASS); classic post-cap-fix 1.33–1.39× @2×
 (pre-repin pin bb8199dd); `perf-browser-speed` evidence.
+
+## Repin-30 re-measure (pin `696796cd`, 2026-12-16)
+
+Same spec/method, FE md after repinning to engine md `2d571062` + the
+`Sized has_inline_mem` fix (`29270d75`) and wasm rebuild (`fe3ce04f`,
+sha256 `696796cd69a0bf609516efe0b588d7f7c87971a469942856533c39132780434d`,
+10,353,715 bytes, 169 exports; carries region-entry realtime batching).
+Verbatim log: `repin30-speed-run.log`. Command:
+`LIBGL_ALWAYS_SOFTWARE=1 BROWSERSPEED_ONLY=s31,p4 TMPDIR=$PWD/.tmp-vitest
+npx playwright test tests/e2e/esp32sim-browser-speed.spec.js --workers=1
+--reporter=line` (vite :5173 and backend :5000 healthy; disk 4.4 GiB free).
+
+| Chip | Served wasm sha | @1× reps | @1× median | @2× reps | @2× median | Verdict (bar ≥1.0× @2×) |
+|---|---|---|---|---|---|---|
+| ESP32-S31 | `696796cd69a0bf609516efe0b588d7f7c87971a469942856533c39132780434d` | 0.9994, 1.0006 | **1.000×** | 1.2583, 1.2701 | **1.264×** | **PASS** |
+| ESP32-P4 | same | 0.9855, 1.0048 | **0.995×** | 1.2451, 1.2485 | **1.247×** | **PASS** |
+
+Conditions: test-cell loadavg at start 2.06 (S31) / 2.60 (P4), logged
+after @1× 2.19/2.59 and @2× 3.07/2.35; 2/2 passed in 2.3 min; chromium
+VM RSS 163,012 KiB (S31) / 165,864 KiB (P4). Served-bridge sha was
+fetched and asserted equal to the pinned sha before measuring; firmware
+shas unchanged (`a3f5eddf…` S31 hello, `bf0c7d20…` P4 hello). Classic
+cell not rerun. Result is consistent with repin-29 (S31 0.994/1.269, P4
+0.996/1.221): region-entry batching keeps both hello cells ≥1.0× at 2×.

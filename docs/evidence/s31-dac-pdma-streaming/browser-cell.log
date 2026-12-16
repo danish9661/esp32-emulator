@@ -1,0 +1,12 @@
+
+Running 1 test using 1 worker
+
+[1A[2K[1/1] [chromium] › tests/e2e/esp32sim-sweepd3.spec.js:845:3 › D3 S31 FIXEDBIN fixtures #2 (DAC) › S31 DAC PDMA streaming: 8 u16 codes in order via LP-GDMA+ADC2 loopback, gdma_raw=0xb dac_int_raw=0x80000000
+[1A[2K[chromium] › tests/e2e/esp32sim-sweepd3.spec.js:845:3 › D3 S31 FIXEDBIN fixtures #2 (DAC) › S31 DAC PDMA streaming: 8 u16 codes in order via LP-GDMA+ADC2 loopback, gdma_raw=0xb dac_int_raw=0x80000000
+D3S31_CONSOLE: [Esp32ScRunner] boot rc=0 chip=[{"t":"board","name":"host-bridge","chip":"esp32s31"}] logs=[] presetBoard=esp32s31 presetFlashMb=2 presetPsramMb=0
+
+[1A[2KD3S31_CONSOLE: [Esp32ScRunner] jit stats {"chip":"esp32s31","jit_enabled":1,"blocks_built":0,"block_flushes":0,"blocks_compiled":0,"resident_blocks":0,"translated_instructions":0,"jit_retired_instructions":0,"interpreted_instructions":0,"fallbacks":0,"cache_hits":0,"code_bytes":0,"fused_loop_fires":0,"insn_count":0}
+
+[1A[2KD3_S31_DACPDMA {"ok":true,"pass":true,"reasons":[],"tail":") cpu_start: cpu freq: 320000000 Hz\r\nI (60) app_init: Application information:\r\nI (60) app_init: Project name:   I (60) app_init: Project name:     s31_dacpdma\r\nI (60) app_init: App version:      s31-dacpdma-1\r\nI (60) app_init: ELF file SHA256:  e9616b01d...\r\nI (60) app_init: ESP-IDF:          fff9895c\r\nI (60) efuse_init: Min chip rev:     v0.0\r\n  s31_dacpdma\r\nI (60) app_init: App version:      s31-dacpdma-1\r\nI (60) app_init: ELF file SHA256:  e9616b01d...\r\nI (60) app_init: ESP-IDF:          fff9895c\r\nI (60) efuse_init: Min chip rev:     v0.0\r\nI (60) efuse_init: Max chip rev:    I (60) efuse_init: Max chip rev:     v0.99 \r\nI (60) efuse_init: Chip rev:         v0.0\r\nI (60) heap_init: Initiali"}
+
+[1A[2K  1 passed (2.3m)

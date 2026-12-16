@@ -1,0 +1,28 @@
+
+Running 2 tests using 1 worker
+
+[1A[2K[1/2] [chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate s31 @1x/@2x (x2 reps, >=10s windows)
+[1A[2K[chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate s31 @1x/@2x (x2 reps, >=10s windows)
+BROWSERSPEED_CELL s31 pinned=696796cd loadavg=2.28 1.88 2.09
+
+[1A[2KBROWSERSPEED_SERVED s31 {"wasm":"696796cd69a0bf609516efe0b588d7f7c87971a469942856533c39132780434d","fw":"a3f5eddf095002bf9d07b12aeaa7789ba76c736d08a73283763a9214c49ff70a"}
+
+[1A[2KBROWSERSPEED_RESULT s31 @1x reps=[0.9994,1.0005977881837202] median=0.99999889409186 loadavg=2.19 1.89 2.09
+
+[1A[2KBROWSERSPEED_RESULT s31 @2x reps=[1.2583474534037675,1.27012701270127] median=1.2642372330525187 loadavg=3.07 2.14 2.17
+
+[1A[2KBROWSERSPEED_VERDICT s31 achieved@2x=1.2642372330525187 bar>=1.0: PASS loadAtStart=2.06 1.85 2.08 rssKb=163012
+
+[1A[2K[2/2] [chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate p4 @1x/@2x (x2 reps, >=10s windows)
+[1A[2K[chromium] › tests/e2e/esp32sim-browser-speed.spec.js:149:5 › esp32sim browser speed re-measure @1x/@2x (repin-29, __simPaceByBoard Δsim/Δwall) › achieved emu-rate p4 @1x/@2x (x2 reps, >=10s windows)
+BROWSERSPEED_CELL p4 pinned=696796cd loadavg=3.15 2.17 2.18
+
+[1A[2KBROWSERSPEED_SERVED p4 {"wasm":"696796cd69a0bf609516efe0b588d7f7c87971a469942856533c39132780434d","fw":"bf0c7d207301e86a3c5c8edacdeba20538910839f4ac2ed728fba5dbf94da7d1"}
+
+[1A[2KBROWSERSPEED_RESULT p4 @1x reps=[0.985514435955948,1.0048081738956225] median=0.9951613049257853 loadavg=2.59 2.14 2.17
+
+[1A[2KBROWSERSPEED_RESULT p4 @2x reps=[1.2450581106585874,1.2485254423672898] median=1.2467917765129386 loadavg=2.35 2.11 2.16
+
+[1A[2KBROWSERSPEED_VERDICT p4 achieved@2x=1.2467917765129386 bar>=1.0: PASS loadAtStart=2.60 2.11 2.16 rssKb=165864
+
+[1A[2K  2 passed (2.3m)
