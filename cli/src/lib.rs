@@ -1227,6 +1227,7 @@ fn set_imu_motion(board: &mut dyn esp_soc::BoardModel, o: &Opts) {
 
 /// Everything after the chip is set up: images, boot, observers, the run, the reports.
 fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
+    let rt_origin = std::time::Instant::now();
     let approximate = o.approximate_timing.then(|| {
         let mut config = esp32s3::ApproximateTimingConfig::default();
         if o.approximate_cache && o.approximate_memory.is_none() {
@@ -1249,6 +1250,7 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         eprintln!("[emu] APPROXIMATE timing: {:?}; use --boot rom; accuracy unvalidated", model.config);
     }
     let boot = prepare(&mut m, o);
+    if m.rt.enabled { m.set_realtime_origin(rt_origin); }
     let cmds = o.usb_host.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("--usb-host {path}: {e}")));
         let cmds = esp_soc::usb_host::script::parse(&text).unwrap_or_else(|e| usage_error(&format!("--usb-host {path}: {e}")));

@@ -1,0 +1,2094 @@
+{
+ "abba_s31_mosaico_uncapped_30s": {
+  "label": "l6d-s31-mosaico-uncapped30",
+  "a_bins": {
+   "esp32sim-p4": {
+    "sha256": "565f4a2fe6b5ce3ea14270f3bf9aa909fcfa6d66ab172943f3997192734443b9",
+    "bytes": 47958384
+   },
+   "esp32sim-s31": {
+    "sha256": "4306d8ed0eff0b6d5e2b2363e1b8c25362fc2b85f8356aeeeb30a0c89fad1f7f",
+    "bytes": 47958416
+   }
+  },
+  "b_bins": {
+   "esp32sim-p4": {
+    "sha256": "ae0fb85e9ab209106bc7693a4c748209fabb6d172fed4f279147383a006c594f",
+    "bytes": 47960992
+   },
+   "esp32sim-s31": {
+    "sha256": "62d19437ebfdd35703d7a702c8b9f22e54b37a635b63f6fd3b6efca8dfc43dc1",
+    "bytes": 47961136
+   }
+  },
+  "workloads": {
+   "s31-mosaico": {
+    "emu_s": 30.0,
+    "firmware": {
+     "s31-mosaico-demo-bootloader.bin": {
+      "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830"
+     },
+     "s31-mosaico-demo-ptable.bin": {
+      "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820"
+     },
+     "s31-mosaico-demo.bin": {
+      "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d"
+     }
+    },
+    "runs": [
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 27.391,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:21:57",
+       "mem_available_mib": 7907.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 2.22,
+       "disk_free_gib": 4.14
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 27.2,
+      "sys_s": 0.07,
+      "wall_s": 27.38,
+      "maxrss_mb": 138.5,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 27.3s wall = 701.7 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.0957,
+      "gate_post": {
+       "t": "19:22:25",
+       "mem_available_mib": 7610.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.99,
+       "disk_free_gib": 4.14
+      },
+      "stderr_tail": " reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 27.20\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:27.38\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141804\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38179\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 695\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 0
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 26.871,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:22:25",
+       "mem_available_mib": 7610.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.99,
+       "disk_free_gib": 4.14
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 26.7,
+      "sys_s": 0.06,
+      "wall_s": 26.86,
+      "maxrss_mb": 139.4,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 26.8s wall = 715.4 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.1169,
+      "gate_post": {
+       "t": "19:22:52",
+       "mem_available_mib": 7635.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.78,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "e reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 26.70\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:26.86\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142792\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38152\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 515\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 0
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 26.68,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:22:52",
+       "mem_available_mib": 7635.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.78,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 26.52,
+      "sys_s": 0.06,
+      "wall_s": 26.67,
+      "maxrss_mb": 139.3,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 26.6s wall = 720.4 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.1249,
+      "gate_post": {
+       "t": "19:23:18",
+       "mem_available_mib": 7625.5,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.55,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "e reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 26.52\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:26.67\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142676\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38153\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 305\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 1
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 27.197,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:23:18",
+       "mem_available_mib": 7625.5,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.55,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 27.02,
+      "sys_s": 0.06,
+      "wall_s": 27.19,
+      "maxrss_mb": 138.0,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 27.2s wall = 706.5 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.1033,
+      "gate_post": {
+       "t": "19:23:45",
+       "mem_available_mib": 7587.0,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.5,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": " reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 27.02\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:27.19\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141324\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38173\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 590\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 1
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 27.126,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:23:45",
+       "mem_available_mib": 7587.0,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.5,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 26.96,
+      "sys_s": 0.06,
+      "wall_s": 27.12,
+      "maxrss_mb": 137.8,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 27.1s wall = 708.6 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.1062,
+      "gate_post": {
+       "t": "19:24:13",
+       "mem_available_mib": 7580.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.4,
+       "disk_free_gib": 4.14
+      },
+      "stderr_tail": " reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 26.96\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:27.12\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141072\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38173\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 334\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 2
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 27.069,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:24:13",
+       "mem_available_mib": 7580.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.4,
+       "disk_free_gib": 4.14
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 26.91,
+      "sys_s": 0.05,
+      "wall_s": 27.06,
+      "maxrss_mb": 139.8,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 27.0s wall = 710.0 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code"
+      ],
+      "emu_rate_wall": 1.1086,
+      "gate_post": {
+       "t": "19:24:40",
+       "mem_available_mib": 7697.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.3,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "e reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3510642, 21068751, 3499689, 88]\n[emu] blocks: 604934 built (1 cache flushes) core0, 299219 (1) core1; jit: 56545 compiled, 29423 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30\"\n\tUser time (seconds): 26.91\n\tSystem time (seconds): 0.05\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:27.06\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 143152\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38154\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 276\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 2
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:21:47",
+      "mem_available_mib": 7649.8,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 2.44,
+      "disk_free_gib": 4.14
+     },
+     {
+      "t": "19:21:57",
+      "mem_available_mib": 7907.3,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 2.22,
+      "disk_free_gib": 4.14
+     }
+    ],
+    "summary_A": {
+     "n": 3,
+     "insns_all": [
+      19185595456
+     ],
+     "stdout_sha256_all": [
+      "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 1.1033,
+     "emu_rate_wall_range": [
+      1.0957,
+      1.1062
+     ],
+     "user_s_median": 27.02,
+     "user_s_range": [
+      26.96,
+      27.2
+     ],
+     "wall_s_median": 27.19,
+     "maxrss_mb_median": 138.0,
+     "emulated_s": 30.0
+    },
+    "summary_B": {
+     "n": 3,
+     "insns_all": [
+      19185595456
+     ],
+     "stdout_sha256_all": [
+      "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 1.1169,
+     "emu_rate_wall_range": [
+      1.1086,
+      1.1249
+     ],
+     "user_s_median": 26.7,
+     "user_s_range": [
+      26.52,
+      26.91
+     ],
+     "wall_s_median": 26.86,
+     "maxrss_mb_median": 139.4,
+     "emulated_s": 30.0
+    }
+   }
+  }
+ },
+ "abba_s31_mosaico_realtime_30s": {
+  "label": "l6d-s31-mosaico-realtime30",
+  "a_bins": {
+   "esp32sim-p4": {
+    "sha256": "565f4a2fe6b5ce3ea14270f3bf9aa909fcfa6d66ab172943f3997192734443b9",
+    "bytes": 47958384
+   },
+   "esp32sim-s31": {
+    "sha256": "4306d8ed0eff0b6d5e2b2363e1b8c25362fc2b85f8356aeeeb30a0c89fad1f7f",
+    "bytes": 47958416
+   }
+  },
+  "b_bins": {
+   "esp32sim-p4": {
+    "sha256": "ae0fb85e9ab209106bc7693a4c748209fabb6d172fed4f279147383a006c594f",
+    "bytes": 47960992
+   },
+   "esp32sim-s31": {
+    "sha256": "62d19437ebfdd35703d7a702c8b9f22e54b37a635b63f6fd3b6efca8dfc43dc1",
+    "bytes": 47961136
+   }
+  },
+  "workloads": {
+   "s31-mosaico": {
+    "emu_s": 30.0,
+    "firmware": {
+     "s31-mosaico-demo-bootloader.bin": {
+      "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830"
+     },
+     "s31-mosaico-demo-ptable.bin": {
+      "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820"
+     },
+     "s31-mosaico-demo.bin": {
+      "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d"
+     }
+    },
+    "runs": [
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 39.162,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:24:56",
+       "mem_available_mib": 7611.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.16,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 37.64,
+      "sys_s": 0.08,
+      "wall_s": 39.16,
+      "maxrss_mb": 138.3,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 39.1s wall = 490.7 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170112 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code"
+      ],
+      "emu_rate_wall": 0.7661,
+      "gate_post": {
+       "t": "19:25:35",
+       "mem_available_mib": 7669.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.46,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "eset released; 0 transactions dropped; gpio events 6; speaker amp off\n[emu] mosaico: NAND 0 page reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 37.64\n\tSystem time (seconds): 0.08\n\tPercent of CPU this job got: 96%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:39.16\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141636\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38177\n\tVoluntary context switches: 597\n\tInvoluntary context switches: 570\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 0
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.064,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:25:35",
+       "mem_available_mib": 7669.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.46,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 27.32,
+      "sys_s": 0.07,
+      "wall_s": 30.06,
+      "maxrss_mb": 139.3,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 30.0s wall = 639.1 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code"
+      ],
+      "emu_rate_wall": 0.998,
+      "gate_post": {
+       "t": "19:26:05",
+       "mem_available_mib": 7486.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.52,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "grams, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3513573, 21005289, 3490253, 95]\n[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 27.32\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 91%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.06\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142644\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38154\n\tVoluntary context switches: 1174\n\tInvoluntary context switches: 299\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 0
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.081,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:26:05",
+       "mem_available_mib": 7486.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.52,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 27.58,
+      "sys_s": 0.07,
+      "wall_s": 30.07,
+      "maxrss_mb": 139.5,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 30.0s wall = 638.9 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code"
+      ],
+      "emu_rate_wall": 0.9977,
+      "gate_post": {
+       "t": "19:26:35",
+       "mem_available_mib": 7549.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.37,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "grams, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3513573, 21005289, 3490253, 95]\n[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 27.58\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 91%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.07\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142888\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38152\n\tVoluntary context switches: 1062\n\tInvoluntary context switches: 662\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 1
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 38.648,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:26:35",
+       "mem_available_mib": 7549.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.37,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 37.13,
+      "sys_s": 0.06,
+      "wall_s": 38.64,
+      "maxrss_mb": 138.5,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 38.6s wall = 497.1 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170112 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code"
+      ],
+      "emu_rate_wall": 0.7764,
+      "gate_post": {
+       "t": "19:27:14",
+       "mem_available_mib": 7573.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.39,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "eset released; 0 transactions dropped; gpio events 6; speaker amp off\n[emu] mosaico: NAND 0 page reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 37.13\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 96%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:38.64\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141832\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38175\n\tVoluntary context switches: 605\n\tInvoluntary context switches: 558\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 1
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 39.043,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:27:14",
+       "mem_available_mib": 7573.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.39,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 37.53,
+      "sys_s": 0.08,
+      "wall_s": 39.04,
+      "maxrss_mb": 138.5,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 39.0s wall = 492.0 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170112 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code"
+      ],
+      "emu_rate_wall": 0.7684,
+      "gate_post": {
+       "t": "19:27:53",
+       "mem_available_mib": 7555.8,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.27,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "eset released; 0 transactions dropped; gpio events 6; speaker amp off\n[emu] mosaico: NAND 0 page reads, 0 programs, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] blocks: 1095595 built (1 cache flushes) core0, 426260 (1) core1; jit: 97532 compiled, 31334 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 37.53\n\tSystem time (seconds): 0.08\n\tPercent of CPU this job got: 96%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:39.04\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 141804\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38178\n\tVoluntary context switches: 589\n\tInvoluntary context switches: 895\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 2
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.125,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:27:53",
+       "mem_available_mib": 7555.8,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.27,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 27.73,
+      "sys_s": 0.08,
+      "wall_s": 30.12,
+      "maxrss_mb": 139.6,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 30.1s wall = 638.0 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code"
+      ],
+      "emu_rate_wall": 0.996,
+      "gate_post": {
+       "t": "19:28:23",
+       "mem_available_mib": 7558.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.43,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "grams, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3513573, 21005289, 3490253, 95]\n[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --realtime\"\n\tUser time (seconds): 27.73\n\tSystem time (seconds): 0.08\n\tPercent of CPU this job got: 92%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.12\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142940\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38152\n\tVoluntary context switches: 1001\n\tInvoluntary context switches: 901\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 2
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:24:46",
+      "mem_available_mib": 7717.2,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.27,
+      "disk_free_gib": 4.13
+     },
+     {
+      "t": "19:24:56",
+      "mem_available_mib": 7611.3,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.16,
+      "disk_free_gib": 4.13
+     }
+    ],
+    "summary_A": {
+     "n": 3,
+     "insns_all": [
+      19185595456
+     ],
+     "stdout_sha256_all": [
+      "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 0.7684,
+     "emu_rate_wall_range": [
+      0.7661,
+      0.7764
+     ],
+     "user_s_median": 37.53,
+     "user_s_range": [
+      37.13,
+      37.64
+     ],
+     "wall_s_median": 39.04,
+     "maxrss_mb_median": 138.5,
+     "emulated_s": 30.0
+    },
+    "summary_B": {
+     "n": 3,
+     "insns_all": [
+      19185595456
+     ],
+     "stdout_sha256_all": [
+      "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 0.9977,
+     "emu_rate_wall_range": [
+      0.996,
+      0.998
+     ],
+     "user_s_median": 27.58,
+     "user_s_range": [
+      27.32,
+      27.73
+     ],
+     "wall_s_median": 30.07,
+     "maxrss_mb_median": 139.5,
+     "emulated_s": 30.0
+    }
+   }
+  }
+ },
+ "abba_p4_scintilla_realtime_30s": {
+  "label": "l6d-p4-scintilla-realtime30",
+  "a_bins": {
+   "esp32sim-p4": {
+    "sha256": "565f4a2fe6b5ce3ea14270f3bf9aa909fcfa6d66ab172943f3997192734443b9",
+    "bytes": 47958384
+   },
+   "esp32sim-s31": {
+    "sha256": "4306d8ed0eff0b6d5e2b2363e1b8c25362fc2b85f8356aeeeb30a0c89fad1f7f",
+    "bytes": 47958416
+   }
+  },
+  "b_bins": {
+   "esp32sim-p4": {
+    "sha256": "ae0fb85e9ab209106bc7693a4c748209fabb6d172fed4f279147383a006c594f",
+    "bytes": 47960992
+   },
+   "esp32sim-s31": {
+    "sha256": "62d19437ebfdd35703d7a702c8b9f22e54b37a635b63f6fd3b6efca8dfc43dc1",
+    "bytes": 47961136
+   }
+  },
+  "workloads": {
+   "p4-scintilla": {
+    "emu_s": 30.0,
+    "firmware": {
+     "p4-scintilla-lcd35-bootloader.bin": {
+      "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82"
+     },
+     "p4-scintilla-lcd35-ptable.bin": {
+      "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835"
+     },
+     "p4-scintilla-lcd35.bin": {
+      "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041"
+     }
+    },
+    "runs": [
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.055,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:28:52",
+       "mem_available_mib": 7541.0,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.51,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 15.23,
+      "sys_s": 0.17,
+      "wall_s": 30.05,
+      "maxrss_mb": 115.6,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.3 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+      ],
+      "emu_rate_wall": 0.9983,
+      "gate_post": {
+       "t": "19:29:22",
+       "mem_available_mib": 7586.5,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.39,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": ", 0 written\n[emu] spi2: 917 transfers\n[emu] p4-lcd35: 143 RAMWR, 552730 pixels, madctl=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 15.23\n\tSystem time (seconds): 0.17\n\tPercent of CPU this job got: 51%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.05\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118380\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32467\n\tVoluntary context switches: 6731\n\tInvoluntary context switches: 193\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 0
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.028,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:29:22",
+       "mem_available_mib": 7586.5,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.39,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 13.76,
+      "sys_s": 0.12,
+      "wall_s": 30.02,
+      "maxrss_mb": 117.7,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.5 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code"
+      ],
+      "emu_rate_wall": 0.9993,
+      "gate_post": {
+       "t": "19:29:52",
+       "mem_available_mib": 7594.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.26,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38582, 31441, 38536, 7]\n[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 13.76\n\tSystem time (seconds): 0.12\n\tPercent of CPU this job got: 46%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.02\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 120552\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32479\n\tVoluntary context switches: 7444\n\tInvoluntary context switches: 299\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 0
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.029,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:29:52",
+       "mem_available_mib": 7594.4,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.26,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 14.23,
+      "sys_s": 0.14,
+      "wall_s": 30.02,
+      "maxrss_mb": 117.4,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.5 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code"
+      ],
+      "emu_rate_wall": 0.9993,
+      "gate_post": {
+       "t": "19:30:22",
+       "mem_available_mib": 7575.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.13,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38582, 31441, 38536, 7]\n[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 14.23\n\tSystem time (seconds): 0.14\n\tPercent of CPU this job got: 47%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.02\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 120224\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32483\n\tVoluntary context switches: 7208\n\tInvoluntary context switches: 269\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 1
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.034,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:30:22",
+       "mem_available_mib": 7575.7,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.13,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 14.77,
+      "sys_s": 0.14,
+      "wall_s": 30.03,
+      "maxrss_mb": 115.5,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.3 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+      ],
+      "emu_rate_wall": 0.999,
+      "gate_post": {
+       "t": "19:30:52",
+       "mem_available_mib": 7516.0,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 0.87,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": ", 0 written\n[emu] spi2: 917 transfers\n[emu] p4-lcd35: 143 RAMWR, 552730 pixels, madctl=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 14.77\n\tSystem time (seconds): 0.14\n\tPercent of CPU this job got: 49%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.03\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118276\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32465\n\tVoluntary context switches: 6952\n\tInvoluntary context switches: 208\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 1
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.032,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:30:52",
+       "mem_available_mib": 7516.0,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 0.87,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-base/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 14.1,
+      "sys_s": 0.1,
+      "wall_s": 30.03,
+      "maxrss_mb": 115.7,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+      ],
+      "emu_rate_wall": 0.999,
+      "gate_post": {
+       "t": "19:31:22",
+       "mem_available_mib": 7520.8,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.19,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": ", 0 written\n[emu] spi2: 917 transfers\n[emu] p4-lcd35: 143 RAMWR, 552730 pixels, madctl=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code\n\tCommand being timed: \".tmp-vitest/bins-base/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 14.10\n\tSystem time (seconds): 0.10\n\tPercent of CPU this job got: 47%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.03\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118448\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32465\n\tVoluntary context switches: 7281\n\tInvoluntary context switches: 223\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "A",
+      "pair": 2
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "realtime",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 30.027,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:31:22",
+       "mem_available_mib": 7520.8,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.19,
+       "disk_free_gib": 4.13
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--realtime"
+      ],
+      "user_s": 14.82,
+      "sys_s": 0.13,
+      "wall_s": 30.02,
+      "maxrss_mb": 117.5,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.5 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code"
+      ],
+      "emu_rate_wall": 0.9993,
+      "gate_post": {
+       "t": "19:31:52",
+       "mem_available_mib": 7519.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.78,
+       "disk_free_gib": 4.13
+      },
+      "stderr_tail": "5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38582, 31441, 38536, 7]\n[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --realtime\"\n\tUser time (seconds): 14.82\n\tSystem time (seconds): 0.13\n\tPercent of CPU this job got: 49%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:30.02\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 120364\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32483\n\tVoluntary context switches: 6926\n\tInvoluntary context switches: 212\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "B",
+      "pair": 2
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:28:42",
+      "mem_available_mib": 7549.2,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.51,
+      "disk_free_gib": 4.13
+     },
+     {
+      "t": "19:28:52",
+      "mem_available_mib": 7541.0,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.51,
+      "disk_free_gib": 4.13
+     }
+    ],
+    "summary_A": {
+     "n": 3,
+     "insns_all": [
+      21581153280
+     ],
+     "stdout_sha256_all": [
+      "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 0.999,
+     "emu_rate_wall_range": [
+      0.9983,
+      0.999
+     ],
+     "user_s_median": 14.77,
+     "user_s_range": [
+      14.1,
+      15.23
+     ],
+     "wall_s_median": 30.03,
+     "maxrss_mb_median": 115.6,
+     "emulated_s": 30.0
+    },
+    "summary_B": {
+     "n": 3,
+     "insns_all": [
+      21581153280
+     ],
+     "stdout_sha256_all": [
+      "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd"
+     ],
+     "identical": true,
+     "all_gate_ok_pre": true,
+     "emu_rate_wall_median": 0.9993,
+     "emu_rate_wall_range": [
+      0.9993,
+      0.9993
+     ],
+     "user_s_median": 14.23,
+     "user_s_range": [
+      13.76,
+      14.82
+     ],
+     "wall_s_median": 30.02,
+     "maxrss_mb_median": 117.5,
+     "emulated_s": 30.0
+    }
+   }
+  }
+ },
+ "matrix_s31_mosaico_p4_scintilla_speed2_30s": {
+  "label": "l6d-speed2-30",
+  "bins": {
+   "esp32sim-p4": {
+    "sha256": "ae0fb85e9ab209106bc7693a4c748209fabb6d172fed4f279147383a006c594f",
+    "bytes": 47960992
+   },
+   "esp32sim-s31": {
+    "sha256": "62d19437ebfdd35703d7a702c8b9f22e54b37a635b63f6fd3b6efca8dfc43dc1",
+    "bytes": 47961136
+   }
+  },
+  "workloads": {
+   "s31-mosaico": {
+    "emu_s": 30.0,
+    "firmware": {
+     "s31-mosaico-demo-bootloader.bin": {
+      "sha256": "a0cf5ca20b34d2c4e2deaa0f8c16e23e2fa09cce77f0544db802a16bc74df830"
+     },
+     "s31-mosaico-demo-ptable.bin": {
+      "sha256": "7f00b6c042a89b15b0cac534f82ed988caf29278ff5700b0c511eb1b5bb7c820"
+     },
+     "s31-mosaico-demo.bin": {
+      "sha256": "ec2c2f899836671907943a3ee55e2d06ec8c16a601a80596a8e8656bba25d00d"
+     }
+    },
+    "runs": [
+     {
+      "workload": "s31-mosaico",
+      "mode": "speed2",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 28.199,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:53:25",
+       "mem_available_mib": 5539.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.8,
+       "disk_free_gib": 3.98
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--speed",
+       "2"
+      ],
+      "user_s": 27.92,
+      "sys_s": 0.07,
+      "wall_s": 28.19,
+      "maxrss_mb": 139.7,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 28.1s wall = 681.8 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code"
+      ],
+      "emu_rate_wall": 1.0642,
+      "gate_post": {
+       "t": "19:53:54",
+       "mem_available_mib": 8225.5,
+       "psi_mem_full_avg10": 0.1,
+       "load1": 2.28,
+       "disk_free_gib": 4.0
+      },
+      "stderr_tail": "rams, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3513573, 21005289, 3490253, 95]\n[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --speed 2\"\n\tUser time (seconds): 27.92\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:28.19\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 143048\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 98\n\tMinor (reclaiming a frame) page faults: 38360\n\tVoluntary context switches: 43\n\tInvoluntary context switches: 328\n\tSwaps: 0\n\tFile system inputs: 3496\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 0
+     },
+     {
+      "workload": "s31-mosaico",
+      "mode": "speed2",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 27.393,
+      "stdout_sha256": "c36e03e763bc5820935bf9dc2658e67a8f8a3e6ec995751fb1b56e46eb2dab9d",
+      "stdout_bytes": 7392,
+      "gate_pre": {
+       "t": "19:53:54",
+       "mem_available_mib": 8225.5,
+       "psi_mem_full_avg10": 0.1,
+       "load1": 2.28,
+       "disk_free_gib": 4.0
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-s31",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf",
+       "--boot",
+       "rom",
+       "--board",
+       "mosaico",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/s31-mosaico-demo-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/s31-mosaico-demo-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/s31-mosaico-demo.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt",
+       "--imu-motion",
+       "1",
+       "--max-seconds",
+       "30",
+       "--speed",
+       "2"
+      ],
+      "user_s": 27.18,
+      "sys_s": 0.07,
+      "wall_s": 27.39,
+      "maxrss_mb": 139.1,
+      "insns": 19185595456,
+      "insns_cores": [
+       9600000000,
+       9585595456
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 9600000000 + core1 9585595456 insns in 27.3s wall = 701.9 Minsn/s; emulated 30.000s (9600000000 cycles); 1053 exceptions, 170111 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code"
+      ],
+      "emu_rate_wall": 1.0953,
+      "gate_post": {
+       "t": "19:54:21",
+       "mem_available_mib": 7247.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 3.01,
+       "disk_free_gib": 3.98
+      },
+      "stderr_tail": "grams, 0 erases, 0 refused\n[emu] mosaico: motor off, 1 starts, 120 ms on; PWR_SW released\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [3513573, 21005289, 3490253, 95]\n[emu] blocks: 609254 built (1 cache flushes) core0, 299681 (1) core1; jit: 57029 compiled, 33605 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-s31 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32s31_rev0_rom.elf --boot rom --board mosaico --no-dump --bootloader web/wasm/fw/public/s31-mosaico-demo-bootloader.bin --ptable web/wasm/fw/public/s31-mosaico-demo-ptable.bin --app web/wasm/fw/public/s31-mosaico-demo.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/mosaico-demo.txt --imu-motion 1 --max-seconds 30 --speed 2\"\n\tUser time (seconds): 27.18\n\tSystem time (seconds): 0.07\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:27.39\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 142468\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 38150\n\tVoluntary context switches: 29\n\tInvoluntary context switches: 334\n\tSwaps: 0\n\tFile system inputs: 1936\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 1
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:53:15",
+      "mem_available_mib": 7739.0,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 0.99,
+      "disk_free_gib": 3.98
+     },
+     {
+      "t": "19:53:25",
+      "mem_available_mib": 5539.3,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.8,
+      "disk_free_gib": 3.98
+     }
+    ]
+   },
+   "p4-scintilla": {
+    "emu_s": 30.0,
+    "firmware": {
+     "p4-scintilla-lcd35-bootloader.bin": {
+      "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82"
+     },
+     "p4-scintilla-lcd35-ptable.bin": {
+      "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835"
+     },
+     "p4-scintilla-lcd35.bin": {
+      "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041"
+     }
+    },
+    "runs": [
+     {
+      "workload": "p4-scintilla",
+      "mode": "speed2",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 15.036,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:54:31",
+       "mem_available_mib": 5272.9,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 2.93,
+       "disk_free_gib": 3.98
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--speed",
+       "2"
+      ],
+      "user_s": 8.76,
+      "sys_s": 0.06,
+      "wall_s": 15.03,
+      "maxrss_mb": 115.7,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 15.0s wall = 1439.0 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code"
+      ],
+      "emu_rate_wall": 1.996,
+      "gate_post": {
+       "t": "19:54:46",
+       "mem_available_mib": 4995.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 2.65,
+       "disk_free_gib": 4.01
+      },
+      "stderr_tail": "inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38582, 31441, 38536, 7]\n[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --speed 2\"\n\tUser time (seconds): 8.76\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 58%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:15.03\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118452\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 1\n\tMinor (reclaiming a frame) page faults: 32506\n\tVoluntary context switches: 2930\n\tInvoluntary context switches: 200\n\tSwaps: 0\n\tFile system inputs: 13160\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 0
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "speed2",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 15.024,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:54:46",
+       "mem_available_mib": 4995.3,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 2.65,
+       "disk_free_gib": 4.01
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30",
+       "--speed",
+       "2"
+      ],
+      "user_s": 10.36,
+      "sys_s": 0.06,
+      "wall_s": 15.02,
+      "maxrss_mb": 115.9,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 15.0s wall = 1439.2 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code"
+      ],
+      "emu_rate_wall": 1.9973,
+      "gate_post": {
+       "t": "19:55:01",
+       "mem_available_mib": 6996.8,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 3.3,
+       "disk_free_gib": 4.0
+      },
+      "stderr_tail": "inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38582, 31441, 38536, 7]\n[emu] blocks: 119951 built (1 cache flushes) core0, 11331 (1) core1; jit: 12486 compiled, 43674 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30 --speed 2\"\n\tUser time (seconds): 10.36\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 69%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:15.02\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118700\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32507\n\tVoluntary context switches: 2151\n\tInvoluntary context switches: 302\n\tSwaps: 0\n\tFile system inputs: 2848\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 1
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:54:21",
+      "mem_available_mib": 7235.3,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 3.01,
+      "disk_free_gib": 3.98
+     },
+     {
+      "t": "19:54:31",
+      "mem_available_mib": 5272.9,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 2.93,
+      "disk_free_gib": 3.98
+     }
+    ]
+   }
+  }
+ },
+ "matrix_p4_scintilla_uncapped_30s": {
+  "label": "l6d-p4-uncapped-30",
+  "bins": {
+   "esp32sim-p4": {
+    "sha256": "ae0fb85e9ab209106bc7693a4c748209fabb6d172fed4f279147383a006c594f",
+    "bytes": 47960992
+   },
+   "esp32sim-s31": {
+    "sha256": "62d19437ebfdd35703d7a702c8b9f22e54b37a635b63f6fd3b6efca8dfc43dc1",
+    "bytes": 47961136
+   }
+  },
+  "workloads": {
+   "p4-scintilla": {
+    "emu_s": 30.0,
+    "firmware": {
+     "p4-scintilla-lcd35-bootloader.bin": {
+      "sha256": "42cc0cea6bcdf7d4b63c7870f5c4224ef58a4dfcddeeb6f007f84d379bfd0f82"
+     },
+     "p4-scintilla-lcd35-ptable.bin": {
+      "sha256": "6f0657eb6b8007c0dbfed6f64cf7a0d59f8ee1752af898e2f66dd218846b1835"
+     },
+     "p4-scintilla-lcd35.bin": {
+      "sha256": "cde6959a161ea27dab20a76a836a836b18b101602ddc4cf9c677d865d0a0e041"
+     }
+    },
+    "runs": [
+     {
+      "workload": "p4-scintilla",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 7.493,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:57:10",
+       "mem_available_mib": 6676.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.53,
+       "disk_free_gib": 3.95
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 7.41,
+      "sys_s": 0.04,
+      "wall_s": 7.49,
+      "maxrss_mb": 116.1,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.5s wall = 2889.5 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+      ],
+      "emu_rate_wall": 4.0053,
+      "gate_post": {
+       "t": "19:57:18",
+       "mem_available_mib": 6679.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.57,
+       "disk_free_gib": 3.95
+      },
+      "stderr_tail": "=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38543, 31097, 38518, 4]\n[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30\"\n\tUser time (seconds): 7.41\n\tSystem time (seconds): 0.04\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:07.49\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118908\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32511\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 110\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 0
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 7.503,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:57:18",
+       "mem_available_mib": 6679.6,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.57,
+       "disk_free_gib": 3.95
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 7.42,
+      "sys_s": 0.04,
+      "wall_s": 7.5,
+      "maxrss_mb": 116.0,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.5s wall = 2886.0 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+      ],
+      "emu_rate_wall": 4.0,
+      "gate_post": {
+       "t": "19:57:25",
+       "mem_available_mib": 6677.2,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.56,
+       "disk_free_gib": 3.95
+      },
+      "stderr_tail": "l=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38543, 31097, 38518, 4]\n[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30\"\n\tUser time (seconds): 7.42\n\tSystem time (seconds): 0.04\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:07.50\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 118748\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32507\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 77\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 1
+     },
+     {
+      "workload": "p4-scintilla",
+      "mode": "uncapped",
+      "emu_requested_s": 30.0,
+      "exit": 0,
+      "timeout": false,
+      "harness_wall_s": 7.407,
+      "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+      "stdout_bytes": 9703,
+      "gate_pre": {
+       "t": "19:57:25",
+       "mem_available_mib": 6677.2,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.56,
+       "disk_free_gib": 3.95
+      },
+      "gate_ok_pre": true,
+      "argv": [
+       ".tmp-vitest/bins-l6d/esp32sim-p4",
+       "--rom",
+       "/home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf",
+       "--board",
+       "waveshare-p4-lcd35",
+       "--flash-mb",
+       "16",
+       "--psram-mb",
+       "32",
+       "--no-dump",
+       "--bootloader",
+       "web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin",
+       "--ptable",
+       "web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin",
+       "--app",
+       "web/wasm/fw/public/p4-scintilla-lcd35.bin",
+       "--script",
+       "/home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt",
+       "--max-seconds",
+       "30"
+      ],
+      "user_s": 7.31,
+      "sys_s": 0.06,
+      "wall_s": 7.4,
+      "maxrss_mb": 116.6,
+      "insns": 21581153280,
+      "insns_cores": [
+       10800000000,
+       10781153280
+      ],
+      "emulated_s": 30.0,
+      "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.4s wall = 2922.9 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+      "flags_lines": [
+       "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+      ],
+      "emu_rate_wall": 4.0541,
+      "gate_post": {
+       "t": "19:57:33",
+       "mem_available_mib": 6675.9,
+       "psi_mem_full_avg10": 0.0,
+       "load1": 1.6,
+       "disk_free_gib": 3.95
+      },
+      "stderr_tail": "l=0xe8 colmod=0x5 inverted=true on=true bbox=Some((0, 0, 319, 479)); amplifier on; gpio events 945\n[emu] virtual quanta: runs, quanta, stopped at a device register, at waiti = [38543, 31097, 38518, 4]\n[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code\n\tCommand being timed: \".tmp-vitest/bins-l6d/esp32sim-p4 --rom /home/alice/.espressif/tools/esp-rom-elfs/20260528/esp32p4_rev300_rom.elf --board waveshare-p4-lcd35 --flash-mb 16 --psram-mb 32 --no-dump --bootloader web/wasm/fw/public/p4-scintilla-lcd35-bootloader.bin --ptable web/wasm/fw/public/p4-scintilla-lcd35-ptable.bin --app web/wasm/fw/public/p4-scintilla-lcd35.bin --script /home/alice/Documents/simulator/wt-esp32-region/.tmp-vitest/heavyperf-scripts/scintilla.txt --max-seconds 30\"\n\tUser time (seconds): 7.31\n\tSystem time (seconds): 0.06\n\tPercent of CPU this job got: 99%\n\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:07.40\n\tAverage shared text size (kbytes): 0\n\tAverage unshared data size (kbytes): 0\n\tAverage stack size (kbytes): 0\n\tAverage total size (kbytes): 0\n\tMaximum resident set size (kbytes): 119404\n\tAverage resident set size (kbytes): 0\n\tMajor (requiring I/O) page faults: 0\n\tMinor (reclaiming a frame) page faults: 32513\n\tVoluntary context switches: 1\n\tInvoluntary context switches: 93\n\tSwaps: 0\n\tFile system inputs: 0\n\tFile system outputs: 0\n\tSocket messages sent: 0\n\tSocket messages received: 0\n\tSignals delivered: 0\n\tPage size (bytes): 4096\n\tExit status: 0\n",
+      "arm": "single",
+      "repeat_index": 2
+     }
+    ],
+    "gate_ok": true,
+    "gate_samples": [
+     {
+      "t": "19:57:00",
+      "mem_available_mib": 6559.1,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.44,
+      "disk_free_gib": 3.95
+     },
+     {
+      "t": "19:57:10",
+      "mem_available_mib": 6676.6,
+      "psi_mem_full_avg10": 0.0,
+      "load1": 1.53,
+      "disk_free_gib": 3.95
+     }
+    ]
+   }
+  }
+ }
+}

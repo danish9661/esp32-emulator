@@ -105,6 +105,12 @@ pub fn rt_pace_decision(emulated: std::time::Duration, wall: std::time::Duration
     } else { RtPace::OnTime }
 }
 
+/// Whole quanta a batch may run without passing the next real-time pacing check (`1 << 16` cycles).
+/// Clamped to one so a due or overdue check still closes the batch and lets `after_round_rest` pace.
+fn rt_quanta_cap(last_check: u64, now: u64, quantum: u64) -> u64 {
+    last_check.saturating_add(1 << 16).saturating_sub(now).div_ceil(quantum).max(1)
+}
+
 pub struct Realtime {
     pub enabled: bool,
     /// Requested pacing rate in emulated seconds per wall second (1.0 = real time). The achieved
@@ -265,6 +271,9 @@ impl<S: Soc> Machine<S> {
 
     /// Which parts of the model print what they do (`--debug`, `ESP_EMU_DEBUG`).
     pub fn set_debug(&mut self, f: &crate::debug::DebugFlags) { self.rt.log = f.has("rt"); self.debug_rom = f.has("rom"); self.bus.set_debug(f); }
+    /// Anchor real-time pacing before firmware preparation; the first automatic origin is still
+    /// the first pace check if the caller does not set one.
+    pub fn set_realtime_origin(&mut self, at: std::time::Instant) { self.rt.wall_start = Some(at); }
     pub fn seconds(&self) -> f64 { self.bus.cycles() as f64 / S::CPU_HZ as f64 }
     pub fn insns(&self) -> u64 { self.cores.iter().map(|c| c.insn_count()).sum() }
     /// Scheduling steps consumed by `run`, including idle skips, retained across reboots.
@@ -909,9 +918,10 @@ impl<S: Soc> Machine<S> {
         let slow_path = self.probes.contains(Wants::NO_IDLE_SKIP);
         let can_defer = !APPROXIMATE && self.vq_max > 1 && self.bus.can_defer();
         // EX177: round batching needs the same deferral guard, several cores and a loop whose
-        // boundaries do nothing a bound cannot see. Real-time pacing and observers keep it off.
+        // boundaries do nothing a bound cannot see. Observers keep it off; real-time pacing
+        // bounds each batch at the next pacing check (`bb_quanta`/`vq_quanta`).
         let can_batch = !APPROXIMATE && self.bb_max > 1 && S::CORES > 1 && self.bus.can_defer()
-            && blocks && !slow_path && self.probes.0 == 0 && !self.rt.enabled;
+            && blocks && !slow_path && self.probes.0 == 0;
         if self.web.is_some() { self.ws.push_interval = (S::CPU_HZ / self.bus.board_ref().display_push_hz().max(1)).max(1); }
         let trace = self.has_observer("trace");
         let mut n = 0u64;
@@ -1115,10 +1125,10 @@ impl<S: Soc> Machine<S> {
     /// cycle or instruction limit may fall due before the last of them.
     fn vq_quanta(&self, insns_left: u64, on: &[bool], busy: usize) -> u64 {
         let Some(deadline) = self.bus.next_deadline() else { return 1 };
-        if self.rt.enabled { return 1; }
         let now = self.bus.cycles();
         let mut k = self.vq_max.min(deadline.div_ceil(self.quantum)).min(insns_left.div_ceil(self.quantum))
             .min(self.max_cycles.saturating_sub(now) / self.quantum);
+        if self.rt.enabled { k = k.min(rt_quanta_cap(self.rt.last_check, now, self.quantum)); }
         for (i, (core, &enabled)) in self.cores.iter().zip(on).enumerate() {
             if enabled && i != busy { if let Some(wake) = core.cycles_until_wake() { k = k.min(wake / self.quantum); } }
         }
@@ -1151,6 +1161,7 @@ impl<S: Soc> Machine<S> {
             .min(self.max_cycles.saturating_sub(now) / q)
             // the console is drained when the scheduling counter crosses a 64Ki boundary
             .min((0x1_0000 - (n & 0xffff)).div_ceil(q));
+        if self.rt.enabled { k = k.min(rt_quanta_cap(self.rt.last_check, now, q)); }
         if let Some((at, _)) = self.script.events.get(self.script.pos) { k = k.min(at.saturating_sub(now).div_ceil(q)); }
         if self.web.is_some() { k = k.min(self.ws.push_interval.saturating_sub(now.wrapping_sub(self.ws.last_push_cycles)).div_ceil(q)); }
         k.max(1)
@@ -1451,9 +1462,11 @@ impl<S: Soc> Machine<S> {
                 RtPace::Sleep(d) => { std::thread::sleep(d); self.rt.behind = 0.0; }
                 RtPace::Behind { lag, scaled, resync } => {
                     self.rt.behind = lag.as_secs_f64();
-                    // more than half a second behind (at the requested rate): resynchronise (skip
-                    // the lag) rather than flood the client while catching up
-                    if resync { self.rt.resyncs += 1; self.rt.wall_start = Some(std::time::Instant::now() - scaled); }
+                    // more than half a second behind (at the requested rate): an interactive browser
+                    // resynchronises (skips the lag) rather than flood the client while catching up.
+                    // A headless run keeps its origin so a faster-than-realtime engine can recover
+                    // startup/boot lag and still finish on its wall-clock target.
+                    if resync && self.web.is_some() { self.rt.resyncs += 1; self.rt.wall_start = Some(std::time::Instant::now() - scaled); }
                 }
                 RtPace::OnTime => self.rt.behind = 0.0,
             }
@@ -1640,7 +1653,7 @@ impl<S: Soc> Machine<S> {
 
 #[cfg(test)]
 mod rt_pace_tests {
-    use super::{rt_pace_decision, RtPace};
+    use super::{rt_pace_decision, rt_quanta_cap, RtPace};
     use std::time::Duration;
 
     fn ms(n: u64) -> Duration { Duration::from_millis(n) }
@@ -1676,6 +1689,15 @@ mod rt_pace_tests {
         // at 4x a 500 ms wall lag over the scaled instant is still short of resync
         assert_eq!(rt_pace_decision(ms(100), ms(525), 4.0), RtPace::Behind { lag: ms(500), scaled: ms(25), resync: false });
         assert_eq!(rt_pace_decision(ms(100), ms(526), 4.0), RtPace::Behind { lag: ms(501), scaled: ms(25), resync: true });
+    }
+
+    #[test]
+    fn realtime_batch_cap_meets_the_next_pacing_check() {
+        assert_eq!(rt_quanta_cap(0, 0, 64), 1024);
+        assert_eq!(rt_quanta_cap(0, 64, 64), 1023);
+        assert_eq!(rt_quanta_cap(0, 1 << 16, 64), 1);
+        assert_eq!(rt_quanta_cap(0, (1 << 17) + 7, 64), 1);
+        assert_eq!(rt_quanta_cap(100, 96, 64), 1025);
     }
 
     #[test]
