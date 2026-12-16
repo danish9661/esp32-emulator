@@ -107,6 +107,10 @@ impl esp_soc::SocBus for SocBus {
         self.refresh_tick_budget();
         Ok(())
     }
+    fn set_wifi_csi_replay(&mut self, records: Vec<esp_soc::wifi::csi::CsiRecord>, loop_: bool) -> Result<(), String> {
+        self.periph.wifi.link.set_csi_replay(records, loop_);
+        Ok(())
+    }
     fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
         self.flush_ticks();
         let log = self.debug.has("wifi-frames");

@@ -126,6 +126,10 @@ impl esp_soc::SocBus for SocBus {
         self.periph.wifi_mac.link.attach_new(cfg, nat, &self.debug);
         Ok(())
     }
+    fn set_wifi_csi_replay(&mut self, records: Vec<esp_soc::wifi::csi::CsiRecord>, loop_: bool) -> Result<(), String> {
+        self.periph.wifi_mac.link.set_csi_replay(records, loop_);
+        Ok(())
+    }
     fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
         let log = self.debug.has("wifi-frames");
         self.periph.wifi_mac.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))

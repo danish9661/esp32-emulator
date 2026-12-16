@@ -76,6 +76,15 @@ impl WifiMac {
         }
     }
     pub fn irq(&self) -> bool { self.events != 0 || self.pwr_events != 0 }
+    /// Whether the guest enabled CSI acquisition (`esp_wifi_set_csi(true)` /
+    /// `esp_wifi_set_csi_config` with its enable field): the closed library's
+    /// `hal_mac_set_csi` sets one bit of MAC +0x9c — bit 23 on the S3 (IDF v5.5.4
+    /// `lib/esp32s3/libpp.a` `hal_mac.o`), bit 11 on the C3 (`lib/esp32c3/libpp.a`) — and
+    /// `hal_mac_set_csi_filter` writes the same bit from the config's first field on chips
+    /// that have it. The chip's RX delivery reads it through here to know whether to place
+    /// a channel-estimate dump behind the frame; the guest library then finds the dump by
+    /// the length field in the RX control header (`wdev_csi_len_align`, word at +28).
+    pub fn csi_enabled(&self, bit: u32) -> bool { self.ram.read(0x9c) & bit != 0 }
     /// The next `WDEV_RND_REG` word: xorshift64, the S3 Wdev model's sequence.
     fn next_random(&mut self) -> u32 {
         let mut x = self.rnd_state;
@@ -257,5 +266,21 @@ mod tests {
         }
         assert!(progressed, "the redraw-until-different loop made no progress");
         assert_ne!(mac.read(0x35, 0x07c), first, "reads do not repeat the first word");
+    }
+
+    /// The CSI enable bit `hal_mac_set_csi` writes into MAC +0x9c: the S3's bit 23 and the
+    /// C3's bit 11 are different bits of the same register in this shared model, and neither
+    /// leaks into the other's read.
+    #[test]
+    fn csi_enable_bit_is_the_hal_mac_set_csi_bit() {
+        let mut mac = WifiMac::new(240_000_000);
+        assert!(!mac.csi_enabled(1 << 23) && !mac.csi_enabled(1 << 11));
+        mac.write(0x33, 0x9c, 1 << 23);
+        assert!(mac.csi_enabled(1 << 23), "the S3 bit set by hal_mac_set_csi(true)");
+        assert!(!mac.csi_enabled(1 << 11));
+        mac.write(0x33, 0x9c, (1 << 23) | (1 << 11));
+        assert!(mac.csi_enabled(1 << 23) && mac.csi_enabled(1 << 11));
+        mac.write(0x33, 0x9c, 0);
+        assert!(!mac.csi_enabled(1 << 23) && !mac.csi_enabled(1 << 11), "hal_mac_set_csi(false) clears it");
     }
 }

@@ -144,6 +144,10 @@ impl esp_soc::SocBus for SocBus {
     fn add_wifi_ap(&mut self, cfg: esp_soc::wifi::ApConfig) -> Result<(), String> {
         self.periph.wifi.link.add_ap(cfg, &self.debug)
     }
+    fn set_wifi_csi_replay(&mut self, records: Vec<esp_soc::wifi::csi::CsiRecord>, loop_: bool) -> Result<(), String> {
+        self.periph.wifi.link.set_csi_replay(records, loop_);
+        Ok(())
+    }
     fn attach_wifi_station(&mut self, cfg: esp_soc::wifi::sta::StaConfig) -> Result<(), String> {
         let log = self.debug.has("wifi-frames");
         self.periph.wifi.link.attach_station(esp_soc::wifi::sta::VirtualSta::new(cfg, log))

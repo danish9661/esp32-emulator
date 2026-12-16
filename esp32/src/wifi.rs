@@ -72,6 +72,11 @@ impl WifiMac {
         let (l, h) = (lo.to_le_bytes(), hi.to_le_bytes());
         [l[0], l[1], l[2], l[3], h[0], h[1]]
     }
+    /// Whether the guest enabled CSI acquisition: `hal_mac_set_csi` sets or clears bit 23
+    /// of the word at 0x3ff7309c (IDF v5.5.4 `lib/esp32/libpp.a` `hal_mac.o`). The RX
+    /// delivery in `wifi_rx_fill` reads it to place a channel-estimate dump behind the
+    /// frame for the guest library's `wdev_csi_rx_process`.
+    pub fn csi_enabled(&self) -> bool { self.read_reg(0x9c) & (1 << 23) != 0 }
     pub fn tx_done(&mut self, queue: u8) {
         self.txq_complete |= 1 << queue;
         self.events |= EVENT_TX;

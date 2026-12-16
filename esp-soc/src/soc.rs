@@ -152,6 +152,10 @@ pub trait SocBus: Bus {
     /// survive a guest reboot. A second call replaces them and restarts the link's queues, pacing
     /// and counts; the relay mode stays.
     fn attach_wifi(&mut self, _cfg: crate::wifi::ApConfig, _nat: Option<crate::nat::Nat>) -> Result<(), String> { Err("this chip has no WiFi".into()) }
+    /// Load a CSI recording (`--csi-replay`) for frames a guest that enabled CSI receives
+    /// (`StationLink::set_csi_replay`); `loop_` is `--csi-replay-loop`. Call after
+    /// `attach_wifi`: attaching an access point resets the link to the synthetic channel.
+    fn set_wifi_csi_replay(&mut self, _records: Vec<crate::wifi::csi::CsiRecord>, _loop_: bool) -> Result<(), String> { Err("this chip has no WiFi".into()) }
     /// The networks around the access point `attach_wifi` put up (the CLI's `--wifi-nearby`),
     /// replacing the ones there were (`StationLink::set_beacons`); the ones left out come back with
     /// the reason. An error without the access point.
