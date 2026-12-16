@@ -99,7 +99,9 @@ multiplier landed 2026-12-16: fast chips steady-state 1.999–2.009× =
 ≥99.95% of request, identity at 1.0 preserved; S31/P4 hello achieved@2×
 = 2.00× on final tree (rtspeed ABBA: P4 hello uncapped 26.6×, S31 hello
 12.7×); heavy post-fix achieved@2×: P4 scintilla 1.55×, S31 mosaico
-0.69× still throughput-bound (x86_64 JIT-backend lever, phase-2 lane);
+0.69× still throughput-bound (x86_64 JIT backend + inline plain-mem
+path landed 2026-12-16, net +3.4% mosaico / −3.5% wifi — region-entry
+overhead is the next lever, `perf-s31-inline` evidence);
 browser measured post-cap-fix: classic 1.33–1.39×, S31 0.44×, P4 0.39×
 — wasm-throughput-bound, FE pump activation was already wired; the
 S31 block-JIT gate (`!privileged`) was the engine-side break, fixed to
