@@ -1843,7 +1843,7 @@ impl Bus for SocBus {
     fn block_break(&self) -> bool {
         self.irq_dirty
     }
-    const HAS_INLINE_MEM: bool = true;
+    fn has_inline_mem() -> bool where Self: Sized { true }
     fn inline_mem(&mut self) -> emu_core::bus::InlineMem {
         let mut m = self.inner.inline_snapshot();
         // A plain store must run `memory_written` when a device access since the last

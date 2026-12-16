@@ -230,8 +230,10 @@ pub trait Bus {
     /// snapshot valid (default: no, the next inline access falls back to a helper).
     fn inline_access_ok(&self, _addr: u32, _write: bool) -> bool { false }
     /// Whether this bus type ever publishes `inline_mem` ranges; compiled code for other
-    /// buses omits the inline checks entirely. Must agree with `inline_mem`.
-    const HAS_INLINE_MEM: bool = false;
+    /// buses omits the inline checks entirely. Must agree with `inline_mem`. A method with
+    /// `Self: Sized` rather than an associated const keeps `dyn SocBus` dyn-compatible
+    /// (the browser dispatch is a trait object and never compiles JIT regions itself).
+    fn has_inline_mem() -> bool where Self: Sized { false }
     /// Copy guest memory at `addr` into `out` in one piece when the whole range is plain
     /// memory with no device behind it. `false` changes nothing and means the caller must use
     /// the per-access reads, which also report where a fault is. A fast path for vector loads.
@@ -268,7 +270,7 @@ impl FlatRam {
 }
 
 impl Bus for FlatRam {
-    const HAS_INLINE_MEM: bool = true;
+    fn has_inline_mem() -> bool where Self: Sized { true }
     fn inline_mem(&mut self) -> InlineMem {
         let mut m = InlineMem::EMPTY;
         m.ranges[0] = InlineRange { lo: self.base, span_r: self.mem.len() as u32, span_w: self.mem.len() as u32, ver_per_page: 0,

@@ -57,7 +57,7 @@ impl TestBus {
 }
 
 impl Bus for TestBus {
-    const HAS_INLINE_MEM: bool = true;
+    fn has_inline_mem() -> bool where Self: Sized { true }
     fn inline_mem(&mut self) -> emu_core::bus::InlineMem {
         use emu_core::bus::{InlineMem, InlineRange};
         let mut m = InlineMem::EMPTY;

@@ -763,7 +763,7 @@ mod x86_64 {
         /// order). Entries are byte offsets on this backend.
         pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
-            let (bytes, entries) = emit(r, &tables, B::HAS_INLINE_MEM);
+            let (bytes, entries) = emit(r, &tables, B::has_inline_mem());
             let off = self.write(&bytes).ok_or(NoCode::Full)?;
             self.tables.extend(tables);
             Ok(entries.into_iter().map(|e| off + e as u32).collect())
