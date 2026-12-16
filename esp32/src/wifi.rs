@@ -694,6 +694,39 @@ mod tests {
         assert!(dma_range(u32::MAX, 4).is_none());
     }
 
+    /// With CSI enabled the way `hal_mac_set_csi(true)` does it (0x3ff7309c bit 23), the
+    /// dump sits between the 24 fixed control words and the sig_len word: the length in
+    /// word 5 bits 17:8 (`wdev_csi_len_align`), the synthetic pairs, then the sig_len word
+    /// with the length duplicated in bits 23:12 — the form the classic library's
+    /// `wdev_csi_hw_bug_check` accepts instead of discarding the frame as an "unknown
+    /// csi bug" — and the frame after it.
+    #[test]
+    fn a_frame_with_csi_on_carries_the_dump_and_the_duplicated_sig_len() {
+        let mut b = SocBus::new(0, [2, 0, 0, 0, 0, 1]);
+        b.periph.wifi.link.attach(Some(VirtualAp::new(wifi::ApConfig::parse("").unwrap(), false)), Some(esp_soc::net::VirtualNet::new(false)));
+        let (desc, buf) = (0x3ffb_0000, 0x3ffb_1000);
+        b.dma_write_word(desc, (1 << 31) | 1600);
+        b.dma_write_word(desc + 4, buf);
+        b.dma_write_word(desc + 8, desc + 12);
+        b.periph.wifi.write(0x088, desc);
+        assert!(!b.periph.wifi.csi_enabled());
+        let mac9c = b.periph.wifi.read(0x9c);
+        b.periph.wifi.write(0x9c, mac9c | (1 << 23));
+        assert!(b.periph.wifi.csi_enabled(), "hal_mac_set_csi(true)'s bit");
+        let mut frame = [0u8; 24];
+        frame[0] = 0x80;
+        frame[4..10].fill(0xff);
+        b.wifi_rx_deliver(&frame, 1234, false);
+        assert_eq!(b.dma_read_word(buf + 20), Some(128 << 8), "word 5 bits 17:8: the dump length");
+        assert_eq!(b.dma_read_word(buf + 24), Some(0x0020_0020), "the synthetic (0, 32) pairs");
+        assert_eq!(b.dma_read_word(buf + 24 + 128), Some(28 | (28 << 12)), "sig_len duplicated for wdev_csi_hw_bug_check");
+        assert_eq!(b.dma_read_word(buf + 28 + 128), Some(0x80), "the frame follows the length word");
+        assert_eq!(b.dma_read_word(desc).unwrap() >> 12 & 0xfff, 28 + 128 + 24, "descriptor length covers header, dump, frame and FCS");
+        let mac9c = b.periph.wifi.read(0x9c);
+        b.periph.wifi.write(0x9c, mac9c & !(1 << 23));
+        assert!(!b.periph.wifi.csi_enabled(), "hal_mac_set_csi(false) clears it");
+    }
+
     #[test]
     fn rx_ctrl_marks_a_frame_for_the_guests_access_point_with_bit_29_and_any_other_with_bit_28() {
         // the softAP's slots as ESP-IDF v5.3.6 writes them: station 24:6f:28:00:11:22 in slot 0,

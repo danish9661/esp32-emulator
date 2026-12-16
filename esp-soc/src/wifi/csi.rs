@@ -96,7 +96,7 @@ pub fn parse_replay(text: &str) -> Result<Vec<CsiRecord>, String> {
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 { return None; }
+    if !hex.len().is_multiple_of(2) { return None; }
     let nibble = |c: u8| -> Option<u8> {
         match c {
             b'0'..=b'9' => Some(c - b'0'),
@@ -105,9 +105,9 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    let bytes = hex.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) { out.push((nibble(pair[0])? << 4) | nibble(pair[1])?); }
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs { out.push((nibble(pair[0])? << 4) | nibble(pair[1])?); }
     Some(out)
 }
 
@@ -152,7 +152,7 @@ mod tests {
     fn synthetic_is_the_flat_ht20_channel() {
         let buf = synthetic_buf();
         assert_eq!(buf.len(), 128);
-        assert!(buf.chunks_exact(2).all(|p| p == [0, 32]), "every (imaginary, real) pair is (0, 32)");
+        assert!(buf.as_chunks::<2>().0.iter().all(|p| p == &[0, 32]), "every (imaginary, real) pair is (0, 32)");
         let mut src = CsiSource::Synthetic;
         let a = src.take(1023).unwrap();
         let b = src.take(1023).unwrap();
