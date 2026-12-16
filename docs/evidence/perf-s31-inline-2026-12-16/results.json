@@ -1,0 +1,1693 @@
+{
+ "baseline_matrix_md81ff3ff3": [
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 28.5714,
+   "user_s": 0.35,
+   "wall_s": 0.35,
+   "maxrss_mb": 14.7,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:08",
+    "mem_available_mib": 3249.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.61
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 10272.5 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 1781 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 27.7778,
+   "user_s": 0.35,
+   "wall_s": 0.36,
+   "maxrss_mb": 14.2,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:08",
+    "mem_available_mib": 3243.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.61
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 10126.8 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 1781 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 28.5714,
+   "user_s": 0.34,
+   "wall_s": 0.35,
+   "maxrss_mb": 14.3,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:08",
+    "mem_available_mib": 3239.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.61
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 10275.1 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 1781 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "realtime",
+   "emu_rate_wall": 1.0,
+   "user_s": 0.51,
+   "wall_s": 10.0,
+   "maxrss_mb": 14.0,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:09",
+    "mem_available_mib": 3236.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.61
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 10.0s wall = 360.0 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7697 built (1 cache flushes) core0, 0 (0) core1; jit: 571 compiled, 1775 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "realtime",
+   "emu_rate_wall": 1.0,
+   "user_s": 0.5,
+   "wall_s": 10.0,
+   "maxrss_mb": 14.3,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:19",
+    "mem_available_mib": 3287.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.44
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 10.0s wall = 360.0 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7697 built (1 cache flushes) core0, 0 (0) core1; jit: 571 compiled, 1775 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "speed2",
+   "emu_rate_wall": 2.0,
+   "user_s": 0.47,
+   "wall_s": 5.0,
+   "maxrss_mb": 14.7,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:29",
+    "mem_available_mib": 3541.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.14
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 5.0s wall = 720.0 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7697 built (1 cache flushes) core0, 0 (0) core1; jit: 571 compiled, 1775 KB code"
+   ]
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "speed2",
+   "emu_rate_wall": 2.0,
+   "user_s": 0.52,
+   "wall_s": 5.0,
+   "maxrss_mb": 14.4,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:09:34",
+    "mem_available_mib": 4128.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.05
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 5.0s wall = 719.9 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7697 built (1 cache flushes) core0, 0 (0) core1; jit: 571 compiled, 1775 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.7129,
+   "user_s": 7.98,
+   "wall_s": 8.08,
+   "maxrss_mb": 116.0,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:59",
+    "mem_available_mib": 3338.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.89
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 8.1s wall = 2677.1 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.736,
+   "user_s": 7.93,
+   "wall_s": 8.03,
+   "maxrss_mb": 115.6,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:10:07",
+    "mem_available_mib": 2818.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.98
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 8.0s wall = 2694.8 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.871,
+   "user_s": 7.63,
+   "wall_s": 7.75,
+   "maxrss_mb": 115.9,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:10:15",
+    "mem_available_mib": 3033.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.14
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.7s wall = 2793.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "realtime",
+   "emu_rate_wall": 0.9993,
+   "user_s": 9.28,
+   "wall_s": 30.02,
+   "maxrss_mb": 115.8,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:10:22",
+    "mem_available_mib": 3276.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.41
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "realtime",
+   "emu_rate_wall": 0.9993,
+   "user_s": 9.51,
+   "wall_s": 30.02,
+   "maxrss_mb": 115.3,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:10:52",
+    "mem_available_mib": 3381.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.71
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 30.0s wall = 719.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "speed2",
+   "emu_rate_wall": 1.933,
+   "user_s": 8.31,
+   "wall_s": 15.52,
+   "maxrss_mb": 115.7,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:11:23",
+    "mem_available_mib": 3199.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.21
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 15.5s wall = 1392.2 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+   ]
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "speed2",
+   "emu_rate_wall": 1.933,
+   "user_s": 8.12,
+   "wall_s": 15.52,
+   "maxrss_mb": 115.3,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:11:38",
+    "mem_available_mib": 3268.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.31
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 15.5s wall = 1392.2 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 120028 built (1 cache flushes) core0, 11302 (1) core1; jit: 12353 compiled, 42767 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 16.3934,
+   "user_s": 0.58,
+   "wall_s": 0.61,
+   "maxrss_mb": 60.7,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:57",
+    "mem_available_mib": 3330.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.0
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10999.2 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 3406 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 16.3934,
+   "user_s": 0.58,
+   "wall_s": 0.61,
+   "maxrss_mb": 60.7,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:58",
+    "mem_available_mib": 3287.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.0
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10991.0 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 3406 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 16.129,
+   "user_s": 0.59,
+   "wall_s": 0.62,
+   "maxrss_mb": 60.8,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:58",
+    "mem_available_mib": 3280.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.0
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10866.7 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 3406 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "realtime",
+   "emu_rate_wall": 0.997,
+   "user_s": 0.79,
+   "wall_s": 10.03,
+   "maxrss_mb": 60.4,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:59",
+    "mem_available_mib": 3322.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.0
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 10.0s wall = 639.7 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10141 built (1 cache flushes) core0, 1459 (1) core1; jit: 911 compiled, 3352 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "realtime",
+   "emu_rate_wall": 0.997,
+   "user_s": 0.77,
+   "wall_s": 10.03,
+   "maxrss_mb": 60.5,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:09",
+    "mem_available_mib": 3449.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.29
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 10.0s wall = 639.7 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10141 built (1 cache flushes) core0, 1459 (1) core1; jit: 911 compiled, 3352 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "speed2",
+   "emu_rate_wall": 1.9881,
+   "user_s": 0.7,
+   "wall_s": 5.03,
+   "maxrss_mb": 60.6,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:19",
+    "mem_available_mib": 3477.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.02
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 5.0s wall = 1279.5 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10141 built (1 cache flushes) core0, 1459 (1) core1; jit: 911 compiled, 3352 KB code"
+   ]
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "speed2",
+   "emu_rate_wall": 1.9881,
+   "user_s": 0.78,
+   "wall_s": 5.03,
+   "maxrss_mb": 60.3,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:24",
+    "mem_available_mib": 3443.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.93
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 5.0s wall = 1278.8 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10141 built (1 cache flushes) core0, 1459 (1) core1; jit: 911 compiled, 3352 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0834,
+   "user_s": 9.14,
+   "wall_s": 9.23,
+   "maxrss_mb": 122.4,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:06:31",
+    "mem_available_mib": 3619.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.63
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.2s wall = 695.2 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0881,
+   "user_s": 9.13,
+   "wall_s": 9.19,
+   "maxrss_mb": 122.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:06:40",
+    "mem_available_mib": 3565.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.58
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.2s wall = 697.5 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0753,
+   "user_s": 9.22,
+   "wall_s": 9.3,
+   "maxrss_mb": 122.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:06:49",
+    "mem_available_mib": 3379.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.42
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.3s wall = 689.7 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "realtime",
+   "emu_rate_wall": 0.7899,
+   "user_s": 11.45,
+   "wall_s": 12.66,
+   "maxrss_mb": 132.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:06:59",
+    "mem_available_mib": 3374.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.43
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 12.6s wall = 506.0 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 355231 built (1 cache flushes) core0, 107772 (1) core1; jit: 20899 compiled, 37855 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "realtime",
+   "emu_rate_wall": 0.7831,
+   "user_s": 11.57,
+   "wall_s": 12.77,
+   "maxrss_mb": 132.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:11",
+    "mem_available_mib": 3266.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.34
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 12.7s wall = 501.4 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 355231 built (1 cache flushes) core0, 107772 (1) core1; jit: 20899 compiled, 37855 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "speed2",
+   "emu_rate_wall": 0.8696,
+   "user_s": 11.29,
+   "wall_s": 11.5,
+   "maxrss_mb": 132.1,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:24",
+    "mem_available_mib": 3625.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.35
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 11.5s wall = 556.9 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 355231 built (1 cache flushes) core0, 107772 (1) core1; jit: 20899 compiled, 37855 KB code"
+   ]
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "speed2",
+   "emu_rate_wall": 0.8643,
+   "user_s": 11.36,
+   "wall_s": 11.57,
+   "maxrss_mb": 132.0,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:07:36",
+    "mem_available_mib": 3465.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.22
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 11.5s wall = 553.6 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 355231 built (1 cache flushes) core0, 107772 (1) core1; jit: 20899 compiled, 37855 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.5789,
+   "user_s": 1.48,
+   "wall_s": 1.52,
+   "maxrss_mb": 90.8,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:29",
+    "mem_available_mib": 3450.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.78
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4329.7 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.6225,
+   "user_s": 1.46,
+   "wall_s": 1.51,
+   "maxrss_mb": 91.1,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:31",
+    "mem_available_mib": 3340.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.78
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4357.9 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.5789,
+   "user_s": 1.48,
+   "wall_s": 1.52,
+   "maxrss_mb": 90.6,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:32",
+    "mem_available_mib": 3369.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.04
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4316.5 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "realtime",
+   "emu_rate_wall": 0.995,
+   "user_s": 1.93,
+   "wall_s": 10.05,
+   "maxrss_mb": 90.3,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:34",
+    "mem_available_mib": 3355.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.04
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 10.0s wall = 638.7 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 70844 built (1 cache flushes) core0, 12424 (1) core1; jit: 4108 compiled, 17237 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "realtime",
+   "emu_rate_wall": 0.947,
+   "user_s": 2.04,
+   "wall_s": 10.56,
+   "maxrss_mb": 90.2,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:44",
+    "mem_available_mib": 3115.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.75
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 10.5s wall = 608.3 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 70844 built (1 cache flushes) core0, 12424 (1) core1; jit: 4108 compiled, 17237 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "speed2",
+   "emu_rate_wall": 1.9802,
+   "user_s": 1.64,
+   "wall_s": 5.05,
+   "maxrss_mb": 90.6,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:08:54",
+    "mem_available_mib": 3396.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.08
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 5.0s wall = 1276.1 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 70844 built (1 cache flushes) core0, 12424 (1) core1; jit: 4108 compiled, 17237 KB code"
+   ]
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "speed2",
+   "emu_rate_wall": 1.9802,
+   "user_s": 1.62,
+   "wall_s": 5.05,
+   "maxrss_mb": 91.0,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:09:00",
+    "mem_available_mib": 3228.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.99
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 5.0s wall = 1275.8 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 70844 built (1 cache flushes) core0, 12424 (1) core1; jit: 4108 compiled, 17237 KB code"
+   ]
+  }
+ ],
+ "abba": [
+  {
+   "file": "abba-mosaico-b1.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "file": "abba-mosaico-b2.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "file": "abba-mosaico-b3.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "file": "abba-mosaico-f1.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "file": "abba-mosaico-f2.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "file": "abba-mosaico-f3.json",
+   "provenance": "STALE pre-cache-fix fixed binary (5x slow, psram_inline_run rescan bug) - not used"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0684,
+   "user_s": 9.26,
+   "wall_s": 9.36,
+   "maxrss_mb": 123.7,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:49:01",
+    "mem_available_mib": 5439.8,
+    "psi_mem_full_avg10": 0.09,
+    "load1": 5.48
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.3s wall = 685.5 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba2-mosaico-b1.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0823,
+   "user_s": 9.15,
+   "wall_s": 9.24,
+   "maxrss_mb": 123.5,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:49:19",
+    "mem_available_mib": 5010.1,
+    "psi_mem_full_avg10": 0.01,
+    "load1": 5.18
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.2s wall = 694.4 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba2-mosaico-b2.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0373,
+   "user_s": 9.53,
+   "wall_s": 9.64,
+   "maxrss_mb": 123.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": false,
+   "gate_pre": {
+    "t": "13:49:39",
+    "mem_available_mib": 3931.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.46
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.6s wall = 665.0 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba2-mosaico-b3.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0953,
+   "user_s": 9.02,
+   "wall_s": 9.13,
+   "maxrss_mb": 136.5,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:49:10",
+    "mem_available_mib": 5270.6,
+    "psi_mem_full_avg10": 0.03,
+    "load1": 5.1
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.1s wall = 702.5 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba2-mosaico-f1.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.004,
+   "user_s": 9.82,
+   "wall_s": 9.96,
+   "maxrss_mb": 136.8,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:49:29",
+    "mem_available_mib": 5036.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.99
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.9s wall = 643.3 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba2-mosaico-f2.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.1148,
+   "user_s": 8.87,
+   "wall_s": 8.97,
+   "maxrss_mb": 136.5,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "13:49:48",
+    "mem_available_mib": 4354.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 5.62
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 8.9s wall = 715.0 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba2-mosaico-f3.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0582,
+   "user_s": 9.35,
+   "wall_s": 9.45,
+   "maxrss_mb": 123.2,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:07",
+    "mem_available_mib": 6774.8,
+    "psi_mem_full_avg10": 0.02,
+    "load1": 3.25
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.4s wall = 678.6 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba3-mosaico-b1.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0787,
+   "user_s": 9.18,
+   "wall_s": 9.27,
+   "maxrss_mb": 123.9,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:26",
+    "mem_available_mib": 5954.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 2.98
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.2s wall = 692.0 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba3-mosaico-b2.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0417,
+   "user_s": 9.48,
+   "wall_s": 9.6,
+   "maxrss_mb": 123.3,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:45",
+    "mem_available_mib": 5737.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.54
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.6s wall = 667.6 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 190922 built (1 cache flushes) core0, 77553 (1) core1; jit: 15007 compiled, 42424 KB code"
+   ],
+   "file": "abba3-mosaico-b3.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.1074,
+   "user_s": 8.95,
+   "wall_s": 9.03,
+   "maxrss_mb": 137.0,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:17",
+    "mem_available_mib": 6575.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 2.98
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.0s wall = 709.5 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba3-mosaico-f1.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0582,
+   "user_s": 9.34,
+   "wall_s": 9.45,
+   "maxrss_mb": 136.7,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:35",
+    "mem_available_mib": 5960.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.2
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.4s wall = 679.1 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba3-mosaico-f2.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.0905,
+   "user_s": 9.06,
+   "wall_s": 9.17,
+   "maxrss_mb": 136.7,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:25:55",
+    "mem_available_mib": 6113.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.62
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.1s wall = 699.1 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 191484 built (1 cache flushes) core0, 77559 (1) core1; jit: 18968 compiled, 44305 KB code"
+   ],
+   "file": "abba3-mosaico-f3.json"
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 27.7778,
+   "user_s": 0.36,
+   "wall_s": 0.36,
+   "maxrss_mb": 14.3,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:27",
+    "mem_available_mib": 6483.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.13
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 9950.6 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 1781 KB code"
+   ],
+   "file": "abba3-p4-hello-b1.json"
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 28.5714,
+   "user_s": 0.35,
+   "wall_s": 0.35,
+   "maxrss_mb": 14.8,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:28",
+    "mem_available_mib": 6492.0,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.13
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.3s wall = 10286.4 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 1781 KB code"
+   ],
+   "file": "abba3-p4-hello-b2.json"
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 27.7778,
+   "user_s": 0.36,
+   "wall_s": 0.36,
+   "maxrss_mb": 16.0,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:27",
+    "mem_available_mib": 6509.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.13
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 10071.2 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 3097 KB code"
+   ],
+   "file": "abba3-p4-hello-f1.json"
+  },
+  {
+   "workload": "p4-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 27.027,
+   "user_s": 0.36,
+   "wall_s": 0.37,
+   "maxrss_mb": 15.7,
+   "insns": 3600000000,
+   "stdout_sha256": "db6c8bcfa9ae5e7fdaeaddab3b1bb91a0f0e01f859fb66cefb73eeee07549fa3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:28",
+    "mem_available_mib": 6476.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.13
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3600000000 + core1 0 insns in 0.4s wall = 9862.9 Minsn/s; emulated 10.000s (3600000000 cycles); 0 exceptions, 1011 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 7547 built (1 cache flushes) core0, 0 (0) core1; jit: 573 compiled, 3097 KB code"
+   ],
+   "file": "abba3-p4-hello-f2.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.8462,
+   "user_s": 7.69,
+   "wall_s": 7.8,
+   "maxrss_mb": 115.4,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:29",
+    "mem_available_mib": 6481.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.13
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.8s wall = 2772.2 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba3-p4-scintilla-b1.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.881,
+   "user_s": 7.64,
+   "wall_s": 7.73,
+   "maxrss_mb": 116.1,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:45",
+    "mem_available_mib": 6356.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.88
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.7s wall = 2799.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba3-p4-scintilla-b2.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.7037,
+   "user_s": 8.0,
+   "wall_s": 8.1,
+   "maxrss_mb": 124.6,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:37",
+    "mem_available_mib": 6359.4,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.04
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 8.1s wall = 2669.0 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 125241 built (1 cache flushes) core0, 11328 (1) core1; jit: 19276 compiled, 52588 KB code"
+   ],
+   "file": "abba3-p4-scintilla-f1.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.6585,
+   "user_s": 8.11,
+   "wall_s": 8.2,
+   "maxrss_mb": 124.2,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:52",
+    "mem_available_mib": 6400.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.04
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 8.2s wall = 2638.5 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 125241 built (1 cache flushes) core0, 11328 (1) core1; jit: 19276 compiled, 52588 KB code"
+   ],
+   "file": "abba3-p4-scintilla-f2.json"
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 15.625,
+   "user_s": 0.61,
+   "wall_s": 0.64,
+   "maxrss_mb": 61.8,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:17",
+    "mem_available_mib": 6436.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.7
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10511.3 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10070 built (1 cache flushes) core0, 1468 (1) core1; jit: 916 compiled, 3383 KB code"
+   ],
+   "file": "abba3-s31-hello-b1.json"
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 15.873,
+   "user_s": 0.6,
+   "wall_s": 0.63,
+   "maxrss_mb": 62.0,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:19",
+    "mem_available_mib": 6364.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.7
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10581.7 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 3406 KB code"
+   ],
+   "file": "abba3-s31-hello-b2.json"
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 16.129,
+   "user_s": 0.59,
+   "wall_s": 0.62,
+   "maxrss_mb": 64.6,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:18",
+    "mem_available_mib": 6417.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.7
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10846.7 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 5851 KB code"
+   ],
+   "file": "abba3-s31-hello-f1.json"
+  },
+  {
+   "workload": "s31-hello",
+   "mode": "uncapped",
+   "emu_rate_wall": 15.873,
+   "user_s": 0.61,
+   "wall_s": 0.63,
+   "maxrss_mb": 64.2,
+   "insns": 6398072256,
+   "stdout_sha256": "dd20f888ec4e62be184e5334c98572baed35dcb6ccb315e658e177ee94d4c417",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:20",
+    "mem_available_mib": 6414.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.7
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3198072256 insns in 0.6s wall = 10611.2 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2012 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 10065 built (1 cache flushes) core0, 1469 (1) core1; jit: 917 compiled, 5851 KB code"
+   ],
+   "file": "abba3-s31-hello-f2.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.4103,
+   "user_s": 1.52,
+   "wall_s": 1.56,
+   "maxrss_mb": 91.9,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:20",
+    "mem_available_mib": 6446.1,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.7
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4211.0 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ],
+   "file": "abba3-s31-wifi-b1.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.5789,
+   "user_s": 1.49,
+   "wall_s": 1.52,
+   "maxrss_mb": 91.9,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:24",
+    "mem_available_mib": 6474.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.88
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4327.9 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ],
+   "file": "abba3-s31-wifi-b2.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.5359,
+   "user_s": 1.5,
+   "wall_s": 1.53,
+   "maxrss_mb": 91.8,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:09",
+    "mem_available_mib": 6299.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.03
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4277.3 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ],
+   "file": "abba3-s31-wifi-b3.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.3694,
+   "user_s": 1.52,
+   "wall_s": 1.57,
+   "maxrss_mb": 91.8,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:13",
+    "mem_available_mib": 6307.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.26
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.5s wall = 4183.9 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 17216 KB code"
+   ],
+   "file": "abba3-s31-wifi-b4.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.25,
+   "user_s": 1.55,
+   "wall_s": 1.6,
+   "maxrss_mb": 105.9,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:22",
+    "mem_available_mib": 6478.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.88
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.6s wall = 4109.0 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 31481 KB code"
+   ],
+   "file": "abba3-s31-wifi-f1.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.25,
+   "user_s": 1.56,
+   "wall_s": 1.6,
+   "maxrss_mb": 106.1,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:26:25",
+    "mem_available_mib": 6492.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.88
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.6s wall = 4098.8 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 31481 KB code"
+   ],
+   "file": "abba3-s31-wifi-f2.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.135,
+   "user_s": 1.58,
+   "wall_s": 1.63,
+   "maxrss_mb": 105.7,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:11",
+    "mem_available_mib": 6356.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.03
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.6s wall = 4041.6 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 31481 KB code"
+   ],
+   "file": "abba3-s31-wifi-f3.json"
+  },
+  {
+   "workload": "s31-wifi",
+   "mode": "uncapped",
+   "emu_rate_wall": 6.1728,
+   "user_s": 1.56,
+   "wall_s": 1.62,
+   "maxrss_mb": 105.6,
+   "insns": 6394028608,
+   "stdout_sha256": "7022bc0c9def8a34f7f4c5e7958c1b694488dabfe05c36fb965a0d00b1f22282",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:14",
+    "mem_available_mib": 6316.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.26
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3194028608 insns in 1.6s wall = 4066.8 Minsn/s; emulated 10.000s (3200000000 cycles); 1 exceptions, 2968 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 64833 built (1 cache flushes) core0, 12311 (1) core1; jit: 4090 compiled, 31481 KB code"
+   ],
+   "file": "abba3-s31-wifi-f4.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "uncapped",
+   "emu_rate_wall": 1.1099,
+   "user_s": 8.91,
+   "wall_s": 9.01,
+   "maxrss_mb": 136.9,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:30:10",
+    "mem_available_mib": 6364.8,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.14
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 9.0s wall = 711.8 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46566 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 196662 built (1 cache flushes) core0, 77555 (1) core1; jit: 19129 compiled, 44906 KB code"
+   ],
+   "file": "abba4-mosaico-f1.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 4.0161,
+   "user_s": 7.4,
+   "wall_s": 7.47,
+   "maxrss_mb": 116.2,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:29:39",
+    "mem_available_mib": 6251.7,
+    "psi_mem_full_avg10": 0.09,
+    "load1": 3.38
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.5s wall = 2894.4 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba4-p4-scintilla-b1.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.7641,
+   "user_s": 7.81,
+   "wall_s": 7.97,
+   "maxrss_mb": 115.9,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:29:54",
+    "mem_available_mib": 6295.1,
+    "psi_mem_full_avg10": 0.01,
+    "load1": 3.38
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.9s wall = 2715.8 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba4-p4-scintilla-b2.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.8217,
+   "user_s": 7.73,
+   "wall_s": 7.85,
+   "maxrss_mb": 117.7,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:29:47",
+    "mem_available_mib": 6288.3,
+    "psi_mem_full_avg10": 0.04,
+    "load1": 3.26
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.8s wall = 2756.3 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba4-p4-scintilla-f1.json"
+  },
+  {
+   "workload": "p4-scintilla",
+   "mode": "uncapped",
+   "emu_rate_wall": 3.8911,
+   "user_s": 7.63,
+   "wall_s": 7.71,
+   "maxrss_mb": 117.8,
+   "insns": 21581153280,
+   "stdout_sha256": "1f817a6f1a154b1235f798d0aafd2a11fe9e64eba30a248f9d623c392d20d7bd",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:30:03",
+    "mem_available_mib": 6288.5,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.24
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 10800000000 + core1 10781153280 insns in 7.7s wall = 2806.3 Minsn/s; emulated 30.000s (10800000000 cycles); 27 exceptions, 147253 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 119927 built (1 cache flushes) core0, 11328 (1) core1; jit: 12490 compiled, 43711 KB code"
+   ],
+   "file": "abba4-p4-scintilla-f2.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "realtime",
+   "emu_rate_wall": 0.7143,
+   "user_s": 12.48,
+   "wall_s": 14.0,
+   "maxrss_mb": 139.8,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:16",
+    "mem_available_mib": 6265.9,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.26
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 14.0s wall = 457.3 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 361329 built (1 cache flushes) core0, 109079 (1) core1; jit: 30109 compiled, 41595 KB code"
+   ],
+   "file": "fixed-s31-mosaico-modes.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "realtime",
+   "emu_rate_wall": 0.753,
+   "user_s": 12.22,
+   "wall_s": 13.28,
+   "maxrss_mb": 139.4,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:30",
+    "mem_available_mib": 6668.2,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 4.19
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 13.2s wall = 482.4 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 361329 built (1 cache flushes) core0, 109079 (1) core1; jit: 30109 compiled, 41595 KB code"
+   ],
+   "file": "fixed-s31-mosaico-modes.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "speed2",
+   "emu_rate_wall": 0.7943,
+   "user_s": 11.89,
+   "wall_s": 12.59,
+   "maxrss_mb": 140.1,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:43",
+    "mem_available_mib": 6077.6,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.92
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 12.6s wall = 508.8 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 361329 built (1 cache flushes) core0, 109079 (1) core1; jit: 30109 compiled, 41595 KB code"
+   ],
+   "file": "fixed-s31-mosaico-modes.json"
+  },
+  {
+   "workload": "s31-mosaico",
+   "mode": "speed2",
+   "emu_rate_wall": 0.7924,
+   "user_s": 11.91,
+   "wall_s": 12.62,
+   "maxrss_mb": 139.9,
+   "insns": 6385595456,
+   "stdout_sha256": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3",
+   "gate_ok_pre": true,
+   "gate_pre": {
+    "t": "17:27:56",
+    "mem_available_mib": 6213.3,
+    "psi_mem_full_avg10": 0.0,
+    "load1": 3.77
+   },
+   "stop_line": "[emu] stop: Halted \u2014 core0 3200000000 + core1 3185595456 insns in 12.6s wall = 507.6 Minsn/s; emulated 10.000s (3200000000 cycles); 281 exceptions, 46570 interrupts",
+   "jit_lines": [
+    "[emu] blocks: 361329 built (1 cache flushes) core0, 109079 (1) core1; jit: 30109 compiled, 41595 KB code"
+   ],
+   "file": "fixed-s31-mosaico-modes.json"
+  }
+ ],
+ "census_scratch": {
+  "note": "scratch counters, reverted before commit; mosaico 10s, census binary",
+  "region_entries": 60668297,
+  "exits": {
+   "END": 58207577,
+   "TRAP": 0,
+   "STOP": 1066800,
+   "LEAVE": 0,
+   "DEFER": 1393920
+  },
+  "inline_load_hits": 89675038,
+  "inline_store_hits": 60011885,
+  "slow_loads": 24104874,
+  "slow_stores": 29692338,
+  "insns": 6385595456,
+  "sha": "1af7151ec3940d7ff5108d41f06e27b84e18e083e4704f310a59cacc8beadea3"
+ },
+ "loaded_fixed_mosaico": {
+  "note": "taskset 0,1 + 12 nice workers cores2-13, pre MemAvail 7301MiB load1 4.97, workers killed+verified",
+  "emu_s": 10,
+  "wall_s": 10.34,
+  "user_s": 10.22,
+  "rate": 0.967,
+  "insns": 6385595456,
+  "sha_prefix": "1af7151ec394"
+ }
+}
