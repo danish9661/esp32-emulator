@@ -229,6 +229,14 @@ claimed for the new families.
 - **Zigbee**: rides the same 802.15.4 radio as Thread (C6/C5/S31). The
   radio is proven natively, including Zigbee NWK frame transit both ways
   (`esp32c6/tests/zigbee_frame.rs`); APS/ZCL remains guest firmware.
+  Multi-node browser transit proven 2026-12-17 on C6: HA_on_off_switch
+  coordinator + HA_on_off_light end-device in one gateway room —
+  formed → joined → bound → GPIO9 press/release → `Send 'on_off toggle'`
+  → `Light sets to On` (FE `esp32sim-thread-transit.spec.js` Zigbee leg;
+  engine plain-ACK pending-bit fix + evidence
+  `docs/evidence/c6-zigbee-ack-pending-2026-12-17/`). Browser join needs
+  the FE fine lockstep quantum (0.2 ms attr); at the default 8 ms the
+  association ACK turnaround is missed.
 - **ESP-NOW**: action frames ride the shared Wi-Fi link queues
   (`espnow_tx`/`espnow_rx` in `esp-soc/src/wifi.rs`) on all Wi-Fi chips,
   proven natively (3 tests); RISC-V RX delivery (per-chip trait forwards + peer-queue tick gate) fixed engine-side — browser RX re-proof on pin f09555bf in the wireless sweep (⏳ until then). S31 mounts the same shared

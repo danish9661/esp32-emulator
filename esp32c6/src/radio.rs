@@ -1302,6 +1302,17 @@ impl Device for Ieee802154 {
                 }
             }
             if self.state != RadioState::TxAck { /* withheld above */ } else {
+            // Version 0/1 plain ACK: the frame-pending bit is the hardware's
+            // `PENDING_CFG.pending` (0x6c bit 0), which the driver's RX_DONE ISR
+            // programs inside the turnaround via `ieee802154_ack_config_pending_bit`
+            // (`esp_ieee802154_ack.c`, IDF 5.5.4). Apply it at ACK start, after the
+            // ISR has had its window; version 2's ACK (fallback or guest-generated)
+            // carries its own pending bit and never consults this register.
+            if !self.enhack_guest && self.ack_frame.len() >= 3
+                && self.ack_frame[0] & 0x07 == 0x02 && (self.ack_frame[1] >> 4) & 0x03 <= 1 {
+                let pending = (self.ram.read(0x6c) & 1) as u8;
+                self.ack_frame[0] = (self.ack_frame[0] & !0x10) | (pending << 4);
+            }
             self.tx_frame = self.ack_frame.to_vec();
             self.tx_started = true;
             self.ack_tx_count += 1;

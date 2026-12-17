@@ -88,6 +88,32 @@ fn radio_thread_v2_ar_frame_gets_an_enhanced_ack() {
 }
 
 #[test]
+fn radio_thread_plain_ack_pending_bit_comes_from_pending_cfg() {
+    // IDF's RX_DONE ISR writes PENDING_CFG.pending for version 0/1 ACKs; the ACK goes
+    // out after the 192 us turnaround, so the bit is read when the ACK starts.
+    let mut r = armed_rx();
+    assert!(r.receive(&V1_UNICAST_AR, -60, 200, None));
+    assert_eq!(r.state, RadioState::TxAck);
+    r.write(0x6c, 1); // guest ISR inside the turnaround
+    assert_eq!(ack_on_air(&mut r), vec![0x12, 0x10, 0x2d], "frame-pending bit set");
+
+    let mut r = armed_rx();
+    assert!(r.receive(&V1_UNICAST_AR, -60, 200, None));
+    r.write(0x6c, 7); // bit 0 set plus pending_timeout bits: only bit 0 is the pending bit
+    assert_eq!(ack_on_air(&mut r), vec![0x12, 0x10, 0x2d]);
+
+    let mut r = armed_rx();
+    assert!(r.receive(&V1_UNICAST_AR, -60, 200, None));
+    assert_eq!(ack_on_air(&mut r), vec![0x02, 0x10, 0x2d], "reset default stays clear");
+
+    // Version 2 uses the table/guest enhack path, not PENDING_CFG.
+    let mut r = armed_rx();
+    assert!(r.receive(&v2_short(0x42, false, 0x0007), -60, 200, None));
+    r.write(0x6c, 1);
+    assert_eq!(ack_on_air(&mut r), vec![0x02, 0x20, 0x42]);
+}
+
+#[test]
 fn radio_thread_enhanced_ack_pending_bit_comes_from_the_table() {
     // nothing pending anywhere: bit clear (the pre-existing default)
     let mut r = armed_rx();
