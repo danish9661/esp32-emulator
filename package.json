@@ -1,0 +1,55 @@
+{
+  "name": "esp32-emu",
+  "version": "0.4.0",
+  "description": "ESP32-family full-system emulator in WebAssembly (ESP32, ESP32-S3/C3/C6/C5/H2/H4/P4/S31): the bridge module, browser worker and JIT host, vendored under wasm/.",
+  "type": "module",
+  "main": "./wasm/worker.js",
+  "exports": {
+    "./bridge.wasm": "./wasm/esp32sim-bridge.wasm",
+    "./esp32sim.wasm": "./wasm/esp32sim.wasm",
+    "./worker": "./wasm/worker.js",
+    "./jit": "./wasm/jit.mjs",
+    "./pacing": "./wasm/pacing.mjs",
+    "./experiments": "./wasm/experiments.mjs",
+    "./bridge-exports.json": "./wasm/openhw-bridge-exports.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "wasm/esp32sim-bridge.wasm",
+    "wasm/esp32sim.wasm",
+    "wasm/worker.js",
+    "wasm/jit.mjs",
+    "wasm/pacing.mjs",
+    "wasm/experiments.mjs",
+    "wasm/openhw-bridge-exports.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build:wasm": "tools/wasm-build.sh",
+    "build:wasm:opt": "wasm-opt -Oz wasm/esp32sim-bridge.wasm -o wasm/esp32sim-bridge.wasm.tmp && mv wasm/esp32sim-bridge.wasm.tmp wasm/esp32sim-bridge.wasm && wasm-opt -Oz wasm/esp32sim.wasm -o wasm/esp32sim.wasm.tmp && mv wasm/esp32sim.wasm.tmp wasm/esp32sim.wasm",
+    "prepack": "npm run build:wasm:opt"
+  },
+  "keywords": [
+    "esp32",
+    "esp32s3",
+    "esp32c6",
+    "emulator",
+    "wasm",
+    "riscv",
+    "xtensa"
+  ],
+  "author": "Danish",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danish9661/esp32-emulator.git"
+  },
+  "bugs": {
+    "url": "https://github.com/danish9661/esp32-emulator/issues"
+  },
+  "homepage": "https://github.com/danish9661/esp32-emulator#readme",
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,196 @@
+# Publish esp32-emu to npm (+ GitHub Packages).
+#
+# Adapted from danish9661/STM32-emulator .github/workflows/publish.yml:
+# same triggers/inputs/permissions/provenance shape; differences are
+# this repo's: it is a Rust workspace, so the test gate is the ci.yml
+# core (mask ROM ELFs fetched by tools/fetch-rom-elfs.sh, cargo test
+# --release --workspace, wasm build + production-section check) instead
+# of npm run test:unit / test:mcp, which do not exist here; the npm
+# package is the root package.json (name esp32-emu) vending the
+# vendored wasm artifacts under wasm/, optimized with wasm-opt -Oz via
+# build:wasm:opt exactly as in the STM32 flow; the GPR rename targets
+# @<owner>/esp32-emu; and the release branch choice is this fork's
+# branches (md is HEAD, plus main) instead of master.
+#
+# Required repo secret: NPM_TOKEN (npmjs automation token).
+# GITHUB_TOKEN is provided automatically.
+name: Publish to npm & GitHub Packages
+
+"on":
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to release from'
+        required: true
+        default: 'md'
+        type: choice
+        options:
+          - md
+          - main
+      version:
+        description: 'Version (x.y.z, e.g. 1.2.0)'
+        required: true
+        type: string
+      description:
+        description: 'Release notes'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write # for npm provenance
+
+jobs:
+  test:
+    name: Run Test Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install dependencies
+        run: npm ci
+      - name: Fetch the mask ROM ELFs
+        run: tools/fetch-rom-elfs.sh roms && ls -la roms/*.elf
+      - name: Run test suite
+        run: ESP32SIM_ROM_DIR=$PWD/roms cargo test --release --workspace -- --include-ignored --skip external_
+      - name: Build the wasm module
+        run: tools/wasm-build.sh
+      - name: Production WASM sections (no DWARF, profile names retained)
+        run: node tools/check-wasm-sections.mjs web/wasm/esp32sim.wasm
+
+  publish-npm:
+    name: Publish to npm Registry
+    needs: test
+    if: github.event_name != 'workflow_dispatch' || inputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+      - name: Install dependencies
+        run: npm ci
+      - name: Install wasm-opt (pinned v117, matches local builds)
+        run: |
+          curl -sL https://github.com/WebAssembly/binaryen/releases/download/version_117/binaryen-version_117-x86_64-linux.tar.gz -o /tmp/binaryen.tgz
+          tar -xzf /tmp/binaryen.tgz -C /tmp
+          echo "/tmp/binaryen-version_117/bin" >> "$GITHUB_PATH"
+      - name: Optimize vendored wasm (-Oz, runs via prepack too)
+        run: npm run build:wasm:opt
+      - name: Validate version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Set version
+        if: github.event_name == 'workflow_dispatch'
+        run: npm version ${{ inputs.version }} --no-git-tag-version
+      - name: Publish to npmjs.com
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  publish-gpr:
+    name: Publish to GitHub Packages
+    needs: test
+    # Enabled: publishing to GitHub Packages as @<owner>/esp32-emu. A
+    # first scoped GPR publish can 403 (permission_denied: write_package)
+    # until the namespace is linked to this repository — package.json
+    # repository.url links it; if the first run 403s, publish once
+    # manually to create the package page, then re-run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@${{ github.repository_owner }}'
+      - name: Install dependencies
+        run: npm ci
+      - name: Install wasm-opt (pinned v117, matches local builds)
+        run: |
+          curl -sL https://github.com/WebAssembly/binaryen/releases/download/version_117/binaryen-version_117-x86_64-linux.tar.gz -o /tmp/binaryen.tgz
+          tar -xzf /tmp/binaryen.tgz -C /tmp
+          echo "/tmp/binaryen-version_117/bin" >> "$GITHUB_PATH"
+      - name: Validate version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Set version
+        if: github.event_name == 'workflow_dispatch'
+        run: npm version ${{ inputs.version }} --no-git-tag-version
+      - name: Scope package name for GitHub Packages
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            pkg.name = '@' + process.env.GITHUB_REPOSITORY_OWNER.toLowerCase() + '/esp32-emu';
+            fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
+          "
+        env:
+          GITHUB_REPOSITORY_OWNER: ${{ github.repository_owner }}
+      - name: Publish to GitHub Packages
+        run: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  create-release:
+    name: Create Git Tag & GitHub Release
+    if: github.event_name == 'workflow_dispatch'
+    needs: [publish-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+      - name: Validate version
+        run: |
+          if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+      - name: Create and push tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          TAG="v${{ inputs.version }}"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists locally"
+          else
+            git tag "$TAG"
+            echo "Created tag $TAG"
+          fi
+          git push origin "$TAG"
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2.2.1 # pin: 4637b1d21c1fd4dd6a676367595afa3c2a0002a4
+        with:
+          tag_name: v${{ inputs.version }}
+          name: v${{ inputs.version }}
+          body: ${{ inputs.description }}
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
