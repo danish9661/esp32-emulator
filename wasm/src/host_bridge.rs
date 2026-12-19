@@ -1044,6 +1044,7 @@ impl BoardModel for BridgeBoard {
     fn camera_preview(&self, w: u32, h: u32) -> Option<Vec<u8>> { self.inner.camera_preview(w, h) }
     fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) { self.inner.lcd_frame(w, h, rgb565); }
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { self.inner.display() }
+    fn display_size(&self) -> Option<(u32, u32)> { self.inner.display_size() }
     fn display_frames(&self) -> u64 { self.inner.display_frames() }
     fn display_version(&self) -> u64 { self.inner.display_version() }
     fn display_quiet_push(&self) -> bool { self.inner.display_quiet_push() }

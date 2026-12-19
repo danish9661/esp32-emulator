@@ -205,6 +205,9 @@ impl BoardModel for Mosaico {
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> {
         Some((Self::WIDTH as u32, Self::HEIGHT as u32, self.panel.visible(), self.panel.pixels_written))
     }
+    fn display_size(&self) -> Option<(u32, u32)> {
+        Some((Self::WIDTH as u32, Self::HEIGHT as u32))
+    }
     fn display_version(&self) -> u64 { self.panel.pixels_written }
     fn display_frames(&self) -> u64 { self.panel.frames }
     fn report(&self) -> String {

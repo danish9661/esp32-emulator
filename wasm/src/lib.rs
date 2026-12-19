@@ -659,7 +659,7 @@ pub unsafe extern "C" fn esp32sim_display_info(e: *mut Emu, out_ptr: *mut u32, o
     if e.is_null() { return 0; }
     let emu = unsafe { &mut *e };
     let board = emu.m.bus().board_ref();
-    let Some((w, h, _, _)) = board.display() else { return 0 };
+    let Some((w, h)) = board.display_size() else { return 0 };
     if !out_ptr.is_null() && out_len > 0 {
         let frames = board.display_frames();
         let vals = [w, h, frames as u32, (frames >> 32) as u32];

@@ -75,6 +75,8 @@ pub trait BoardModel {
     fn lcd_frame(&mut self, _w: u32, _h: u32, _rgb565: &[u8]) {}
     /// The board's display for the UI/PNG: (width, height, RGB565 pixels, change counter).
     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
+    /// Lightweight geometry query without cloning the framebuffer.
+    fn display_size(&self) -> Option<(u32, u32)> { self.display().map(|(w, h, _, _)| (w, h)) }
     /// Panels besides `display()`: a bare board can carry several at once and the page lays them
     /// out side by side. Preset boards, whose peripherals are fixed, keep the default of none.
     fn extra_displays(&self) -> usize { 0 }
