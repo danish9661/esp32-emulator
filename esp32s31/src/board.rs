@@ -96,6 +96,7 @@ pub struct Mosaico {
     motor_updates: u64,
     /// PWR_SW asserted (driven low): the firmware asked for power off.
     pub shutdown_requested: bool,
+    panel_on_spi3: bool,
 }
 impl Default for Mosaico { fn default() -> Self { Self::new() } }
 impl Mosaico {
@@ -103,7 +104,7 @@ impl Mosaico {
     pub const HEIGHT: usize = 480;
     pub fn new() -> Self {
         Mosaico { panel: Co5300::new(Self::WIDTH, Self::HEIGHT, 0), powered: false, in_reset: false, amp: false, gpio_events: 0, dropped: 0, touch: Default::default(), nand: crate::spi_nand::SpiNand::new(), te_level: false, te_now: 0, touch_int_low: false, touch_release_at: None, te_edges: Vec::new(), imu: Default::default(),
-                  motor: false, motor_starts: 0, motor_ns: 0, motor_since: 0, motor_led: [[0; 3]], motor_updates: 0, shutdown_requested: false }
+                  motor: false, motor_starts: 0, motor_ns: 0, motor_since: 0, motor_led: [[0; 3]], motor_updates: 0, shutdown_requested: false, panel_on_spi3: false }
     }
     /// Emulated nanoseconds the motor has run, including the current run.
     pub fn motor_ns(&self) -> u64 { self.motor_ns + if self.motor { self.te_now.saturating_sub(self.motor_since) } else { 0 } }
@@ -183,8 +184,20 @@ impl BoardModel for Mosaico {
         self.touch_release_at = (!down).then_some(self.te_now + TOUCH_RELEASE_NS);
     }
     fn spi_transfer(&mut self, host: u8, tx: &[u8], rx_len: usize) -> Vec<u8> {
-        if host == 3 { return self.nand.transaction(tx, rx_len); }
+        if host == 3 {
+            if !self.panel_on_spi3 && tx.len() >= 4 && matches!(tx[0], 0x02 | 0x32) && tx[1] == 0 && tx[3] == 0 {
+                self.panel_on_spi3 = true;
+            }
+            if self.panel_on_spi3 {
+                if self.powered && !self.in_reset { self.panel.transaction(tx); } else { self.dropped += 1; }
+                return vec![0xff; rx_len];
+            }
+            return self.nand.transaction(tx, rx_len);
+        }
         if host == 2 {
+            if self.panel_on_spi3 {
+                return self.nand.transaction(tx, rx_len);
+            }
             if self.powered && !self.in_reset { self.panel.transaction(tx); } else { self.dropped += 1; }
         }
         vec![0xff; rx_len]

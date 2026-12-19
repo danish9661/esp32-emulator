@@ -639,6 +639,94 @@ pub unsafe extern "C" fn esp32sim_out_take(e: *mut Emu) -> u32 {
     unsafe { &*e }.out.get(i as usize).map(|m| m.1.len()).unwrap_or(0)
 }
 
+/// Return the board's current display pixel-write counter (`pixels_written`), or 0 if none.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_display_version(e: *mut Emu) -> f64 {
+    if e.is_null() { return 0.0; }
+    unsafe { &mut *e }.m.bus().board_ref().display_version() as f64
+}
+
+/// Write `[width, height, frames_lo, frames_hi]` into `out_ptr[0..min(4, out_len)]`.
+/// Returns 1 if the board has a display, 0 otherwise.
+///
+/// # Safety
+/// `e` must point to a live emulator; `out_ptr` must be writable for `out_len` `u32`s.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_display_info(e: *mut Emu, out_ptr: *mut u32, out_len: usize) -> u32 {
+    if e.is_null() { return 0; }
+    let emu = unsafe { &mut *e };
+    let board = emu.m.bus().board_ref();
+    let Some((w, h, _, _)) = board.display() else { return 0 };
+    if !out_ptr.is_null() && out_len > 0 {
+        let frames = board.display_frames();
+        let vals = [w, h, frames as u32, (frames >> 32) as u32];
+        let n = out_len.min(vals.len());
+        let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, n) };
+        out.copy_from_slice(&vals[..n]);
+    }
+    1
+}
+
+/// Copy the board's visible RGB565 framebuffer into `ptr[0..cap_pixels]`.
+/// Returns the number of `u16` pixels written (0 if no display).
+///
+/// # Safety
+/// `e` must point to a live emulator; `ptr` must be writable for `cap_pixels` `u16`s.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_display_copy_rgb565(e: *mut Emu, ptr: *mut u16, cap_pixels: usize) -> u32 {
+    if e.is_null() || ptr.is_null() || cap_pixels == 0 { return 0; }
+    let emu = unsafe { &mut *e };
+    let Some((_, _, px, _)) = emu.m.bus().board_ref().display() else { return 0 };
+    let n = px.len().min(cap_pixels);
+    let out = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
+    out.copy_from_slice(&px[..n]);
+    n as u32
+}
+
+/// Copy the board's visible framebuffer converted from RGB565 to packed RGBA8888 into `ptr[0..cap_bytes]`.
+/// Returns the number of pixels written (each pixel is 4 bytes).
+///
+/// # Safety
+/// `e` must point to a live emulator; `ptr` must be writable for `cap_bytes` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_display_copy_rgba(e: *mut Emu, ptr: *mut u8, cap_bytes: usize) -> u32 {
+    if e.is_null() || ptr.is_null() || cap_bytes < 4 { return 0; }
+    let emu = unsafe { &mut *e };
+    let Some((_, _, px, _)) = emu.m.bus().board_ref().display() else { return 0 };
+    let n = px.len().min(cap_bytes / 4);
+    let out = unsafe { std::slice::from_raw_parts_mut(ptr, n * 4) };
+    for (i, &c) in px[..n].iter().enumerate() {
+        let r5 = ((c >> 11) & 0x1f) as u8;
+        let g6 = ((c >> 5) & 0x3f) as u8;
+        let b5 = (c & 0x1f) as u8;
+        let o = i * 4;
+        out[o] = (r5 << 3) | (r5 >> 2);
+        out[o + 1] = (g6 << 2) | (g6 >> 4);
+        out[o + 2] = (b5 << 3) | (b5 >> 2);
+        out[o + 3] = 255;
+    }
+    n as u32
+}
+
+/// Copy `board_ref().report()` UTF-8 text into `ptr[0..cap]`. Returns bytes written.
+///
+/// # Safety
+/// `e` must point to a live emulator; `ptr` must be writable for `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_board_report(e: *mut Emu, ptr: *mut u8, cap: u32) -> u32 {
+    if e.is_null() || ptr.is_null() || cap == 0 { return 0; }
+    let emu = unsafe { &mut *e };
+    let r = emu.m.bus().board_ref().report();
+    let b = r.as_bytes();
+    let n = b.len().min(cap as usize);
+    let out = unsafe { std::slice::from_raw_parts_mut(ptr, n) };
+    out.copy_from_slice(&b[..n]);
+    n as u32
+}
+
 /// Page input in the WebSocket JSON protocol.
 ///
 /// # Safety
