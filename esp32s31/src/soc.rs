@@ -1087,6 +1087,39 @@ impl esp_soc::SocBus for SocBus {
         Some(board.map_or(timer, |b| b.min(timer)))
     }
 
+    /// EX283: skip idle time to `next_deadline` when every active device on S31 is bounded.
+    fn idle_skip_limit(&self) -> u64 {
+        let s = &self.inner;
+        let air = s.wifi_mac.link.on_air();
+        if (air && s.wifi_mac.link.host_may_answer())
+            || s.i2c.iter().any(|i| i.is_active())
+            || s.adc.timer_on()
+            || s.adc.digi_fifo_len() != 0
+            || s.dac.timer_running()
+            || s.spi2.dma_tx_pending.is_some()
+            || s.spi3.dma_tx_pending.is_some()
+            || s.i2s.iter().any(|i| i.rx_running() || i.tx_running())
+            || s.mcpwm.iter().any(|m| m.clock_on())
+            || s.rmt.is_running()
+            || s.rmt.rx_active()
+            || s.usb_otg.pending()
+            || s.sleep_mode != 0
+            || s.emac.clock_on() && s.emac.active()
+            || s.periph.etm.any_enabled()
+            || s.matrix_in
+        {
+            return 0;
+        }
+        let mut limit = u64::from(u32::MAX >> 1);
+        if air {
+            limit = limit.min(s.wifi_mac.link.quiet_until().saturating_mul(TIME_HZ / 1_000_000).saturating_sub(self.cycles));
+        }
+        if let Some(due) = s.periph.usb.usj.sof_due() {
+            limit = limit.min(due);
+        }
+        esp_periph::whole_chunks_before(limit, <crate::soc::S31 as Soc>::IDLE_CHUNK)
+    }
+
     fn irq_dirty(&mut self) -> &mut bool {
         &mut self.irq_dirty
     }

@@ -95,6 +95,14 @@ impl esp_soc::SocBus for SocBus {
         // work_pending is false on idle rounds; it covers both SPI and RX/TX.
         if self.periph.work_pending && (self.periph.optional.i2s0.rx_running() || self.periph.optional.i2s0.tx_running()) { Some(deadline.unwrap_or(u64::MAX).min(256)) } else { deadline }
     }
+    /// EX283: skip idle time to `next_deadline` when every active device is bounded.
+    fn idle_skip_limit(&self) -> u64 {
+        let p = &self.periph;
+        if p.untimed_activity() || (self.uart_pins && self.board.next_deadline().is_none()) { return 0; }
+        let mut limit = u64::from(u32::MAX >> 1);
+        if let Some(due) = p.usb.sof_due() { limit = limit.min(due); }
+        esp_periph::whole_chunks_before(limit, <crate::soc::H21 as Soc>::IDLE_CHUNK)
+    }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn take_host_event(&mut self) -> bool { self.periph.radio.take_tx_started() }
