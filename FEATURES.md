@@ -403,12 +403,12 @@ and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). The SDIO s
   GDMA IN descriptors; 256-byte frames proven end-to-end, DMA-off frames
   stay on the PIO window). Host-side bridge slaves are a different thing —
   see SPI above.
-- **LP peripherals**: C6's always-on LP domain blocks (LP_UART, LP_I2C,
-  LP_WDT, LP_IO register ranges in `esp32c6/src/periph.rs`) are modelled at
-  register level with native cells (`esp32c6/tests/lp_peri.rs`: LP_UART
-  FIFO/INT, LP_WDT storage; named gaps: LP_WDT feed/expiry semantics, and
-  LP_I2C has no mounted device — registers are storage only). S31 has a modem-LP controller
-  module (`modem_lpcon.rs`).
+- **LP peripherals**: C6's always-on LP domain blocks (`LP_UART`, `LP_I2C`,
+  `LP_WDT`, `LP_IO` in `esp32c6/src/periph.rs`) are modelled with native cells
+  (`esp32c6/tests/lp_peri.rs`: `LP_UART` FIFO/INT, `LP_WDT` write-protect/feed/
+  4-stage interrupt+reset ladder and deadline, and optional `LP_I2C` controller
+  mounted at `0x600B1800`). S31 has a modem-LP controller module (`modem_lpcon.rs`)
+  and CLINT (`esp32s31/src/clint.rs`, MSIP raises CLIC ID 3).
 - **RMT**: TX completions are captured at the board callback as decoded
   WS2812 data bits (`esp32sim_bridge_rmt_take`) and replayed onto DIN
   pins with standard timings, so Adafruit_NeoPixel-via-RMT frames reach
@@ -724,5 +724,12 @@ Tests: `cargo test --release --workspace -- --include-ignored --skip external_`
 - Branch: `md` (local only, no push; this audit was made from the `md` tip).
 - Bridge WASM sha256: pinned in the frontend chips spec
   (`PINNED_WASM_SHA256`); update both together.
-- Last updated: 2026-12-13 (docs audit against the `md` tip c4966283;
-  rows marked proof-pending flip on browser evidence, per the main lane).
+- **Recent upstream backports (through `60e94fc3`)**: PRs `#490` (S3 SPI GDMA TX FIFO),
+  `#501` (BLE flash patch protection across `write_flash`), `#503` (block cache 16K
+  victim slots), `#505` (S31 CLINT MSIP→CLIC ID 3), `#506` (RMT `MEM_RADDR_EX` + 384-word
+  RAM), `#507` (BLE hook sorted binary search), `#508` (UART `RXFIFO_TOUT` idle threshold
+  across all chips), `#515` (`tools/make-sd-image.py`), `#516`+`#529` (I2C clock stretching,
+  timeout & peripheral reset), `#526` (C3/C6 idle skip to `next_deadline`), `#532` (Xtensa
+  FP/PIE fixes).
+- Last updated: 2026-12-27 (`md` branch after upstream backports, `#21`, C6 `LP_WDT`/`LP_I2C`,
+  and S31 CLINT).
