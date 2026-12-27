@@ -222,7 +222,7 @@ claimed for the new families.
   both ways (built-in `send()` accepts H4 type 3 on established links,
   `LinkAction::Sco` queues intact type-3 packets to the guest task;
   peer sink + `Session::send_sco` injection). Remaining limits:
-  no SCO codec/clocking (CVSD/mSBC) yet (Setup/Accept/Reject Synchronous Connection HCI commands `0x0428–0x042a` are now handled with `air_mode` reporting), paging delay is model pacing not radio timing, and no
+  no SCO codec/clocking (mSBC) yet (Setup/Accept/Reject Synchronous Connection HCI commands `0x0428–0x042a` and the CVSD speech codec `esp_soc::ble::cvsd` are now implemented), paging delay is model pacing not radio timing, and no
   host script feeds `send_sco` yet (forwarding hosts push type 3 via
   the pre-existing pass-through). No browser cell yet (⏳).
 - **Zigbee**: rides the same 802.15.4 radio as Thread (C6/C5/S31). The
@@ -472,8 +472,8 @@ browser cells pending the next repin. Continuous (DIGI) mode is modelled on the 
   proofs; standard framing remains the browser-celled path. S31 TWAI×2 (shared
   `TwaiFd`), PARLIO TX (S31-layout model, AXI-GDMA FIFO staging wired via `stage_parlio_dma`) and ETM
   (GPIO/TG/systimer + MCPWM/LEDC/PDMA/SARADC events and tasks incl. OVF/CMP/
-TIMER_STOP/START counters, `EtmLayout::S31`; still unmounted: PDMA
-FIFO_EMPTY/FULL, ADC thresholds, MCPWM GEN_STOP, LEDC DUTY_SCALE_UPDATE -
+TIMER_STOP/START counters, MCPWM `GEN_STOP` and LEDC `DUTY_SCALE_UPDATE`, `EtmLayout::S31`; still unmounted: PDMA
+FIFO_EMPTY/FULL (no FIFO occupancy model) and ADC thresholds (`CHANNEL` unsourced `"need_des"` in IDF v6.1) -
 decode None with warn-once, listed in `bus.rs`) are modelled in `esp32s31`.
 - **Watchdog/timer family**: the combined UART·GPIO·timers·watchdogs row
   covers TimerGroup timers + MWDT/RWDT and SYSTIMER alarms (classic
