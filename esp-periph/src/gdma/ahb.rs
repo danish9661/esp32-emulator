@@ -242,10 +242,24 @@ impl Device for GdmaAhb {
                 } else if out { (v & 1, (v >> 1) & 1, (v >> 2) & 1) } else { (v >> 1 & 1, v >> 2 & 1, v >> 3 & 1) };
                 let addr = if legacy { self.gdma.addr_base | (v & 0xf_ffff) } else { addr };
                 self.link_auto_ret[ch] = v & 1;
-                self.gdma.addr_base = addr & 0xfff0_0000;
-                let s = if out { 20 } else { 21 };
-                let shared = ch as u32 * 0xc0 + if out { 0x80 } else { 0x20 };
-                self.gdma.write(shared, (addr & 0xf_ffff) | stop << s | start << (s + 1) | restart << (s + 2));
+                if legacy {
+                    let s = if out { 20 } else { 21 };
+                    let shared = ch as u32 * 0xc0 + if out { 0x80 } else { 0x20 };
+                    self.gdma.write(shared, (addr & 0xf_ffff) | stop << s | start << (s + 1) | restart << (s + 2));
+                } else if out {
+                    let c = &mut self.gdma.out[ch];
+                    c.link = addr & 0xf_ffff;
+                    if start != 0 || restart != 0 { c.desc = addr; c.buf_pos = 0; c.running = true; }
+                    if stop != 0 { c.running = false; }
+                } else {
+                    {
+                        let r = &mut self.gdma.inp[ch];
+                        r.link = addr & 0xf_ffff;
+                        if start != 0 || restart != 0 { r.desc = addr; r.buf_pos = 0; r.rx_eof_pos = 0; r.running = true; }
+                        if stop != 0 { r.running = false; }
+                    }
+                    self.gdma.refresh_adc_in_armed();
+                }
                 return WriteEffect::NONE;
             }
         }

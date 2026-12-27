@@ -270,3 +270,45 @@ fn gdma_out_to_an_unfitted_psram_window_faults_instead_of_aliasing_flash() {
     let out = m.bus.periph.gdma.gdma.out[0];
     assert_eq!((out.int_raw & 0xc, out.running), (1 << 2, false), "OUT_DSCR_ERR, no OUT_TOTAL_EOF");
 }
+
+#[test]
+fn gdma_descriptor_link_chains_in_psram_window() {
+    let mut m = esp32c5::machine([0; 6], 4 << 20);
+    esp_soc::SocBus::set_psram_size(&mut m.bus, 4 << 20).unwrap();
+    map(&mut m, 5, MMU_VALID | MMU_PSRAM | 2);
+    map(&mut m, 6, MMU_VALID | MMU_PSRAM | 3);
+    let win = FLASH_LOW + 5 * 0x1_0000;
+    let dst = FLASH_LOW + 6 * 0x1_0000 + 0x40;
+    // Two chained OUT descriptors (16 bytes each) and two chained IN descriptors in PSRAM window.
+    let (out0, out1) = (win + 0x100, win + 0x120);
+    let (in0, in1) = (win + 0x200, win + 0x220);
+    let (src0, src1) = (win + 0x40, win + 0x60);
+    for (addr, word) in [
+        (out0, (1 << 31) | (16 << 12) | 16), (out0 + 4, src0), (out0 + 8, out1),
+        (out1, (1 << 31) | (1 << 30) | (16 << 12) | 16), (out1 + 4, src1), (out1 + 8, 0),
+        (in0, (1 << 31) | 16), (in0 + 4, dst), (in0 + 8, in1),
+        (in1, (1 << 31) | 16), (in1 + 4, dst + 16), (in1 + 8, 0),
+    ] {
+        m.bus.write32(addr, word).unwrap();
+    }
+    m.bus.write32(GDMA + 0x100, 6).unwrap();
+    m.bus.write32(GDMA + 0xa0, 6).unwrap();
+    m.bus.write32(AES + 0x90, 1).unwrap();
+    m.bus.write32(AES + 0x98, 2).unwrap();
+    m.bus.write32(GDMA + 0x3ac, in0).unwrap();
+    m.bus.write32(GDMA + 0x80, 1 << 2).unwrap();
+    m.bus.write32(GDMA + 0x3b8, out0).unwrap();
+    m.bus.write32(GDMA + 0xe0, 1 << 1).unwrap();
+    m.bus.write32(AES + 0x48, 1).unwrap();
+    for _ in 0..8 {
+        if m.bus.read32(AES + 0x4c).unwrap() == 2 { break; }
+        m.bus.tick(64);
+    }
+    assert_eq!(m.bus.read32(AES + 0x4c).unwrap(), 2, "AES done");
+    let got0: Vec<u8> = (0..16).map(|i| m.bus.read8(dst + i).unwrap()).collect();
+    let got1: Vec<u8> = (0..16).map(|i| m.bus.read8(dst + 16 + i).unwrap()).collect();
+    assert_eq!(got0, CIPHER, "first chained block");
+    assert_eq!(got1, CIPHER, "second chained block");
+    assert_eq!(m.bus.read32(in0).unwrap(), (16 << 12) | 16, "in0 written back in PSRAM");
+    assert_eq!(m.bus.read32(in1).unwrap(), (1 << 30) | (16 << 12) | 16, "in1 EOF written back in PSRAM");
+}
