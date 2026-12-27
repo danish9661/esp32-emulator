@@ -778,7 +778,8 @@ fn wifi_config(specs: &[String], net: &str, net_log: bool, hostfwd: &[String]) -
     for kv in opts.split(',').filter(|kv| !kv.is_empty()) {
         match kv.split_once('=') {
             Some(("epoch", v)) => cfgs[0].epoch_s = Some(esp_soc::net::parse_epoch(v).unwrap_or_else(|e| usage_error(&format!("--net: {e}")))),
-            _ => usage_error(&format!("--net: unknown option {kv:?} (epoch=UNIX_SECONDS)")),
+            Some(("station", v)) => cfgs[0].sta_ip = Some(esp_soc::net::parse_station(v).unwrap_or_else(|e| usage_error(&format!("--net: {e}")))),
+            _ => usage_error(&format!("--net: unknown option {kv:?} (epoch=UNIX_SECONDS, station=A.B.C.D)")),
         }
     }
     let nat = mode == "nat" || mode == "user";
