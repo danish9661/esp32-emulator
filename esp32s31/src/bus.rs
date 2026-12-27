@@ -186,6 +186,7 @@ pub struct S31Bus {
     psram_fetch: bool,
     pub periph: Peripherals,
     pub interrupts: Interrupts,
+    pub clint: crate::clint::Clint,
     pub trng: Trng,
     pub rtc_wdt: RtcWdt,
     pub cache: Cache,
@@ -339,7 +340,7 @@ impl S31Bus {
         // against S31 headers. This reuses FIFO behavior, not C6's address map/clock tree.
         let epoch = CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed);
         Self { sram: vec![0; SRAM_SIZE], vhci_scratch: vec![0; VHCI_SCRATCH_SIZE], lp: vec![0; LP_SIZE], rom: vec![0; ROM_SIZE], lp_store: [0; 16], sleep_mode: 0, deep_wake: false, lp_cpu: None, lp_acc: 0, lp_asleep: false, lp_sleep_reset: false, lp_steps: 0, code_ver: vec![epoch; CODE_PAGES], psram_fetch: false,
-            periph: Peripherals::new(), interrupts: Interrupts::default(), trng: Trng::default(), rtc_wdt: RtcWdt::default(), cache: Cache::default(), pads: Pads::default(), clocks: Clocks::default(), startup_clocks: StartupClocks::default(), bus_monitor: BusMonitor::default(), mspi: Mspi::default(), mspi_pads: MspiPads::default(), psram_controller: PsramController::default(), sha: ShaEngine::default(), key_manager: crate::key_manager::KeyManager::default(), analog: Analog::default(), modem_bb: Default::default(), wifi_mac: Default::default(), ble: Default::default(), radio: Default::default(), radio154_tx: Vec::new(), power: Power::default(), permissions: Permissions::default(), apm: Apm::default(), reset: ResetControl::default(), cores: CoreControl::default(), hart: 0, reservations: [None; 2], rtc_timer: RtcTimer::default(), rtc_calibration: crate::rtc_calibration::Calibration::default(), pc: 0, first_fault: None, unmodelled: Default::default(), refused: Default::default(),
+            periph: Peripherals::new(), interrupts: Interrupts::default(), clint: crate::clint::Clint::default(), trng: Trng::default(), rtc_wdt: RtcWdt::default(), cache: Cache::default(), pads: Pads::default(), clocks: Clocks::default(), startup_clocks: StartupClocks::default(), bus_monitor: BusMonitor::default(), mspi: Mspi::default(), mspi_pads: MspiPads::default(), psram_controller: PsramController::default(), sha: ShaEngine::default(), key_manager: crate::key_manager::KeyManager::default(), analog: Analog::default(), modem_bb: Default::default(), wifi_mac: Default::default(), ble: Default::default(), radio: Default::default(), radio154_tx: Vec::new(), power: Power::default(), permissions: Permissions::default(), apm: Apm::default(), reset: ResetControl::default(), cores: CoreControl::default(), hart: 0, reservations: [None; 2], rtc_timer: RtcTimer::default(), rtc_calibration: crate::rtc_calibration::Calibration::default(), pc: 0, first_fault: None, unmodelled: Default::default(), refused: Default::default(),
             // Same HS UTMI DWC2 instance as the P4 (esp_hal_usb/esp32s31/usb_dwc_periph.c); its
             // GHWCFG words are assumed equal to the P4's until read from an S31.
             usb_otg: esp_periph::usb_otg::Dwc2::new(esp_periph::usb_otg::Dwc2Config::esp32p4_hs(crate::periph::CPU_HZ)),
@@ -1838,6 +1839,11 @@ impl S31Bus {
             if let Some(value) = self.interrupts.matrix_read(off >> 11, (off & 0x7ff) as u32, self.peripheral_irqs()) { return Ok(value); }
             return self.fault(address, bytes, false, false, Fault::Unmapped);
         }
+        if let Some((core, off)) = crate::clint::Clint::decode(address, bytes, self.hart) {
+            if !address.is_multiple_of(bytes as u32) { return self.fault(address, bytes, false, false, Fault::Misaligned); }
+            let Some(word) = self.clint.read(core, off & !3) else { return self.fault(address, bytes, false, false, Fault::Unmapped); };
+            return Ok((word >> ((off & 3) * 8)) & ((1u64 << (bytes * 8)) - 1) as u32);
+        }
         if let Some((core, off)) = self.clic_offset(address, bytes) {
             if !self.cores.clic_on(core) { return self.fault(address, bytes, false, false, Fault::Prohibited); }
             if !address.is_multiple_of(bytes as u32) { return self.fault(address, bytes, false, false, Fault::Misaligned); }
@@ -2274,6 +2280,16 @@ impl S31Bus {
             if bytes != 4 || off & 3 != 0 { return self.fault(address, bytes, true, false, Fault::Misaligned); }
             if self.interrupts.matrix_write(off >> 11, (off & 0x7ff) as u32, value) { return Ok(()); }
             return self.fault(address, bytes, true, false, Fault::Unmapped);
+        }
+        if let Some((core, off)) = crate::clint::Clint::decode(address, bytes, self.hart) {
+            if !address.is_multiple_of(bytes as u32) { return self.fault(address, bytes, true, false, Fault::Misaligned); }
+            let lane = off & 3;
+            let mask = ((1u64 << (bytes * 8)) - 1) as u32;
+            if !self.clint.write(core, off & !3, value << (lane * 8), mask << (lane * 8)) {
+                return self.fault(address, bytes, true, false, Fault::Unmapped);
+            }
+            self.interrupts.msip = self.clint.msip();
+            return Ok(());
         }
         if let Some((core, off)) = self.clic_offset(address, bytes) {
             if !self.cores.clic_on(core) { return self.fault(address, bytes, true, false, Fault::Prohibited); }
@@ -2840,7 +2856,8 @@ mod tests {
         assert_eq!(b.unmodelled.get(&reg), Some(&0xbeef_5678)); assert!(b.unmodelled.contains_key(&(reg + 4)));
         assert!(b.first_fault.is_none()); assert!(b.refused.is_empty());
         // Outside peripheral space an unclaimed address still faults.
-        assert_eq!(b.read32(0x1000_0000), Err(Fault::Unmapped));
+        assert_eq!(b.read32(0x1000_0000), Ok(0));
+        assert_eq!(b.read32(0x1000_0004), Err(Fault::Unmapped));
     }
     #[test]
     fn refused_peripheral_writes_are_dropped_and_counted_but_permission_faults_stay() {

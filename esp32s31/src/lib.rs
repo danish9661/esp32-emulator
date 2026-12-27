@@ -5,6 +5,7 @@ pub mod bq27220;
 pub mod cst9220;
 pub mod spi_nand;
 pub mod bus;
+pub mod clint;
 pub mod soc;
 pub mod interrupts;
 pub mod trng;

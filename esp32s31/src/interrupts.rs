@@ -123,6 +123,8 @@ impl Irqs {
 pub struct Interrupts {
     map: [[u32; SOURCES]; 2], clock: [u32; 2], date: [u32; 2],
     pub clic: [ClicCore; 2], pub(crate) reset_cause: [u32; 2],
+    /// Each core's CLINT MSIP (local CLIC ID 3), updated when `Clint::write` changes it.
+    pub(crate) msip: [bool; 2],
     /// The CLIC inputs the last `refresh_inputs` derived and from which sources; a MAP write
     /// forgets them.
     inputs: Option<(Irqs, [u64; 2])>,
@@ -132,7 +134,7 @@ impl Default for Interrupts {
         // HPCOREn_RESET_CAUSE[6:1] = 1 for POR. RESET_FLAG retains its documented reset 0;
         // no software-reset, watchdog or power-domain state machine is implied here.
         Self { map: [[0; SOURCES]; 2], clock: [0; 2], date: [38_834_448; 2],
-            clic: [ClicCore { smode: true, ..ClicCore::default() }, ClicCore { smode: true, ..ClicCore::default() }], reset_cause: [1 << 1; 2], inputs: None }
+            clic: [ClicCore { smode: true, ..ClicCore::default() }, ClicCore { smode: true, ..ClicCore::default() }], reset_cause: [1 << 1; 2], msip: [false; 2], inputs: None }
     }
 }
 impl Interrupts {
@@ -177,7 +179,11 @@ impl Interrupts {
             Some((last, inputs)) if last == irq => inputs,
             _ => { let inputs = std::array::from_fn(|core| self.input(core, irq)); self.inputs = Some((irq, inputs)); inputs }
         };
-        for (clic, input) in self.clic.iter_mut().zip(inputs) { clic.set_input(input); clic.thresh = 0; }
+        for (core, (clic, input)) in self.clic.iter_mut().zip(inputs).enumerate() {
+            let local = if self.msip[core] { 1u64 << crate::clint::MSIP_ID } else { 0 };
+            clic.set_input(input | local);
+            clic.thresh = 0;
+        }
     }
     /// The CLIC input word of `core` for these sources.
     fn input(&self, core: usize, irq: Irqs) -> u64 {
