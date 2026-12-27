@@ -25,6 +25,12 @@ pub trait I2cDevice {
     /// One data byte to the master.
     fn read(&mut self) -> u8;
     fn stop(&mut self) {}
+    /// Nanoseconds the device holds SCL low after the byte just exchanged (address, write or read),
+    /// before the master's next clock. Asked after each of those callbacks by the scheduled controller
+    /// (S3/C3/C6/P4/S31); the classic ESP32's synchronous one ignores it. Zero keeps the byte schedule.
+    fn stretch_ns(&mut self) -> u64 { 0 }
+    /// Nanoseconds the device holds SCL low *before* the ACK of a data byte it is about to receive.
+    fn stretch_before_ack_ns(&mut self, _byte: u8) -> u64 { 0 }
 }
 
 pub const INT_END_DETECT: u32 = 1 << 3;
@@ -61,6 +67,9 @@ struct Program<const N: usize> {
     cmd: [u32; N],
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     external_clock_config: Option<u32>,
+    /// Ticks a device holds SCL low before the next step; `timed_out` when that step is TIME_OUT instead.
+    stretch: u64,
+    timed_out: bool,
 }
 
 impl I2c { pub fn new() -> Self { Self::with_slots() } }
@@ -70,9 +79,21 @@ impl I2c<16> { pub fn new_classic() -> Self { Self::with_slots() } }
 macro_rules! i2c_impl { ($n:literal) => {
 impl I2c<$n> {
     fn with_slots() -> Self {
-        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], external_clock_config: None }),
+        I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], external_clock_config: None, stretch: 0, timed_out: false }),
               devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
               command_index: 0, byte_index: 0, slave_configured: false, slave_addressed: false, slave_rw: false }
+    }
+    fn idle(&mut self) {
+        self.remaining = None; self.cur.clear(); self.expect_addr = false;
+        self.program.stretch = 0; self.program.timed_out = false;
+    }
+    /// Peripheral reset line (SYSTEM_PERIP_RST_EN0.I2C_EXTn_RST): stops any held transaction and
+    /// clears registers, FIFOs, commands and interrupts; attached devices, pins and PCR clock stay.
+    pub fn reset(&mut self) {
+        self.idle();
+        self.regs = RegRam::new(); self.tx.clear(); self.rx.clear(); self.int_raw = 0; self.int_ena = 0;
+        self.program.cmd = [0; $n]; self.nack = false; self.command_index = 0; self.byte_index = 0;
+        self.slave_configured = false; self.slave_addressed = false; self.slave_rw = false;
     }
     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
     pub fn set_external_clock_config(&mut self, config: Option<u32>) { self.program.external_clock_config = config; }
@@ -145,7 +166,7 @@ impl I2c<$n> {
                 let reset_mask = if $n == 16 { 0 } else { 1 << 10 };
                 let reset = v & reset_mask != 0;
                 self.regs.write(off, v & !((1 << 5) | reset_mask));
-                if reset { self.remaining = None; self.cur.clear(); self.expect_addr = false; self.nack = false; }
+                if reset { self.idle(); self.nack = false; }
                 // In slave personality (SLAVE_ADDR programmed, MS_MODE bit 4 clear in this
                 // write) TRANS_START starts nothing: the host's addressing clocks the FIFOs
                 // (classic has no SLV_TX_AUTO_START_EN; hal i2c_ll_slave_enable_auto_start is
@@ -159,6 +180,8 @@ impl I2c<$n> {
             0x28 => self.int_ena = v,
             0x58..=0x74 => self.program.cmd[((off - 0x58) / 4) as usize] = v & !(1 << 31),
             0x78..=0x94 if $n == 16 => self.program.cmd[((off - 0x58) / 4) as usize] = v & !(1 << 31),
+            // SCL_SP_CONF.SCL_RST_SLV_EN (bit 0) is R/W/SC on S3/C3/C6; clears at once here.
+            0x80 if $n == 8 => self.regs.write(off, v & !1),
             _ => self.regs.write(off, v),
         }
     }
@@ -225,12 +248,30 @@ impl I2c<$n> {
     // nominal 20 MHz RC clock; this model does not reproduce oscillator calibration.
     fn clock_ticks(&self, cycles: u64) -> u64 {
         let c = self.program.external_clock_config.unwrap_or_else(|| self.regs.read(0x54));
-        let a = u64::from((c >> 8) & 63);
-        let b = u64::from((c >> 14) & 63);
+        let a = u128::from((c >> 8) & 63);
+        let b = u128::from((c >> 14) & 63);
         let denominator = a.max(1);
-        let divisor = (u64::from(c & 255) + 1) * denominator + if a > 0 { b } else { 0 };
+        let divisor = (u128::from(c & 255) + 1) * denominator + if a > 0 { b } else { 0 };
         let hz = if c & (1 << 20) != 0 { 17_500_000 } else { 40_000_000 };
-        (cycles * divisor * 80_000_000).div_ceil(hz * denominator).max(1)
+        // u128: a 2^31-cycle timeout through the largest divider overflows u64 before the division.
+        u64::try_from((u128::from(cycles) * divisor * 80_000_000).div_ceil(hz * denominator)).unwrap_or(u64::MAX).max(1)
+    }
+
+    fn hold_ticks(&mut self, ns: u64) {
+        if $n == 16 || ns == 0 { return; }
+        let want = (u128::from(ns) * 80_000_000).div_ceil(1_000_000_000);
+        let want = u64::try_from(want).unwrap_or(u64::MAX).max(1);
+        let to = self.regs.read(0x0c);
+        let limit = if to & (1 << 31) != 0 {
+            let cyc = u64::from(to & 0x7fff_ffff).max(1);
+            Some(self.clock_ticks(cyc))
+        } else { None };
+        if let Some(lim) = limit.filter(|&lim| want > lim) {
+            self.program.stretch = lim;
+            self.program.timed_out = true;
+        } else {
+            self.program.stretch = self.program.stretch.max(want);
+        }
     }
 
     // Inferred byte/ACK timing, not measured on hardware. IDF v5.5.4
@@ -241,6 +282,10 @@ impl I2c<$n> {
     // S3 i2c_reg.h:16-26, 932-1006 gives 9-bit periods and 7-bit wait-high.
     fn schedule(&mut self) {
         if usize::from(self.command_index) >= $n { self.remaining = None; return; }
+        if self.program.stretch != 0 {
+            self.remaining = Some(self.program.stretch);
+            return;
+        }
         let mask = 0x1ff;
         let cycles = match self.op() {
             1 | 3 if self.program.cmd[usize::from(self.command_index)] & 255 != 0 => {
@@ -279,6 +324,15 @@ impl I2c<$n> {
     }
 
     fn step(&mut self) {
+        if self.program.stretch != 0 {
+            self.program.stretch = 0;
+            if self.program.timed_out {
+                self.program.timed_out = false;
+                self.int_raw |= INT_TIMEOUT;
+                self.idle();
+            }
+            return;
+        }
         let i = usize::from(self.command_index);
         let c = self.program.cmd[i];
         let n = c as u8;
@@ -300,11 +354,15 @@ impl I2c<$n> {
                 } else {
                     if self.log { eprintln!("[i2c]   write {b:#04x}"); }
                     let mut ack = false;
+                    let mut hold = 0u64;
                     for &k in &self.cur {
                         let (addr, device) = &mut self.devices[k];
+                        hold = hold.max(device.stretch_before_ack_ns(b));
                         ack |= device.write(b);
+                        hold = hold.max(device.stretch_ns());
                         *addr = device.address(*addr);
                     }
+                    if hold != 0 { self.hold_ticks(hold); }
                     ack
                 };
                 if !ack && c & (1 << 8) != 0 {
@@ -317,7 +375,12 @@ impl I2c<$n> {
             }
             3 if self.byte_index < n => {
                 let mut b = 0xff;
-                for &k in &self.cur { b &= self.devices[k].1.read(); }
+                let mut hold = 0u64;
+                for &k in &self.cur {
+                    b &= self.devices[k].1.read();
+                    hold = hold.max(self.devices[k].1.stretch_ns());
+                }
+                if hold != 0 { self.hold_ticks(hold); }
                 if self.log { eprintln!("[i2c]   read  {b:#04x}"); }
                 if self.rx.len() < 32 { self.rx.push_back(b); }
                 self.byte_index += 1;
@@ -432,5 +495,51 @@ mod classic_tests {
         let mut buf = [0u8; 2];
         assert_eq!(s.slave_host_read(0x30, &mut buf), Some(1));
         assert_eq!(buf[0], 0x5a);
+    }
+}
+
+#[cfg(test)]
+mod stretch_tests {
+    use super::*;
+    struct Stretcher { after_ns: u64, before_ns: u64, got: Vec<u8> }
+    impl I2cDevice for Stretcher {
+        fn write(&mut self, b: u8) -> bool { self.got.push(b); true }
+        fn read(&mut self) -> u8 { 0xab }
+        fn stretch_ns(&mut self) -> u64 { self.after_ns }
+        fn stretch_before_ack_ns(&mut self, _byte: u8) -> u64 { self.before_ns }
+    }
+    fn run_write(i2c: &mut I2c, byte: u8) {
+        i2c.write(0x58, 6 << 11);                      // RSTART
+        i2c.write(0x5c, (1 << 11) | (1 << 8) | 2);     // WRITE 2 bytes (addr + data)
+        i2c.write(0x60, 2 << 11);                      // STOP
+        i2c.write(0x1c, 0x42 << 1);                    // addr W
+        i2c.write(0x1c, byte as u32);
+        i2c.write(0x04, (1 << 4) | (1 << 5));          // MS_MODE | TRANS_START
+    }
+    #[test]
+    fn clock_stretch_holds_and_timeout_fires_when_exceeded() {
+        let mut i2c = I2c::new();
+        i2c.attach(0x42, Box::new(Stretcher { after_ns: 1_000, before_ns: 0, got: Vec::new() }));
+        i2c.write(0x0c, (1 << 31) | 20); // short timeout (< 1000 ns at 40 MHz)
+        run_write(&mut i2c, 0x55);
+        for _ in 0..20 {
+            if i2c.int_raw & INT_TIMEOUT != 0 { break; }
+            Device::tick(&mut i2c, 20);
+        }
+        assert_ne!(i2c.int_raw & INT_TIMEOUT, 0, "stretch exceeding timeout raises INT_TIMEOUT");
+        assert!(!i2c.is_active());
+        i2c.reset();
+        assert_eq!(i2c.int_raw, 0);
+        assert!(i2c.has_device(0x42), "reset keeps attached devices");
+    }
+    #[test]
+    fn clock_stretch_within_timeout_completes() {
+        let mut i2c = I2c::new();
+        i2c.attach(0x42, Box::new(Stretcher { after_ns: 200, before_ns: 100, got: Vec::new() }));
+        i2c.write(0x0c, (1 << 31) | 10_000);
+        run_write(&mut i2c, 0x77);
+        Device::tick(&mut i2c, 10_000);
+        assert_eq!(i2c.int_raw & INT_TIMEOUT, 0);
+        assert_ne!(i2c.int_raw & INT_TRANS_COMPLETE, 0);
     }
 }
