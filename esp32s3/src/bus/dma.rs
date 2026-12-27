@@ -278,7 +278,7 @@ impl SocBus {
     /// `gather_out`/`scatter`), and a faulted gather stages an empty preset (the frame
     /// pads with ones) plus OUT_DSCR_ERR, as the classic pump's fault path does.
     #[inline(always)]
-    pub(super) fn gpspi_slave_dma_step(&mut self) {
+    pub fn gpspi_slave_dma_step(&mut self) {
         if self.periph.spi2.slave_dma_busy() { self.gpspi_slave_dma_one(2); }
         if self.periph.spi3.slave_dma_busy() { self.gpspi_slave_dma_one(3); }
     }

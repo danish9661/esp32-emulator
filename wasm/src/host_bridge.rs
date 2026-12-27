@@ -1108,6 +1108,15 @@ fn esp32_bus(e: &mut Emu) -> Option<&mut esp32::bus::SocBus> {
     }
 }
 
+/// ESP32-C3 bus for the guest I2C/SPI slave bridge seams.
+fn esp32c3_bus(e: &mut Emu) -> Option<&mut esp32c3::bus::SocBus> {
+    use super::machine::MachineKind;
+    match &mut e.m {
+        MachineKind::C3(m) => Some(&mut m.bus),
+        _ => None,
+    }
+}
+
 /// ESP32-C6 bus for the SLC bridge seam (`esp32sim_bridge_slc_*`): the C6 mounts the
 /// shared-core SDIO slave, whose bus forwards (`slc_host_push`/`slc_host_peek_len`/
 /// `slc_take_host_packet`) mirror the classic arm's queue shapes. `None` on every
@@ -1539,13 +1548,28 @@ pub unsafe extern "C" fn esp32sim_bridge_i2c_slave_write(e: *mut Emu, bus: u32, 
     if bus > 1 || addr > 127 || len > 65_536 || (len > 0 && ptr.is_null()) { return 1; }
     // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
     let emu = unsafe { &mut *e };
-    let Some(b) = esp32_bus(emu) else { return 1 };
     // SAFETY: the caller supplies a readable buffer of `len` bytes.
     let data = unsafe { bytes(ptr, len) };
-    if b.periph.i2c[bus as usize].slave_host_write(addr as u16, data) {
-        b.irq_dirty = true;
-        0
-    } else { 1 }
+    let ok = if let Some(b) = esp32_bus(emu) {
+        let r = b.periph.i2c[bus as usize].slave_host_write(addr as u16, data);
+        if r { b.irq_dirty = true; } r
+    } else if let Some(b) = esp32s3_bus(emu) {
+        let r = b.periph.i2c[bus as usize].slave_host_write(addr as u16, data);
+        if r { b.irq_dirty = true; } r
+    } else if let Some(b) = esp32c3_bus(emu) {
+        if bus != 0 { return 1; }
+        let r = b.periph.i2c.slave_host_write(addr as u16, data);
+        if r { b.irq_dirty = true; } r
+    } else if let Some(b) = esp32c6_bus(emu) {
+        if bus != 0 { return 1; }
+        let r = b.periph.i2c.slave_host_write(addr as u16, data);
+        if r { b.irq_dirty = true; } r
+    } else if let Some(b) = esp32c5_bus(emu) {
+        if bus != 0 { return 1; }
+        let r = b.periph.i2c.slave_host_write(addr as u16, data);
+        if r { b.irq_dirty = true; } r
+    } else { false };
+    if ok { 0 } else { 1 }
 }
 
 /// Guest I2C-slave host read (classic ESP32): copy up to `cap` bytes the guest
@@ -1563,11 +1587,21 @@ pub unsafe extern "C" fn esp32sim_bridge_i2c_slave_read(e: *mut Emu, bus: u32, a
     let out = unsafe { std::slice::from_raw_parts_mut(ptr, cap as usize) };
     // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
     let emu = unsafe { &mut *e };
-    let Some(b) = esp32_bus(emu) else { return 0 };
-    match b.periph.i2c[bus as usize].slave_host_read(addr as u16, out) {
-        Some(n) => { b.irq_dirty = true; n as u32 }
-        None => 0,
-    }
+    let res = if let Some(b) = esp32_bus(emu) {
+        b.periph.i2c[bus as usize].slave_host_read(addr as u16, out).inspect(|_| { b.irq_dirty = true; })
+    } else if let Some(b) = esp32s3_bus(emu) {
+        b.periph.i2c[bus as usize].slave_host_read(addr as u16, out).inspect(|_| { b.irq_dirty = true; })
+    } else if let Some(b) = esp32c3_bus(emu) {
+        if bus != 0 { return 0; }
+        b.periph.i2c.slave_host_read(addr as u16, out).inspect(|_| { b.irq_dirty = true; })
+    } else if let Some(b) = esp32c6_bus(emu) {
+        if bus != 0 { return 0; }
+        b.periph.i2c.slave_host_read(addr as u16, out).inspect(|_| { b.irq_dirty = true; })
+    } else if let Some(b) = esp32c5_bus(emu) {
+        if bus != 0 { return 0; }
+        b.periph.i2c.slave_host_read(addr as u16, out).inspect(|_| { b.irq_dirty = true; })
+    } else { None };
+    res.map_or(0, |n| n as u32)
 }
 
 /// Guest GP-SPI-slave host transfer (classic ESP32, hosts 2/3): deliver one MOSI
@@ -1591,13 +1625,32 @@ pub unsafe extern "C" fn esp32sim_bridge_spi_slave_transfer(e: *mut Emu, host: u
     let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, out_cap as usize) };
     // SAFETY: the ABI caller guarantees exclusive access to a live emulator.
     let emu = unsafe { &mut *e };
-    let Some(b) = esp32_bus(emu) else { return -1 };
-    b.spi_slave_dma_step(); // stage any OUTLINK preset before the frame clocks
-    let Some(miso) = b.periph.spi[(host - 2) as usize].slave_host_transfer(mosi) else { return -1 };
+    let Some(miso) = (if let Some(b) = esp32_bus(emu) {
+        b.spi_slave_dma_step(); // stage any OUTLINK preset before the frame clocks
+        let m = b.periph.spi[(host - 2) as usize].slave_host_transfer(mosi);
+        if m.is_some() { b.spi_slave_dma_step(); b.irq_dirty = true; }
+        m
+    } else if let Some(b) = esp32s3_bus(emu) {
+        b.gpspi_slave_dma_step();
+        let spi = if host == 2 { &mut b.periph.spi2 } else { &mut b.periph.spi3 };
+        let m = spi.slave_host_transfer(mosi);
+        if m.is_some() { b.gpspi_slave_dma_step(); b.irq_dirty = true; }
+        m
+    } else if let Some(b) = esp32c3_bus(emu) {
+        if host != 2 { return -1; }
+        b.spi2_slave_dma_step();
+        let m = b.periph.spi2.slave_host_transfer(mosi);
+        if m.is_some() { b.spi2_slave_dma_step(); b.irq_dirty = true; }
+        m
+    } else if let Some(b) = esp32c6_bus(emu) {
+        if host != 2 { return -1; }
+        b.spi2_slave_dma_step();
+        let m = b.periph.spi2.slave_host_transfer(mosi);
+        if m.is_some() { b.spi2_slave_dma_step(); b.irq_dirty = true; }
+        m
+    } else { None }) else { return -1 };
     let n = miso.len().min(out.len());
     out[..n].copy_from_slice(&miso[..n]);
-    b.spi_slave_dma_step(); // drain staged MOSI through INLINK, if DMA mode
-    b.irq_dirty = true;
     n as i32
 }
 

@@ -355,7 +355,7 @@ impl SocBus {
     /// gather stages an empty preset plus OUT_DSCR_ERR, as `spi2_dma_step` faults a master.
     #[cold]
     #[inline(never)]
-    fn spi2_slave_dma_step(&mut self) {
+    pub fn spi2_slave_dma_step(&mut self) {
         if self.periph.spi2.slave_dma_prepare_needed() {
             if let Some(ch) = self.periph.gdma.gdma.out_channel_for(0) {
                 let want = self.periph.spi2.slave_dma_tx_len();
