@@ -76,8 +76,8 @@ fn lp_wdt_config_storage_and_date() {
 fn lp_i2c_mounted_controller_semantics() {
     let mut b = SocBus::new(1024, [0; 6]);
     // LP_I2C is mounted on block 0xb1 @ 0x800..=0xbff (0x600B_1800) using the shared I2c controller.
-    b.write32(LP_I2C + 0x00, 0x123).unwrap();
-    assert_eq!(b.read32(LP_I2C + 0x00).unwrap(), 0x123, "SCL_LOW_PERIOD round-trip");
+    b.write32(LP_I2C, 0x123).unwrap();
+    assert_eq!(b.read32(LP_I2C).unwrap(), 0x123, "SCL_LOW_PERIOD round-trip");
     // INT_RAW (+0x20) is driven by controller state, not plain storage.
     b.write32(LP_I2C + 0x20, 0xffff_ffff).unwrap();
     assert_eq!(b.read32(LP_I2C + 0x20).unwrap(), 0, "INT_RAW is hardware-set only");
