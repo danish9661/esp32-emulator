@@ -334,9 +334,8 @@ claimed for the new families.
   CMD17/CMD24 round-trip, wild-sector 64 MiB cap). Browser SD-SPI cards
   eject/re-insert at runtime on a running guest (esp-emulator parity,
   FE pick `3d9a2e85`). SDMMC host wired on
-  classic at 0x3ff68000 (`SdmmcLayout::Esp32`, source 37) with a CMD0/CMD8
-  register-level proof; the classic bus DMA run/route integration is deferred
-  (the S3 bus drives `run`; classic proof drives it per-peripherally). S31 SDMMC×2 mounts the shared
+  classic at 0x3ff68000 (`SdmmcLayout::Esp32`, source 37) with bus DMA `run_sdmmc()`
+  and route integration (`esp32/src/bus.rs`). S31 SDMMC×2 mounts the shared
   P4-layout model at 0x20342000 with IDMAC proof (CMD0/8 both slots, CMD17 read). Browser SDMMC cell PASSes on S3
   (esp32sim-sdmmc-s3, IDMAC byte-exact); classic/S31 browser cells are
   attach/run now wired engine-side with native byte-exact CMD24/CMD17 tests;
@@ -396,8 +395,9 @@ and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). The SDIO s
   frames over the 64-byte W-register PIO window via `slave_host_transfer`;
   DMA-mode streaming is modelled on classic (OUTLINK/INLINK staging,
   uncapped DLEN, 64 KiB cap; 256-byte frame proven), and wasm bridge seams
-  expose classic slave host transfers (`esp32sim_bridge_i2c_slave_*`,
-  `..._spi_slave_transfer`, `..._slc_host_push`/`..._slc_take`; other chips
+  expose guest I2C/SPI slave host transfers across classic, S3, C3, C6 (and
+  C5 for I2C; SLC across classic/C6/C5/C61): `esp32sim_bridge_i2c_slave_*`,
+  `..._spi_slave_transfer`, `..._slc_host_push`/`..._slc_take` (unmounted chips
   return error codes, named in code). Shared-model slave DMA streaming is implemented on S3/C3/C6 too
   (bus-level pumps gathering the OUT preset and scattering MOSI through
   GDMA IN descriptors; 256-byte frames proven end-to-end, DMA-off frames
@@ -689,9 +689,7 @@ Items 1-19 from the first classic catalog pass (159 types), plus items
 | 18 | lib-webserver browser compile | FIXED — TU-pool workers never received lib packs (`state.packSpecs` was core-only, so `Network.h` from the packed WiFi extension was missing in pool TUs); pool init now ships lib pack specs. `lib-webserver` PASS in-browser (WEBSERVER_UP, 0 backend hits). |
 | 20 | SDIO hosted links (classic SLC) | PARTIAL — packet transport modelled (descriptor DMA walk, host queues, doorbell/tokens; TX/RX_DONE+EOF, errors latched safely, full host queue holds the completed packet (owner kept, no DONE) until drained, ROM download-boot park preserved). Peer SDIO host CMD5/52/53 data phases + SLCHOST status subset modelled at the queue seam (PF_DATA peek modelled; RD_RETRY trigger, APBWIN window access, CIS serving
 and function-2 FIFO remain BLOCKED-deferred in the `ClassicSlc` doc). S3 SDIO slave documented-unsupported → matrix N/A (master-only per Espressif; no SLC register map in IDF v5.5.4/v6.1/TRM/ROM/QEMU/PACs, four passes; evidence-complete in `esp-periph/src/sdio.rs`). |
-| 21 | Guest I2C/SPI slave peripherals | PASS (model level) — guest I2C-slave in the shared model (classic + S3/C3/C6 mounts, host write/read/NACK proven); guest GP-SPI-slave on classic (PIO + DMA streaming) and in the shared gpspi model for S3/C3/C6 (PIO full-duplex + DMA streaming bus pumps, 256 B frames proven). Wasm bridge seams are classic-only (other chips return error codes, named in code); HD slave command decode modelled incl. sub-byte cmd/addr phases, DIO/QIO line
-modifiers and pin-level lane capture (`HdLaneFrame` seam + S3 bus pump; the wasm
-wasm bridge export `esp32sim_bridge_spi_slave_transfer_hd_lanes` implemented (S3-only; frontend runner wiring landed — `esp32sc-spi-hd` cell PASS (exact QIO lane readback both directions))). |
+| 21 | Guest I2C/SPI slave peripherals | PASS (model + WASM bridge) — guest I2C-slave in the shared model (classic + S3/C3/C6/C5 mounts, host write/read/NACK proven); guest GP-SPI-slave on classic (PIO + DMA streaming) and in the shared gpspi model for S3/C3/C6 (PIO full-duplex + DMA streaming bus pumps, 256 B frames proven). Wasm bridge seams `esp32sim_bridge_i2c_slave_*` now dispatch across classic/S3/C3/C6/C5 and `esp32sim_bridge_spi_slave_transfer` across classic/S3/C3/C6 (unmounted chips return error codes, named in code); HD slave command decode modelled incl. sub-byte cmd/addr phases, DIO/QIO line modifiers and pin-level lane capture (`HdLaneFrame` seam + S3 bus pump; `esp32sim_bridge_spi_slave_transfer_hd_lanes` implemented, S3-only; `esp32sc-spi-hd` cell PASS (exact QIO lane readback both directions)). |
 | 19 | USB on classic (USB-OTG device) | N-A-BY-SILICON — the original ESP32 has no USB-OTG peripheral: IDF v5.5.4 `soc/esp32` `reg_base.h` has no `DR_REG_USB_BASE`, `soc_caps.h` has zero USB hits (vs S3 `SOC_USB_OTG_SUPPORTED=1`), no `usb_dwc` headers or `ETS_USB*` source under `soc/esp32`, and `Dwc2Config` offers only P4/S3 instances. Nothing to wire; `esp32/src/usb.rs` intentionally does not exist. |
 
 Also open, outside the numbered items: the variant browser cells marked ⏳
