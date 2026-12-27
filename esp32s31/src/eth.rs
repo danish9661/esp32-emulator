@@ -71,9 +71,8 @@
 //!   gmac_reg.h:3824,3847,3860). Generation: PMTIS from the PMT latch below,
 //!   RGSMIIIS on a PHY-link seam change (cleared by reading the
 //!   SGMII/RGMII/SMII status register at +0xd8, gmac_reg.h:2011,1165-1166).
-//!   TSIS (target-time vs a sec/ns timebase we do not model), LPIIS (no LPI
-//!   state machine here), PCS/MMC/GPI sources (interfaces absent) are not
-//!   generated. Named gaps.
+//!   TSIS (target-time vs a sec/ns timebase we do not model), PCS/MMC/GPI
+//!   sources (interfaces absent) are not generated. Named gaps.
 //! - Burst length 32 intentionally undefined and descriptor alignment 8 on the S31 ll
 //!   (emac_ll.h:86,95): register-level only, no effect here.
 //! - Pause flow control (FLOWCONTROL +0x18, gmac_reg.h:623): RX PAUSE decode
@@ -112,8 +111,14 @@
 //!   PWRDWN (:946) drops all frames in `push_rx` after the wake notes; a
 //!   latched wake self-clears PWRDWN (gmac_reg.h:939-941, S31-specific vs
 //!   classic) and the wake frame is consumed without queueing.
-//! - LPI state machine: not in this subset — the LPI registers are storage.
-//!   Named gap.
+//! - LPI (LPI CSR +0x30 gmac_reg.h:1024, LPI TIMERS +0x34 :1135): TX+RX state
+//!   machines step once per `eth_step` (1 step = 1 LS/TW unit, same cadence
+//!   choice as pause holdoff). TX enters under LPIEN (:1090) + link up (PLS
+//!   :1098) after LS idle steps; exit triggers on activity, LPIEN clear or link
+//!   loss, setting TLPIEX after TW steps (and autoclearing LPIEN under LPITXA
+//!   on TX activity). RX mirrors partner LPI while link is up and no frames are
+//!   accepted. TLPIEN/TLPIEX/RLPIEN/RLPIEX are clear-on-read and drain LPIIS;
+//!   LPIIS mirrors into DMA STATUS GLPII (bit30) and source 98.
 //! - DA/SA filtering (FRAMEFILTER +0x04, gmac_reg.h:337): promiscuous bit0
 //!   (:344) or receive-all bit31 (:497) pass all (checked first, so they also
 //!   bypass the SA stage); broadcast passes unless DBF bit5 (:393); multicast
@@ -268,9 +273,22 @@ const PTP_EN_TS4ALL: u32 = 1 << 8;
 // 0x34 (:1135), INTSTATUS 0x38 (:1161), INTMASK 0x3c (:1287).
 const MAC_PMT_RWUFFR: u32 = 0x28;
 const MAC_PMT_CSR: u32 = 0x2c;
+const MAC_LPI_CSR: u32 = 0x30; // LPI_CONTROL_STATUS (gmac_reg.h:1024)
+const MAC_LPI_TIMERS: u32 = 0x34; // LPI_TIMERS_CONTROL (gmac_reg.h:1135)
 const MAC_INTS: u32 = 0x38;
 const MAC_INTMASK: u32 = 0x3c;
 const MAC_RGMII_STS: u32 = 0xd8; // SGMII/RGMII/SMII Control and Status (gmac_reg.h:2011)
+// LPI CSR bits (gmac_reg.h:1024-1134; emac_mac_struct.h gmaclpi_crs:160-171):
+const LPI_TLPIEN: u32 = 1 << 0; // clear-on-read
+const LPI_TLPIEX: u32 = 1 << 1; // clear-on-read
+const LPI_RLPIEN: u32 = 1 << 2; // clear-on-read
+const LPI_RLPIEX: u32 = 1 << 3; // clear-on-read
+const LPI_TLPIST: u32 = 1 << 8; // transmitting LPI pattern
+const LPI_RLPIST: u32 = 1 << 9; // receiving LPI pattern
+const LPI_LPIEN: u32 = 1 << 16; // TX LPI enable
+const LPI_PLS: u32 = 1 << 17; // PHY link status, composed from phy_link
+const LPI_LPITXA: u32 = 1 << 19; // autoclear lpien on TX-activity exit
+const LPI_COR_MASK: u32 = LPI_TLPIEN | LPI_TLPIEX | LPI_RLPIEN | LPI_RLPIEX;
 // pmt_csr bits (gmac_reg.h:946-1017): pwrdwn0, mgkpkten1, rwkpkten2,
 // mgkprcvd5, rwkprcvd6, glblucast9, rwkptr[28:24], rwkfiltrst31.
 const PMT_PWRDN: u32 = 1 << 0;
@@ -355,6 +373,15 @@ pub struct S31Emac {
     rwk_ctrl: u32,           // ptr4 lanes: bit8f enable, bit8f+3 multicast-only
     rwk_offsets: u32,        // ptr5 packed byte lanes: filter f offset at bits[8f+7:8f]
     rwk_crcs: [u16; 4],      // ptr6 (f0 lo, f1 hi) + ptr7 (f2 lo, f3 hi) CRC16s
+    act_rx: bool,            // RX frame accepted since last lpi_step
+    lpi_idle: u32,           // TX consecutive idle eth_steps toward LS
+    lpi_in: bool,            // TX LPI pattern active (tlpist)
+    lpi_exiting: bool,       // TX TW countdown running after exit trigger
+    lpi_exit_left: u32,
+    rlpi_idle: u32,          // RX consecutive idle eth_steps toward LS
+    rlpi_in: bool,           // RX LPI pattern active (rlpist)
+    rlpi_exiting: bool,      // RX TW countdown running after exit trigger
+    rlpi_exit_left: u32,
     tx_out: Vec<Vec<u8>>, // host-bound frames (Soc take_ethernet_frames merges these)
     rx_in: Vec<Vec<u8>>,  // host-injected frames awaiting RX descriptors
 }
@@ -367,10 +394,13 @@ impl Default for S31Emac {
 
 impl S31Emac {
     pub fn new() -> Self {
-        let mut e = Self { dma: RegRam::new(), mac: RegRam::new(), status: 0, tx_cur: 0, rx_cur: 0, tx_poll: false, rx_poll: false, tx_suspended: false, rx_suspended: false, clock: 0, relay: false, phy_regs: [0; 32], phy_link: true, pause_frames: 0, pause_tx_frames: 0, pause_gen_asserted: false, plt_left: 0, pause_quanta: 0, ts_counter: 0, ts_tx_snapshot: 0, ts_rx_snapshot: 0, pmt_magic_frames: 0, pmt_wakeup_frames: 0, rwk_ptr: 0, rwk_masks: [0; 4], rwk_ctrl: 0, rwk_offsets: 0, rwk_crcs: [0; 4], tx_out: Vec::new(), rx_in: Vec::new() };
+        let mut e = Self { dma: RegRam::new(), mac: RegRam::new(), status: 0, tx_cur: 0, rx_cur: 0, tx_poll: false, rx_poll: false, tx_suspended: false, rx_suspended: false, clock: 0, relay: false, phy_regs: [0; 32], phy_link: true, pause_frames: 0, pause_tx_frames: 0, pause_gen_asserted: false, plt_left: 0, pause_quanta: 0, ts_counter: 0, ts_tx_snapshot: 0, ts_rx_snapshot: 0, pmt_magic_frames: 0, pmt_wakeup_frames: 0, rwk_ptr: 0, rwk_masks: [0; 4], rwk_ctrl: 0, rwk_offsets: 0, rwk_crcs: [0; 4], act_rx: false, lpi_idle: 0, lpi_in: false, lpi_exiting: false, lpi_exit_left: 0, rlpi_idle: 0, rlpi_in: false, rlpi_exiting: false, rlpi_exit_left: 0, tx_out: Vec::new(), rx_in: Vec::new() };
         e.phy_seed();
         e.mac.write(MAC_CONFIG, MAC_DUPLEX);
         e.mac.write(MAC_ADDR0HI, 1 << 31); // address_enable0 always set
+        // DWC GMAC LPI_TIMERS reset default: lpi_ls_timer[25:16] = 0x3e8 (1000 ms,
+        // gmac_reg.h:1135ff) so idle RX does not enter LPI on the very first step.
+        e.mac.write(MAC_LPI_TIMERS, 0x03e8_0000);
         e
     }
 
@@ -805,6 +835,104 @@ impl S31Emac {
         self.status |= bits & ST_EVENTS;
     }
 
+    fn lpi_set(&mut self, set: u32, clear: u32) {
+        let v = self.mac.read(MAC_LPI_CSR);
+        self.mac.write(MAC_LPI_CSR, (v | set) & !clear);
+    }
+
+    fn lpi_raise_int(&mut self) {
+        let v = self.mac.read(MAC_INTS);
+        self.mac.write(MAC_INTS, v | INTS_LPIIS);
+    }
+
+    fn lpi_sync(&mut self) {
+        if self.mac.read(MAC_LPI_CSR) & LPI_COR_MASK == 0 {
+            let ints = self.mac.read(MAC_INTS);
+            self.mac.write(MAC_INTS, ints & !INTS_LPIIS);
+        }
+    }
+
+    /// LPI TX+RX state machines, once per eth_step after eth_tx/eth_rx.
+    fn lpi_step(&mut self, tx_activity: bool) {
+        let rx_activity = std::mem::take(&mut self.act_rx);
+        let csr = self.mac.read(MAC_LPI_CSR);
+        let lpien = csr & LPI_LPIEN != 0;
+        let timers = self.mac.read(MAC_LPI_TIMERS);
+        let tw = timers & 0xffff;
+        let ls = (timers >> 16) & 0x3ff;
+        if self.lpi_in {
+            if !self.phy_link || !lpien || tx_activity || rx_activity {
+                self.lpi_in = false;
+                self.lpi_set(0, LPI_TLPIST);
+                if tx_activity && lpien && csr & LPI_LPITXA != 0 {
+                    self.lpi_set(0, LPI_LPIEN);
+                }
+                self.lpi_idle = 0;
+                if tw == 0 {
+                    self.lpi_set(LPI_TLPIEX, 0);
+                    self.lpi_raise_int();
+                } else {
+                    self.lpi_exit_left = tw;
+                    self.lpi_exiting = true;
+                }
+            }
+        } else if self.lpi_exiting {
+            self.lpi_exit_left = self.lpi_exit_left.saturating_sub(1);
+            if self.lpi_exit_left == 0 {
+                self.lpi_exiting = false;
+                self.lpi_set(LPI_TLPIEX, 0);
+                self.lpi_raise_int();
+                self.lpi_idle = 0;
+            }
+        } else if !lpien || !self.phy_link || tx_activity || rx_activity {
+            self.lpi_idle = 0;
+        } else {
+            self.lpi_idle = self.lpi_idle.saturating_add(1);
+            if self.lpi_idle >= ls {
+                self.lpi_in = true;
+                self.lpi_idle = 0;
+                self.lpi_set(LPI_TLPIEN | LPI_TLPIST, 0);
+                self.lpi_raise_int();
+            }
+        }
+        if self.rlpi_in && csr & LPI_RLPIST == 0 {
+            self.rlpi_in = false;
+            self.rlpi_idle = 0;
+        }
+        if self.rlpi_in {
+            if !self.phy_link || rx_activity {
+                self.rlpi_in = false;
+                self.lpi_set(0, LPI_RLPIST);
+                self.rlpi_idle = 0;
+                if tw == 0 {
+                    self.lpi_set(LPI_RLPIEX, 0);
+                    self.lpi_raise_int();
+                } else {
+                    self.rlpi_exit_left = tw;
+                    self.rlpi_exiting = true;
+                }
+            }
+        } else if self.rlpi_exiting {
+            self.rlpi_exit_left = self.rlpi_exit_left.saturating_sub(1);
+            if self.rlpi_exit_left == 0 {
+                self.rlpi_exiting = false;
+                self.lpi_set(LPI_RLPIEX, 0);
+                self.lpi_raise_int();
+                self.rlpi_idle = 0;
+            }
+        } else if !self.phy_link || rx_activity {
+            self.rlpi_idle = 0;
+        } else {
+            self.rlpi_idle = self.rlpi_idle.saturating_add(1);
+            if self.rlpi_idle >= ls {
+                self.rlpi_in = true;
+                self.rlpi_idle = 0;
+                self.lpi_set(LPI_RLPIEN | LPI_RLPIST, 0);
+                self.lpi_raise_int();
+            }
+        }
+    }
+
     fn status_read(&self) -> u32 {
         let en = self.dma.read(DMA_INTEN);
         let abn = self.status & en & ABN_MASK != 0;
@@ -841,6 +969,12 @@ impl Device for S31Emac {
                     self.mac.write(off, stored);
                     self.pmt_sync();
                     (v & !(0x1f << PMT_RWKPTR_SHIFT) & !PMT_RWKFILTRST) | (self.rwk_ptr << PMT_RWKPTR_SHIFT)
+                }
+                // tlpi*/rlpi* clear on read (gmac_reg.h:1024ff); PLS composed from phy_link.
+                MAC_LPI_CSR => {
+                    self.mac.write(off, v & !LPI_COR_MASK);
+                    self.lpi_sync();
+                    if self.phy_link { v | LPI_PLS } else { v & !LPI_PLS }
                 }
                 // Reg54 read clears RGSMIIIS (gmac_reg.h:1165-1166); LNKSTS
                 // bit3 (:2033) is composed from the PHY link seam.
@@ -1060,10 +1194,13 @@ impl S31Bus {
         if !self.emac.clock_on() || !self.emac.active() {
             return;
         }
+        let tx_before = self.emac.tx_out.len();
         self.emac.ts_counter = self.emac.ts_counter.wrapping_add(1);
         self.emac.pause_gen_step();
         self.eth_tx();
         self.eth_rx();
+        let tx_activity = self.emac.tx_out.len() != tx_before;
+        self.emac.lpi_step(tx_activity);
     }
 
     fn eth_word(&mut self, addr: u32) -> Option<u32> {
@@ -1324,6 +1461,7 @@ impl S31Bus {
             self.emac.rx_suspended = false;
             self.emac.dma.write(DMA_RXCUR, self.emac.rx_cur);
             self.emac.rx_in.remove(0);
+            self.emac.act_rx = true;
             if used == 0 {
                 break;
             }
@@ -2527,5 +2665,40 @@ mod tests {
         assert_ne!(b.inner.read32(DMA + DMA_STATUS).unwrap() & ST_RI, 0, "RI bit6");
         assert!(b.inner.peripheral_irqs().sources().contains(&(crate::interrupts::EMAC_SOURCE, true)), "source 98 RI");
         assert_eq!(get_bytes(&mut b.inner, rbuf, rframe.len()), rframe, "exact RX payload in guest buffer");
+    }
+
+    #[test]
+    fn s31_lpi_tx_and_rx_entry_exit_and_cor() {
+        let mut b = S31Bus::new();
+        eth_setup(&mut b);
+        // Set LS=2, TW=1.
+        b.write32(MAC + MAC_LPI_TIMERS, (2 << 16) | 1).unwrap();
+        b.write32(MAC + MAC_LPI_CSR, LPI_LPIEN | LPI_LPITXA).unwrap();
+        // Step 1: idle=1 < LS=2, not yet in LPI.
+        b.eth_step();
+        assert_eq!(b.read32(MAC + MAC_LPI_CSR).unwrap() & (LPI_TLPIST | LPI_RLPIST), 0);
+        // Step 2: idle=2 >= LS=2 -> enters TX and RX LPI, raises INTS_LPIIS and DMA_GLPII.
+        b.eth_step();
+        assert_ne!(b.read32(MAC + MAC_INTS).unwrap() & INTS_LPIIS, 0);
+        assert_ne!(b.read32(DMA + DMA_STATUS).unwrap() & DMA_GLPII, 0);
+        let csr = b.read32(MAC + MAC_LPI_CSR).unwrap();
+        assert_ne!(csr & LPI_TLPIEN, 0);
+        assert_ne!(csr & LPI_TLPIST, 0);
+        assert_ne!(csr & LPI_RLPIEN, 0);
+        assert_ne!(csr & LPI_RLPIST, 0);
+        assert_ne!(csr & LPI_PLS, 0);
+        // Reading MAC_LPI_CSR cleared the COR bits and drained LPIIS/GLPII.
+        assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_LPIIS, 0);
+        assert_eq!(b.read32(DMA + DMA_STATUS).unwrap() & DMA_GLPII, 0);
+        // Clear LPIEN -> TX starts exiting (TW=1), clears TLPIST.
+        b.write32(MAC + MAC_LPI_CSR, csr & !LPI_LPIEN & !LPI_COR_MASK).unwrap();
+        b.eth_step();
+        assert_eq!(b.read32(MAC + MAC_LPI_CSR).unwrap() & LPI_TLPIST, 0);
+        // Next step completes TW countdown -> sets TLPIEX and raises LPIIS.
+        b.eth_step();
+        assert_ne!(b.read32(MAC + MAC_INTS).unwrap() & INTS_LPIIS, 0);
+        let csr2 = b.read32(MAC + MAC_LPI_CSR).unwrap();
+        assert_ne!(csr2 & LPI_TLPIEX, 0);
+        assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_LPIIS, 0);
     }
 }
