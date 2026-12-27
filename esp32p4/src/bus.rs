@@ -481,7 +481,7 @@ impl SocBus {
     /// one is active, even plain accesses defer, so a multi-quantum run cannot span its
     /// completion unseen.
     #[inline]
-    fn progress_active(&self) -> bool {
+    pub(crate) fn progress_active(&self) -> bool {
         self.periph.spi_exec
             || self.uart_busy
             || !self.periph.rmt.rmt.done.is_empty()

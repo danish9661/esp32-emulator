@@ -171,6 +171,17 @@ impl esp_soc::SocBus for SocBus {
         if self.periph.sdmmc.timed { return self.timed_sd_deadline(c).into_iter().chain(uart).min(); }
         match c { u32::MAX => uart, c => Some((c.max(1) as u64).min(uart.unwrap_or(u64::MAX))) }
     }
+    /// EX283: skip idle time to `next_deadline` when no untimed peripheral is active.
+    fn idle_skip_limit(&self) -> u64 {
+        if self.progress_active() || self.periph.i2s2.active() || self.periph.ledc.untimed_interrupt() || self.periph.mcpwm[0].clock_enabled || self.periph.mcpwm[1].clock_enabled {
+            return 0;
+        }
+        let mut limit = u64::from(u32::MAX >> 1);
+        if let Some(due) = self.periph.usb.sof_due() {
+            limit = limit.min(due);
+        }
+        esp_periph::whole_chunks_before(limit, <crate::soc::P4 as Soc>::IDLE_CHUNK)
+    }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     // EX133 virtual quanta: the RISC-V executor stops in front of a non-plain access
     // while armed (exec::defer_stop), so a core runs across quanta at exact device time.

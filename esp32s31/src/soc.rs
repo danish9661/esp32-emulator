@@ -2723,4 +2723,12 @@ mod tests {
         assert_eq!(now[1], 1 << 11, "routed pin sampled high; unrouted pin 44 keeps its previous (low) bit");
         assert_eq!(bus.sampled.unwrap()[1], 1 << 11, "newly routed pin rebaselined: no edge replay");
     }
+
+    #[test]
+    fn idle_skip_limit_skips_when_idle_and_stops_on_untimed_activity() {
+        let mut bus = SocBus::new(1 << 20, [0; 6]);
+        assert!(esp_soc::SocBus::idle_skip_limit(&bus) > <super::S31 as esp_soc::Soc>::IDLE_CHUNK);
+        bus.inner.sleep_mode = 1;
+        assert_eq!(esp_soc::SocBus::idle_skip_limit(&bus), 0);
+    }
 }

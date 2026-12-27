@@ -477,4 +477,12 @@ mod tests {
         bus.periph.write32(TSENS_CTRL, (1 << 22) | (6 << 14));
         assert_eq!(bus.periph.read32(TSENS_CTRL) & 0xff, expected, "host ambient survives a chip reset");
     }
+
+    #[test]
+    fn idle_skip_limit_skips_when_idle_and_stops_on_untimed_activity() {
+        let mut bus = SocBus::new(4 << 20, [0; 6]);
+        assert!(esp_soc::SocBus::idle_skip_limit(&bus) > <super::C5 as esp_soc::Soc>::IDLE_CHUNK);
+        bus.periph.mcpwm.clock_enabled = true;
+        assert_eq!(esp_soc::SocBus::idle_skip_limit(&bus), 0);
+    }
 }
