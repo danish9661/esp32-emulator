@@ -242,6 +242,7 @@ enum Hook {
 #[derive(Default)]
 pub struct Ble {
     pub session: crate::ble::peer::Session,
+    /// The keys of `kinds`, sorted: `intercept` binary-searches it before it hashes (EX280).
     pub hooks: Vec<u32>,
     kinds: HashMap<u32, Hook>,
     entry: u32,
@@ -330,6 +331,7 @@ impl Ble {
         next.kinds.insert(init + POLL, Hook::Poll);
         next.kinds.insert(init + CREATED, Hook::Created);
         next.hooks = next.kinds.keys().copied().collect();
+        next.hooks.sort_unstable();
         next.lines = std::mem::take(&mut self.lines);
         *self = next;
         Ok(())
@@ -413,7 +415,16 @@ fn take_mode<B: VhciBus>(bus: &mut B, config: u32, abi: &Abi) -> bool {
     mode.is_some()
 }
 
+/// The substitution at the core's pc, if there is one. The machine asks at every pc in a bucket of
+/// its 64-bit bloom, nearly all of them no hook (EX280): the sorted `hooks` answer those without
+/// hashing the pc.
+#[inline(always)]
 pub fn intercept<C: Core, B: VhciBus>(cpu: &mut C, bus: &mut B, redirect: impl FnOnce(&mut C, u32)) -> bool {
+    bus.ble().hooks.binary_search(&cpu.pc()).is_ok() && hit(cpu, bus, redirect)
+}
+
+#[inline(never)]
+fn hit<C: Core, B: VhciBus>(cpu: &mut C, bus: &mut B, redirect: impl FnOnce(&mut C, u32)) -> bool {
     let abi = B::abi();
     let Some(&hook) = bus.ble().kinds.get(&cpu.pc()) else {
         return false;
