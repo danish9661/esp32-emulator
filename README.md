@@ -1,11 +1,13 @@
 > **Fork notice:** This is a fork of [mikroverk/esp32sim](https://github.com/mikroverk/esp32sim)
 > (MIT License — original copyright: Joakim Eriksson, Alice, Mattia Fiumara), selectively
-> cherry-picked through upstream commit `09d66784` (2026-12-13, "Merge pull request #494 from
-> seichris/co5300-display-state-amoled175") — selected device, CLI and web commits only, not a
-> full sync.
-> This fork adds ESP32-P4, ESP32-H2 and ESP32-C61 crates, carries extensive ESP32-C5/S31
-> development (including S31 boot to a Linux shell), LP/ULP and ETM models, 802.15.4/ESP-NOW/BR-EDR
-> radios, flash-encryption/Secure-Boot/ECDSA security models, and an OpenHW frontend integration.
+> cherry-picked through upstream commit `09d66784` (2026-12-13) plus targeted backports through
+> `60e94fc3` (PRs #490, #501, #503, #506, #507, #508, #515, #516, #526, #529, #532) — selected
+> fixes and tools only, not a full sync.
+> This fork adds ESP32-P4, ESP32-H2, ESP32-H21, ESP32-H4 and ESP32-C61 crates, carries extensive
+> ESP32-C5/S31 development (including S31 boot to a Linux shell), LP/ULP and ETM models (incl. C6
+> `LP_WDT`), 802.15.4/ESP-NOW/BR-EDR radios, flash-encryption/Secure-Boot/ECDSA security models,
+> multi-chip guest I2C/SPI slave WASM bridge exports, the `esp32-emu` npm package, and an OpenHW
+> frontend integration.
 > Upstream changes are selectively cherry-picked rather than merged wholesale; support status is
 > tracked in [FEATURES.md](FEATURES.md).
 
@@ -38,6 +40,10 @@ CameraWebServer path is unsupported. See the [camera scope and example](docs/esp
 | ESP32 (classic) | 2 x Xtensa LX6 | early | LilyGO TTGO T-Display, ESP32-2432S028 "Cheap Yellow Display", AI-Thinker ESP32-CAM (raw capture), Ulanzi TC001 |
 | ESP32-P4 (rev < 3 and rev ≥ 3) | 2 x RISC-V RV32IMAFC | draft | Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 (rev ≥ 3); WiFi through an emulated ESP32-C6 co-processor on SDIO (ESP-Hosted) |
 | ESP32-S31 | 2 x RISC-V RV32IMAFC | draft | Espressif ESP-Mosaico (display, touch, WiFi, audio, IMU, keys); IDF v6.1 |
+| ESP32-C5 | RISC-V RV32IMAC | draft | Waveshare LCD-1.47, XIAO; Wi-Fi (2.4 + 5 GHz), BLE, 802.15.4, PSRAM, CLIC |
+| ESP32-C61 | RISC-V RV32IMAC | draft | console + Wi-Fi/BLE/SDIO; CLIC, 512-entry MMU, PSRAM |
+| ESP32-H2 | RISC-V RV32IMA | draft | BLE + 802.15.4 (no Wi-Fi) |
+| ESP32-H21 / ESP32-H4 | RISC-V RV32IMA / 2 x RV32IMAFC | experimental | hermetic boot only (no upstream ROM ELF yet) |
 
 ## Features
 
