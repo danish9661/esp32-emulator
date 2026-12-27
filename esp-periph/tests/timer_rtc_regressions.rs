@@ -124,10 +124,10 @@ fn rtc_watchdog_layouts_protect_feed_and_reset_at_their_own_offsets() {
         rtc.write(base + 0x18, UNLOCK);
         rtc.write(base + 4, 10);
         rtc.write(base, RESET_STAGE0);
-        rtc.wdt_tick(9);
+        rtc.wdt_tick(19);
         assert!(!rtc.sw_reset);
         rtc.write(base + 0x14, 1 << 31);
-        rtc.wdt_tick(9);
+        rtc.wdt_tick(19);
         assert!(!rtc.sw_reset, "feed restarts the stage timeout");
         rtc.write(base + 0x18, 0);
         rtc.write(base, 0);
@@ -144,7 +144,9 @@ fn rtc_watchdog_interrupt_stage_sets_the_documented_raw_bit() {
         rtc.write(base + 0x18, UNLOCK);
         rtc.write(base + 4, 5);
         rtc.write(base, (1 << 31) | (1 << 28));
-        rtc.wdt_tick(5);
+        rtc.wdt_tick(9);
+        assert_eq!(rtc.read(0x44) & (1 << 3), 0);
+        rtc.wdt_tick(1);
         assert_eq!(rtc.read(0x44) & (1 << 3), 1 << 3);
         assert!(!rtc.sw_reset);
     }
