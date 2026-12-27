@@ -222,8 +222,7 @@ claimed for the new families.
   both ways (built-in `send()` accepts H4 type 3 on established links,
   `LinkAction::Sco` queues intact type-3 packets to the guest task;
   peer sink + `Session::send_sco` injection). Remaining limits:
-  no SCO codec/clocking (CVSD/mSBC) or Setup Synchronous Connection
-  parameters, paging delay is model pacing not radio timing, and no
+  no SCO codec/clocking (CVSD/mSBC) yet (Setup/Accept/Reject Synchronous Connection HCI commands `0x0428–0x042a` are now handled with `air_mode` reporting), paging delay is model pacing not radio timing, and no
   host script feeds `send_sco` yet (forwarding hosts push type 3 via
   the pre-existing pass-through). No browser cell yet (⏳).
 - **Zigbee**: rides the same 802.15.4 radio as Thread (C6/C5/S31). The
@@ -341,8 +340,7 @@ claimed for the new families.
   attach/run now wired engine-side with native byte-exact CMD24/CMD17 tests;
   browser cells pending the final wasm rebuild.
   S31 Ethernet mounts a sourced GMAC ch0 subset (descriptor walks + relay seam +
-  pause/checksum/PMT/MAC-IRQ/DA1-7/LPI + sourced-trigger PTP latch; addr8-15 and
-  the PTP timebase are named gaps in `esp32s31/src/eth.rs`).
+  pause/checksum/PMT/MAC-IRQ/DA1-7/LPI + PTP sec/ns timebase & target-time IRQ; addr8-15 is a named gap in `esp32s31/src/eth.rs`).
 - **PSRAM**: classic window proven end-to-end natively (0x3f800000 + high
   half, all widths/pages, cache-gate faults, SPI-QPI enable); S3 SPI1 CS1
   write + MMU window proven natively against the same array. Browser PSRAM cells PASS on classic/CAM;
