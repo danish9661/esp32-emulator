@@ -255,6 +255,9 @@ impl Default for Ulp {
 }
 
 impl Ulp {
+    pub(crate) fn is_active(&self) -> bool {
+        self.state != UlpState::Disabled || self.wake_at.is_some() || self.armed || self.force_prev || self.timer_prev
+    }
     fn reset_run(&mut self, entry: u32) {
         // Each (re)start resets the FSM context; programs keep state in RTC
         // slow memory (the pulse_cnt/adc examples reload everything with LD).

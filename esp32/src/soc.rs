@@ -239,6 +239,26 @@ impl esp_soc::SocBus for SocBus {
         if !self.pins_active { return timer; }
         timer.into_iter().chain(self.board.next_deadline().map(|n| self.cpu_cycles_for_bus(n.saturating_sub(self.cycles)).max(1))).min()
     }
+    /// EX274 / EX283: skip idle time to `next_deadline` when every active classic device is bounded.
+    fn idle_skip_limit(&self) -> u64 {
+        let p = &self.periph;
+        if self.ena_hold != 0
+            || self.sleep_mode != 0
+            || self.deep_sleep
+            || self.ulp.is_active()
+            || (self.pins_active && self.board.next_deadline().is_none())
+            || p.untimed_activity()
+            || p.wifi.clock_enabled && p.wifi.link.on_air() && p.wifi.link.host_may_answer()
+        {
+            return 0;
+        }
+        let mut limit = u64::from(u32::MAX >> 1);
+        if p.wifi.clock_enabled && p.wifi.link.on_air() {
+            let quiet = p.wifi.link.quiet_until().saturating_mul(40).saturating_sub(self.cycles);
+            limit = limit.min(self.cpu_cycles_for_bus(quiet));
+        }
+        esp_periph::whole_chunks_before(limit, <crate::soc::Esp32 as Soc>::IDLE_CHUNK)
+    }
     fn irq_dirty(&mut self) -> &mut bool {
         &mut self.irq_dirty
     }

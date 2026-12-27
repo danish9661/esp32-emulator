@@ -14,6 +14,7 @@ pub struct ClassicLedc {
 }
 impl Default for ClassicLedc { fn default() -> Self { Self::new() } }
 impl ClassicLedc {
+    pub(crate) fn untimed_interrupt(&self) -> bool { self.groups.iter().any(|g| g.untimed_interrupt()) }
     pub fn new() -> Self {
         Self { groups: std::array::from_fn(|_| Ledc::new_classic()), regs: RegRam::new(), dirty: u16::MAX, clock_enabled: false,
             #[cfg(test)] tick_calls: 0 }

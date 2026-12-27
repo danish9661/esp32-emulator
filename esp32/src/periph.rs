@@ -2613,6 +2613,21 @@ impl Peripherals {
     pub(crate) fn cpu_scale_half(&self) -> u64 {
         self.cpu_scale_cached
     }
+    /// Whether a classic peripheral advances with time and neither `cycles_until_timer` nor
+    /// `idle_skip_limit` bounds when it next acts (EX274 / EX283).
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.mcpwm_on
+            || self.i2s.iter().any(|i| i.inner.rx_running() || i.inner.tx_running())
+            || self.ledc.untimed_interrupt()
+            || self.rmt.clock_enabled
+            || (self.emac_clock_on && self.emac.active())
+            || self.slc.dma_pending()
+            || self.sdmmc.pending()
+            || self.spi[0].slave_dma_busy()
+            || self.spi[1].slave_dma_busy()
+            || self.uart.iter().any(|u| u.has_queued())
+    }
+
     pub fn source_status(&self, core: usize) -> [u32; 3] {
         let all = Dispatch::source_status(self);
         self.with_gpio_sources(core, &all)
