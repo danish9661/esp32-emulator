@@ -12,6 +12,7 @@
 //! handle only, so the surviving link keeps its level. The C3 full-mode link
 //! controller still holds one central `connection` (out of scope here).
 mod opcodes;
+pub mod cvsd;
 pub mod log;
 pub mod peer;
 #[cfg(test)]
