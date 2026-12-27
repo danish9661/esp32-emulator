@@ -24,6 +24,7 @@ pub struct DcsPanel {
     /// RAMWR commands seen
     pub frames: u64,
     pub pixels_written: u64,
+    pub state_changes: u64,
     pub resets: u64,
 }
 
@@ -33,7 +34,7 @@ impl DcsPanel {
     pub fn new(cols: usize, rows: usize) -> Self {
         DcsPanel { cols, rows, gram: vec![0; cols * rows], madctl: 0, colmod: 0x66, inverted: false, sleeping: true, on: false, dc: false,
                    little_endian: false, ramctrl: false, spi_rgb666: false, pixel_green: None, cmd: 0, args: [0; 4], argn: 0, x0: 0, x1: cols as u16 - 1, y0: 0, y1: rows as u16 - 1, xc: 0, yc: 0,
-                   pixel_hi: None, frames: 0, pixels_written: 0, resets: 0 }
+                   pixel_hi: None, frames: 0, pixels_written: 0, state_changes: 0, resets: 0 }
     }
     /// ST7735: 132 × 162 of RAM behind the 0.96" and 1.8" modules.
     pub fn st7735() -> Self { Self::new(132, 162) }
