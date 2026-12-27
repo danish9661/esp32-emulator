@@ -431,6 +431,9 @@ impl Controller {
             // the command is answered instead of falling through to an error.
             INQUIRY => Some(5),
             CREATE_CONNECTION => Some(13),
+            SETUP_SYNCHRONOUS_CONNECTION => Some(17),
+            ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST => Some(21),
+            REJECT_SYNCHRONOUS_CONNECTION_REQUEST => Some(7),
             ESP_SET_LE_EVENT_MASK | WRITE_INQUIRY_SCAN_ACTIVITY => Some(4),
             SET_EVENT_MASK | SET_EVENT_MASK_PAGE_2 | LE_SET_EVENT_MASK | LE_SET_PRIVACY_MODE => Some(8),
             LE_SET_RANDOM_ADDRESS => Some(6),
@@ -624,6 +627,43 @@ impl Controller {
                 }
                 self.status(op, 0);
                 self.disconnected(handle, p[2]);
+            }
+            SETUP_SYNCHRONOUS_CONNECTION => {
+                // Bluetooth Core Spec v5.4 Vol 4 Part E §7.1.26: validate the ACL handle,
+                // answer Command Status, then emit Synchronous Connection Complete (0x2c) with
+                // air_mode derived from voice_setting coding format (0x02 CVSD, 0x03 transparent/mSBC).
+                let acl = word(p) & 0x0fff;
+                if !self.established(acl) {
+                    self.status(op, 0x02);
+                    return;
+                }
+                let Some(sco_handle) = self.free_handle() else {
+                    self.status(op, 0x0c);
+                    return;
+                };
+                self.status(op, 0);
+                let voice_setting = word(&p[12..14]);
+                let air_mode = match voice_setting & 0x0003 { 0x02 => 0x02, 0x03 => 0x03, _ => 0x02 };
+                let pkt_len = if air_mode == 0x03 { 60u16 } else { 30u16 }; // mSBC 60 B / CVSD 30 B
+                let mut e = Vec::with_capacity(17);
+                e.push(0x00); // status
+                e.extend_from_slice(&sco_handle.to_le_bytes());
+                e.extend_from_slice(&PEER);
+                e.push(0x02); // link_type = eSCO
+                e.push(12); // tx_interval (slots)
+                e.push(2); // retransmission_window (slots)
+                e.extend_from_slice(&pkt_len.to_le_bytes()); // rx_packet_length
+                e.extend_from_slice(&pkt_len.to_le_bytes()); // tx_packet_length
+                e.push(air_mode);
+                self.event(0x2c, &e);
+            }
+            ACCEPT_SYNCHRONOUS_CONNECTION_REQUEST => {
+                // §7.1.27: accept with Command Status 0x00.
+                self.status(op, 0);
+            }
+            REJECT_SYNCHRONOUS_CONNECTION_REQUEST => {
+                // §7.1.28: reject with Command Status 0x00.
+                self.status(op, 0);
             }
             LE_READ_CHANNEL_MAP => self.complete(op, &[0, p[0], p[1], 0xff, 0xff, 0xff, 0xff, 0x1f]),
             LE_READ_REMOTE_FEATURES => {
@@ -916,5 +956,39 @@ mod patch_tests {
         }
         assert_eq!((saved, flash), before, "a range past the flash writes nothing");
         write_around_patch(&mut None, &mut [0; 4], 4, &[]).unwrap();
+    }
+
+    #[test]
+    fn setup_synchronous_connection_validates_handle_and_reports_air_mode() {
+        let link = Link::default();
+        let mut c = Controller::new(link);
+        // Without an established ACL link, SETUP_SYNCHRONOUS_CONNECTION fails with status 0x02.
+        let mut cmd = vec![1, 0x28, 0x04, 17];
+        cmd.extend_from_slice(&[0x01, 0x00]); // ACL handle 1
+        cmd.extend_from_slice(&8000u32.to_le_bytes()); // tx_bw
+        cmd.extend_from_slice(&8000u32.to_le_bytes()); // rx_bw
+        cmd.extend_from_slice(&10u16.to_le_bytes()); // max_latency
+        cmd.extend_from_slice(&0x0003u16.to_le_bytes()); // voice_setting = transparent (mSBC)
+        cmd.push(1); // retrans_effort
+        cmd.extend_from_slice(&0x03c0u16.to_le_bytes()); // packet_type
+        c.send(&cmd);
+        let status = c.pop_packet().unwrap();
+        assert_eq!(&status[..5], &[4, 0x0f, 4, 0x02, 1]);
+        // Establish ACL link via CREATE_CONNECTION + advance past PAGING_DELAY.
+        let mut create = vec![1, 0x05, 0x04, 13];
+        create.extend_from_slice(&[0; 13]);
+        c.send(&create);
+        let _ = c.pop_packet();
+        c.advance_to(PAGING_DELAY);
+        let _ = c.pop_packet(); // Connection Complete
+        // Now SETUP_SYNCHRONOUS_CONNECTION succeeds and emits Synchronous Connection Complete (0x2c).
+        c.send(&cmd);
+        let cs = c.pop_packet().unwrap();
+        assert_eq!(&cs[..5], &[4, 0x0f, 4, 0x00, 1]);
+        let ev = c.pop_packet().unwrap();
+        assert_eq!(ev[0..3], [4, 0x2c, 17]);
+        assert_eq!(ev[3], 0x00, "status success");
+        assert_eq!(ev[12], 0x02, "link_type eSCO");
+        assert_eq!(ev[19], 0x03, "air_mode transparent/mSBC");
     }
 }
