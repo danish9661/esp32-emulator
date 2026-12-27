@@ -192,11 +192,23 @@ pub struct LpSys {
     /// (MAIN_TIMER_LP bit 31, OVERFLOW bit 30), each cleared through its own INT_CLR.
     pub lp_timer_hp_raw: u32,
     pub lp_raw: u32,
+    /// LP_WDT (LpSys +0x800, IDF v5.5.4 lp_wdt_reg.h): write-protect key 0x50d8_3aa1 at +0x818,
+    /// CONFIG0 (+0x800) WDT_EN bit 31 + 3-bit stage actions [30:28]..[21:19], stage holds at
+    /// +0x804..=+0x810, FEED (+0x814) bit 31, INT_RAW (+0x824) bit 31, INT_ST (+0x828), INT_ENA
+    /// (+0x82c), INT_CLR (+0x830).
+    wdt_count: u64,
+    wdt_stage: usize,
+    wdt_raw: u32,
 }
 impl Default for LpSys { fn default() -> Self { Self::new() } }
 impl LpSys {
     pub const CLKRST: u32 = 0x000; pub const AON: u32 = 0x400; pub const WDT: u32 = 0x800; pub const TIMER: u32 = 0xc00;
-    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, tar: [0; 2], tar_en: [false; 2], lp_timer_hp_raw: 0, lp_raw: 0 } }
+    const WDT_KEY: u32 = 0x50d8_3aa1;
+    const WDT_INT_BIT: u32 = 1 << 31;
+    pub fn new() -> Self { LpSys { ram: RegRam::new(), reset_cause: RST_POWERON, sw_reset: false, slow_ticks: 0, time_latch: 0, tar: [0; 2], tar_en: [false; 2], lp_timer_hp_raw: 0, lp_raw: 0, wdt_count: 0, wdt_stage: 0, wdt_raw: 0 } }
+    fn wdt_unlocked(&self) -> bool { self.ram.read(0x818) == Self::WDT_KEY }
+    /// LP_WDT INT_ST (bit 31 = LP_WDT_LP_WDT_INT_ST) nonzero.
+    pub fn lp_wdt_pending(&self) -> bool { self.wdt_raw & self.ram.read(0x82c) != 0 }
     fn request_reset(&mut self, cause: u32) { self.reset_cause = cause; self.sw_reset = true; }
     /// LP_TIMER LP_INT_ST: raw bits enabled in LP_INT_ENA (stored at +0xc40).
     pub fn lp_timer_st(&self) -> u32 { self.lp_raw & self.ram.read(0xc40) }
@@ -205,6 +217,8 @@ impl LpSys {
     pub fn read(&self, off: u32) -> u32 {
         match off {
             0x010 => (self.ram.read(off) & !0x1f) | (self.reset_cause & 0x1f),   // LP_CLKRST_RESET_CAUSE
+            0x814 | 0x830 => 0,                                                         // LP_WDT FEED / INT_CLR are write-only
+            0x824 => self.wdt_raw, 0x828 => self.wdt_raw & self.ram.read(0x82c),        // LP_WDT INT_RAW / INT_ST
             0xc00 => self.tar[0] as u32, 0xc04 => ((self.tar[0] >> 32) as u32 & 0xffff) | (u32::from(self.tar_en[0]) << 31),   // TAR0
             0xc08 => self.tar[1] as u32, 0xc0c => ((self.tar[1] >> 32) as u32 & 0xffff) | (u32::from(self.tar_en[1]) << 31),   // TAR1
             0xc14 => self.time_latch as u32, 0xc18 => (self.time_latch >> 32) as u32,   // LP_TIMER_MAIN_BUF0
@@ -221,6 +235,14 @@ impl LpSys {
         match off {
             0x434 => { if v & (1 << 31) != 0 { self.request_reset(RST_SW_SYS); } self.ram.write(off, v & !(1 << 31)); }   // LP_AON_SYS_CFG.HPSYS_SW_RESET
             0x438 => { if v & (1 << 28) != 0 { self.request_reset(RST_SW_CPU); } self.ram.write(off, v & !(1 << 28)); }   // LP_AON_CPUCORE0_CFG.CPU_CORE0_SW_RESET
+            0x800 => if self.wdt_unlocked() {
+                if (self.ram.read(0x800) ^ v) & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; }
+                self.ram.write(0x800, v);
+            },
+            0x804 | 0x808 | 0x80c | 0x810 => if self.wdt_unlocked() { self.ram.write(off, v); },
+            0x814 => if self.wdt_unlocked() && v & (1 << 31) != 0 { self.wdt_count = 0; self.wdt_stage = 0; },
+            0x824 => {}                                                                 // INT_RAW is hardware-set; INT_CLR clears it
+            0x830 => self.wdt_raw &= !v,                                                // LP_WDT INT_CLR (W1C)
             0xc00 => self.tar[0] = (self.tar[0] & !0xffff_ffff) | v as u64,
             0xc08 => self.tar[1] = (self.tar[1] & !0xffff_ffff) | v as u64,
             0xc04 => { self.tar[0] = (self.tar[0] & 0xffff_ffff) | ((v & 0xffff) as u64) << 32; self.tar_en[0] = v & (1 << 31) != 0; }
@@ -247,6 +269,27 @@ impl LpSys {
             }
         }
         if self.slow_ticks >> 48 != prev >> 48 { self.lp_timer_hp_raw |= 1 << 30; self.lp_raw |= 1 << 30; }
+        let conf0 = self.ram.read(0x800);
+        if conf0 & (1 << 31) != 0 && !self.sw_reset {
+            self.wdt_count = self.wdt_count.saturating_add(ticks);
+            while self.wdt_stage < 4 {
+                let hold = self.ram.read(0x804 + 4 * self.wdt_stage as u32) as u64;
+                let action = (conf0 >> (28 - 3 * self.wdt_stage as u32)) & 7;
+                if action == 0 { self.wdt_stage += 1; continue; }
+                if self.wdt_count < hold { break; }
+                self.wdt_count -= hold;
+                self.wdt_stage += 1;
+                match action {
+                    1 => self.wdt_raw |= Self::WDT_INT_BIT,
+                    2 => self.request_reset(esp_periph::RST_RTCWDT_CPU),
+                    3 => self.request_reset(esp_periph::RST_RTCWDT_SYS),
+                    4 => self.request_reset(esp_periph::RST_RTCWDT_RTC),
+                    _ => {}
+                }
+                if self.sw_reset { break; }
+            }
+            if self.wdt_stage >= 4 { self.wdt_stage = 0; }
+        }
     }
 }
 impl Device for LpSys {
@@ -263,6 +306,15 @@ impl Device for LpSys {
         for i in 0..2 {
             if self.tar_en[i] {
                 let d = (self.tar[i] & MASK48).wrapping_sub(now) & MASK48;
+                best = Some(best.map_or(d, |b: u64| b.min(d)));
+            }
+        }
+        let conf0 = self.ram.read(0x800);
+        if conf0 & (1 << 31) != 0 && !self.sw_reset && self.wdt_stage < 4 {
+            let action = (conf0 >> (28 - 3 * self.wdt_stage as u32)) & 7;
+            if action != 0 {
+                let hold = self.ram.read(0x804 + 4 * self.wdt_stage as u32) as u64;
+                let d = hold.saturating_sub(self.wdt_count);
                 best = Some(best.map_or(d, |b: u64| b.min(d)));
             }
         }

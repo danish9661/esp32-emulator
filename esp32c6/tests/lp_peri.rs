@@ -39,17 +39,37 @@ fn lp_uart_reset_fifo_int_and_status() {
 #[test]
 fn lp_wdt_config_storage_and_date() {
     let mut b = SocBus::new(1024, [0; 6]);
-    // As modelled, LP_WDT lives in LpSys register RAM: CONFIG/INT bits are plain
-    // storage (named gap: no feed/expiry/stage behaviour — LpSys ticks only
-    // LP_TIMER). DATE is the one modelled readback (LpSys 0xbfc alias).
+    const KEY: u32 = 0x50d8_3aa1;
+    // Write-protected until WPROTECT (+0x18) holds KEY.
     assert_eq!(b.read32(LP_WDT).unwrap(), 0, "CONFIG0 reset value");
     b.write32(LP_WDT, 0x8000_0001).unwrap();
-    assert_eq!(b.read32(LP_WDT).unwrap(), 0x8000_0001, "CONFIG0 storage round-trip");
-    b.write32(LP_WDT + 0x2c, 1 << 1).unwrap(); // INT_ENA
-    assert_eq!(b.read32(LP_WDT + 0x2c).unwrap(), 1 << 1);
-    b.write32(LP_WDT + 0x24, 0xff).unwrap(); // INT_RAW: storage only in this model
-    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 0xff);
+    assert_eq!(b.read32(LP_WDT).unwrap(), 0, "locked CONFIG0 ignores writes");
+    b.write32(LP_WDT + 0x18, KEY).unwrap();
+    b.write32(LP_WDT + 0x04, 10).unwrap(); // STG0_HOLD
+    b.write32(LP_WDT + 0x08, 5).unwrap();  // STG1_HOLD
+    // Stage 0 = interrupt (1), stage 1 = reset SYS (3), WDT_EN (bit 31).
+    b.write32(LP_WDT, (1 << 31) | (1 << 28) | (3 << 25)).unwrap();
+    b.write32(LP_WDT + 0x2c, 1 << 31).unwrap(); // INT_ENA
+    b.write32(LP_WDT + 0x24, 0xff).unwrap();    // INT_RAW is hardware-set only
+    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 0);
     assert_eq!(b.read32(LP_WDT + 0x3fc).unwrap(), 0x2207_0400, "LP_WDT DATE");
+    // Feed before stage 0 expires restarts countdown.
+    esp_periph::Device::tick(&mut b.periph.lpsys, 9);
+    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 0);
+    b.write32(LP_WDT + 0x14, 1 << 31).unwrap(); // FEED
+    esp_periph::Device::tick(&mut b.periph.lpsys, 9);
+    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 0, "feed restarted stage 0");
+    // Stage 0 expires -> INT_RAW bit 31 and INT_ST set; INT_CLR clears it.
+    esp_periph::Device::tick(&mut b.periph.lpsys, 1);
+    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 1 << 31);
+    assert_eq!(b.read32(LP_WDT + 0x28).unwrap(), 1 << 31);
+    b.write32(LP_WDT + 0x30, 1 << 31).unwrap(); // INT_CLR
+    assert_eq!(b.read32(LP_WDT + 0x24).unwrap(), 0);
+    // Stage 1 expires unfed -> requests RST_RTCWDT_SYS.
+    assert!(!b.periph.lpsys.sw_reset);
+    esp_periph::Device::tick(&mut b.periph.lpsys, 5);
+    assert!(b.periph.lpsys.sw_reset);
+    assert_eq!(b.periph.lpsys.reset_cause, esp_periph::RST_RTCWDT_SYS);
 }
 
 /// GAP (named): LP_I2C has no device in the C6 `device_set!` table (block 0xb1
