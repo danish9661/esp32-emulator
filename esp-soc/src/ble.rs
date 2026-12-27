@@ -13,6 +13,7 @@
 //! controller still holds one central `connection` (out of scope here).
 mod opcodes;
 pub mod cvsd;
+pub mod msbc;
 pub mod log;
 pub mod peer;
 #[cfg(test)]
