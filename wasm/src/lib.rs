@@ -169,10 +169,29 @@ pub unsafe extern "C" fn esp32sim_new_bridge(board: *const u8, board_len: usize,
     unsafe { new_impl(board, board_len, flash_mb, psram_mb, true) }
 }
 
+impl Emu {
+    /// An emulator around the caller's own board (`esp32`, `esp32s3` or `esp32c6`), matching
+    /// `esp32sim_new` with `board` in place of the bare board (upstream #517).
+    pub fn new_with_board(chip: &str, board: esp_soc::Board, flash_mb: u32, psram_mb: u32) -> Option<Emu> {
+        let selector = match chip {
+            "esp32" => "esp32",
+            "esp32s3" => "none",
+            "esp32c6" => "esp32c6",
+            _ => { log(&format!("[emu] chip '{}' takes no caller board: esp32, esp32s3 or esp32c6", chip)); return None }
+        };
+        new_emu(selector, Some(board), flash_mb, psram_mb, false)
+    }
+}
+
 unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: u32, bridge: bool) -> *mut Emu {
-    std::panic::set_hook(Box::new(|info| log(&format!("[emu] panic: {}", info))));
     // SAFETY: The caller provides a readable board-name buffer for this call.
-    let board = unsafe { text(board, board_len) }.to_string();
+    let board = unsafe { text(board, board_len) };
+    new_emu(board, None, flash_mb, psram_mb, bridge).map_or(std::ptr::null_mut(), |e| Box::into_raw(Box::new(e)))
+}
+
+fn new_emu(board: &str, mut custom: Option<esp_soc::Board>, flash_mb: u32, psram_mb: u32, bridge: bool) -> Option<Emu> {
+    std::panic::set_hook(Box::new(|info| log(&format!("[emu] panic: {}", info))));
+    let board = board.to_string();
     let bridge_state = bridge.then(host_bridge::new_state);
     if bridge {
         let s3 = ["atech14", "atech", "stopwatch", "m5stack-stopwatch", "waveshare-cam", "waveshare",
@@ -198,11 +217,11 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         if board != "esp32c3" && board != "c3" && !s3.contains(&board.as_str()) && !c6.contains(&board.as_str()) && !c5.contains(&board.as_str()) && !c61.contains(&board.as_str()) && !h2.contains(&board.as_str()) && !h21.contains(&board.as_str()) && !h4.contains(&board.as_str()) && !s31b.contains(&board.as_str())
             && !p4b.contains(&board.as_str()) && !classic.contains(&board.as_str()) {
             log("[emu] the host bridge supports only S3, C3, C6, C5, C61, H2, H21, H4, S31, P4 and classic ESP32 boards");
-            return std::ptr::null_mut();
+            return None;
         }
     }
-    let Some(flash_bytes) = mib_bytes(flash_mb.max(1)) else { log("[emu] flash size exceeds the supported memory range"); return std::ptr::null_mut() };
-    let Some(psram_bytes) = mib_bytes(psram_mb) else { log("[emu] PSRAM size exceeds the supported memory range"); return std::ptr::null_mut() };
+    let Some(flash_bytes) = mib_bytes(flash_mb.max(1)) else { log("[emu] flash size exceeds the supported memory range"); return None };
+    let Some(psram_bytes) = mib_bytes(psram_mb) else { log("[emu] PSRAM size exceeds the supported memory range"); return None };
     let c6_board = if matches!(board.as_str(), "esp32c6" | "c6") {
         esp32c6::board::make_board("none")
     } else if matches!(board.as_str(), "none" | "bare") {
@@ -257,6 +276,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
     };
     let m = if let Some(b) = classic_board {
         let mut m = esp32::machine([0x24, 0x6f, 0x28, 0, 0x11, 0x22], flash_bytes);
+        let b = custom.take().unwrap_or(b);
         let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
         m.bus.board = b;
         m.bus.attach_board_devices();
@@ -269,7 +289,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         };
         if let Err(reason) = m.bus.set_psram_size(classic_psram_bytes) {
             log(&format!("[emu] {}", reason));
-            return std::ptr::null_mut();
+            return None;
         }
         m.console.mask = 2;
         prepare(&mut m);
@@ -318,8 +338,8 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         let inputs = if board == "coreboard1" { Some(esp32s31::soc::BoardInputs::function_coreboard_1()) }
             else if s31_board.is_some() { Some(esp32s31::soc::BoardInputs::mosaico_gd25q128()) }
             else { esp32s31::soc::BoardInputs::devkit_sized(flash_bytes) };
-        let Some(inputs) = inputs else { log(&format!("[emu] S31 flash of {} bytes: 1, 2, 4, 8 or 16 MiB", flash_bytes)); return std::ptr::null_mut(); };
-        if let Err(reason) = m.bus.set_board_inputs(inputs) { log(&format!("[emu] {}", reason)); return std::ptr::null_mut(); }
+        let Some(inputs) = inputs else { log(&format!("[emu] S31 flash of {} bytes: 1, 2, 4, 8 or 16 MiB", flash_bytes)); return None; };
+        if let Err(reason) = m.bus.set_board_inputs(inputs) { log(&format!("[emu] {}", reason)); return None; }
         let b = s31_board.unwrap_or_else(|| Box::new(esp_soc::NoBoard));
         let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
         m.bus.board = b;
@@ -330,6 +350,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         MachineKind::S31(Box::new(m))
     } else if let Some(b) = c6_board {
         let mut m = esp32c6::machine([0xdc, 0x1e, 0xd5, 0x6e, 0x8c, 0xdc], flash_bytes);
+        let b = custom.take().unwrap_or(b);
         let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
         m.bus.board = b;
         m.bus.attach_board_devices();
@@ -389,7 +410,7 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         MachineKind::H4(Box::new(m))
     } else {
         let mut m = esp32s3::machine([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]);
-        let Some(b) = esp32s3::board::make_board(&board) else { log(&format!("[emu] unknown board '{}'", board)); return std::ptr::null_mut() };
+        let Some(b) = custom.take().or_else(|| esp32s3::board::make_board(&board)) else { log(&format!("[emu] unknown board '{}'", board)); return None };
         let b = if let Some(state) = &bridge_state { host_bridge::board(b, state) } else { b };
         m.bus.board = b;
         m.bus.attach_board_devices();
@@ -409,14 +430,14 @@ unsafe fn new_impl(board: *const u8, board_len: usize, flash_mb: u32, psram_mb: 
         xtensa_lx7::jit::FETCH_RING.store(false, Relaxed);
         xtensa_lx7::jit::CACHE_SET_MASK.store(63, Relaxed);
     }
-    Box::into_raw(Box::new(Emu {
+    Some(Emu {
         m,
         bridge: bridge_state,
         out: Vec::new(), ethernet_out: Vec::new(), radius_out: Vec::new(), espnow_out: Vec::new(), radio154_out: Vec::new(), can_out: Vec::new(), ble_out: String::new(), hci_tx: Vec::new(), ble_forward: 0, nat: None, nat_out: Vec::new(), nat_left: Vec::new(), netmon: false,
         booted: false, rom_loaded: false, usb_taken: None,
         #[cfg(target_arch = "wasm32")]
         jit: BrowserJit::default(),
-    }))
+    })
 }
 
 /// The co-processor as the CLI's `--coproc` makes it: a bare 4 MB ESP32-C6 with an Espressif-OUI MAC
