@@ -266,6 +266,9 @@ impl esp_soc::SocBus for SocBus {
     }
     fn flash_len(&self) -> usize { self.flash.len() }
     fn flash_patch(&self) -> Option<(usize, &[u8])> { self.ble.original_flash.as_ref().map(|(off, bytes)| (*off, bytes.as_slice())) }
+    fn restore_flash_patch(&mut self) {
+        if let Some((off, len)) = self.ble.restore_flash(&mut self.flash) { self.flash_written(off, len); }
+    }
     fn boot_app(&mut self, _app_off: usize) -> Result<u32, String> {
         Err("boot from ROM on the classic ESP32".into())
     }

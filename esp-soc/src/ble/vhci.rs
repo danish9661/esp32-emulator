@@ -264,8 +264,8 @@ pub struct Ble {
 }
 
 impl Ble {
-    pub fn restore_flash(&mut self, flash: &mut [u8]) {
-        super::restore_patched_flash(&mut self.original_flash, flash);
+    pub fn restore_flash(&mut self, flash: &mut [u8]) -> Option<(usize, usize)> {
+        super::restore_patched_flash(&mut self.original_flash, flash)
     }
 
     pub fn enable(&mut self, symbols: &HashMap<String, u32>, init_size: u32, abi: &Abi) -> Result<(), String> {

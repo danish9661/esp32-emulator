@@ -235,8 +235,12 @@ pub trait SocBus: Bus {
     fn flash_len(&self) -> usize;
     /// Bytes the emulator itself wrote over the guest's flash, as the guest had them: (offset,
     /// original). `--ble` puts its VHCI trampoline over the controller init in a flash-mapped app;
-    /// a saved image ([`crate::flash::guest_image`]) puts the guest's bytes back.
+    /// a saved image ([`crate::flash::guest_image`]) puts the guest's bytes back. A reset puts them
+    /// back in the flash, and the hooks install the patch again when the guest reaches them.
     fn flash_patch(&self) -> Option<(usize, &[u8])> { None }
+    /// Put the guest's bytes under [`flash_patch`](Self::flash_patch) back in the flash now, as a
+    /// reset does, and forget the copy. For a host that starts another app without a reset.
+    fn restore_flash_patch(&mut self) {}
     /// Map and copy the app image at flash `app_off` as the bootloader would; returns the entry point.
     fn boot_app(&mut self, app_off: usize) -> Result<u32, String>;
     /// Where each core was when a chip reset took effect, just before `reboot` (a chip that records
