@@ -266,8 +266,25 @@ const DESC_TS_HI: u32 = 28;
 // bit0 (:2494, emac_ptp_struct.h:17), TSENALL/en_ts4all bit8 (gmac_reg.h:2553,
 // emac_ptp_struct.h:24). Offset is within the MAC RegRam (block < 0x1000).
 const PTP_TS_CTRL: u32 = 0x700;
+const PTP_SSINC: u32 = 0x704;     // subsecond increment [7:0]
+const PTP_STSR: u32 = 0x708;      // system time seconds (RO)
+const PTP_STNSR: u32 = 0x70c;     // system time nanoseconds/subseconds [30:0] (RO)
+const PTP_STSUR: u32 = 0x710;     // update seconds
+const PTP_STNSUR: u32 = 0x714;    // update nanoseconds [30:0], ADDSUB bit31
+const PTP_TSAR: u32 = 0x718;      // timestamp addend register
+const PTP_TTSR: u32 = 0x71c;      // target time seconds
+const PTP_TTNSR: u32 = 0x720;     // target time nanoseconds [30:0]
+const PTP_TSR: u32 = 0x728;       // timestamp status (TSTARGT bit1, clear-on-read)
 const PTP_EN_TS: u32 = 1 << 0;
+const PTP_CFUPDT: u32 = 1 << 1;   // fine update mode (addend accumulator)
+const PTP_TSINIT: u32 = 1 << 2;   // initialize time from STSUR/STNSUR (self-clearing)
+const PTP_TSUPDT: u32 = 1 << 3;   // update time by adding/subtracting STSUR/STNSUR (self-clearing)
+const PTP_TSTRIG: u32 = 1 << 4;   // arm target-time interrupt (self-clearing)
+const PTP_TSADDREG: u32 = 1 << 5; // load addend (self-clearing)
 const PTP_EN_TS4ALL: u32 = 1 << 8;
+const PTP_CTRL_SSR: u32 = 1 << 9; // 1 = digital rollover (1e9 ns), 0 = binary (0x8000_0000)
+const PTP_ADDSUB: u32 = 1 << 31;  // STNSUR sign bit: 1 = subtract
+const PTP_TSR_TSTARGT: u32 = 1 << 1;
 // PMT/INT regs (gmac_reg.h field order after DEBUG at 0x24): REMOTEWAKEUP
 // (RWUFFR) 0x28 (:915), PMTCSR 0x2c (:935), LPI CSR 0x30 (:1024), LPI TIMERS
 // 0x34 (:1135), INTSTATUS 0x38 (:1161), INTMASK 0x3c (:1287).
@@ -382,6 +399,12 @@ pub struct S31Emac {
     rlpi_in: bool,           // RX LPI pattern active (rlpist)
     rlpi_exiting: bool,      // RX TW countdown running after exit trigger
     rlpi_exit_left: u32,
+    ptp_sec: u32,            // IEEE 1588v2 system time seconds (STSR)
+    ptp_nsec: u32,           // IEEE 1588v2 system time nanoseconds/subseconds (STNSR)
+    ptp_accum: u32,          // fine-mode addend accumulator
+    ptp_addend: u32,         // active addend loaded via TSADDREG
+    ptp_trig_armed: bool,    // target-time comparator armed via TSTRIG
+    ptp_status: u32,         // PTP_TSR (bit1 TSTARGT, clear-on-read)
     tx_out: Vec<Vec<u8>>, // host-bound frames (Soc take_ethernet_frames merges these)
     rx_in: Vec<Vec<u8>>,  // host-injected frames awaiting RX descriptors
 }
@@ -394,7 +417,7 @@ impl Default for S31Emac {
 
 impl S31Emac {
     pub fn new() -> Self {
-        let mut e = Self { dma: RegRam::new(), mac: RegRam::new(), status: 0, tx_cur: 0, rx_cur: 0, tx_poll: false, rx_poll: false, tx_suspended: false, rx_suspended: false, clock: 0, relay: false, phy_regs: [0; 32], phy_link: true, pause_frames: 0, pause_tx_frames: 0, pause_gen_asserted: false, plt_left: 0, pause_quanta: 0, ts_counter: 0, ts_tx_snapshot: 0, ts_rx_snapshot: 0, pmt_magic_frames: 0, pmt_wakeup_frames: 0, rwk_ptr: 0, rwk_masks: [0; 4], rwk_ctrl: 0, rwk_offsets: 0, rwk_crcs: [0; 4], act_rx: false, lpi_idle: 0, lpi_in: false, lpi_exiting: false, lpi_exit_left: 0, rlpi_idle: 0, rlpi_in: false, rlpi_exiting: false, rlpi_exit_left: 0, tx_out: Vec::new(), rx_in: Vec::new() };
+        let mut e = Self { dma: RegRam::new(), mac: RegRam::new(), status: 0, tx_cur: 0, rx_cur: 0, tx_poll: false, rx_poll: false, tx_suspended: false, rx_suspended: false, clock: 0, relay: false, phy_regs: [0; 32], phy_link: true, pause_frames: 0, pause_tx_frames: 0, pause_gen_asserted: false, plt_left: 0, pause_quanta: 0, ts_counter: 0, ts_tx_snapshot: 0, ts_rx_snapshot: 0, pmt_magic_frames: 0, pmt_wakeup_frames: 0, rwk_ptr: 0, rwk_masks: [0; 4], rwk_ctrl: 0, rwk_offsets: 0, rwk_crcs: [0; 4], act_rx: false, lpi_idle: 0, lpi_in: false, lpi_exiting: false, lpi_exit_left: 0, rlpi_idle: 0, rlpi_in: false, rlpi_exiting: false, rlpi_exit_left: 0, ptp_sec: 0, ptp_nsec: 0, ptp_accum: 0, ptp_addend: 0, ptp_trig_armed: false, ptp_status: 0, tx_out: Vec::new(), rx_in: Vec::new() };
         e.phy_seed();
         e.mac.write(MAC_CONFIG, MAC_DUPLEX);
         e.mac.write(MAC_ADDR0HI, 1 << 31); // address_enable0 always set
@@ -933,6 +956,78 @@ impl S31Emac {
         }
     }
 
+    fn ptp_rollover(&self) -> u32 {
+        if self.mac.read(PTP_TS_CTRL) & PTP_CTRL_SSR != 0 { 1_000_000_000 } else { 0x8000_0000 }
+    }
+
+    fn ptp_step(&mut self) {
+        let ctrl = self.mac.read(PTP_TS_CTRL);
+        if ctrl & PTP_EN_TS == 0 { return; }
+        let inc = self.mac.read(PTP_SSINC) & 0xff;
+        let advance = if ctrl & PTP_CFUPDT != 0 {
+            let (sum, carry) = self.ptp_accum.overflowing_add(self.ptp_addend);
+            self.ptp_accum = sum;
+            carry
+        } else {
+            true
+        };
+        if advance && inc != 0 {
+            let roll = self.ptp_rollover();
+            let ns = self.ptp_nsec.saturating_add(inc);
+            if ns >= roll {
+                self.ptp_nsec = ns - roll;
+                self.ptp_sec = self.ptp_sec.wrapping_add(1);
+            } else {
+                self.ptp_nsec = ns;
+            }
+        }
+        if self.ptp_trig_armed {
+            let tsec = self.mac.read(PTP_TTSR);
+            let tnsec = self.mac.read(PTP_TTNSR) & 0x7fff_ffff;
+            if self.ptp_sec > tsec || (self.ptp_sec == tsec && self.ptp_nsec >= tnsec) {
+                self.ptp_trig_armed = false;
+                self.ptp_status |= PTP_TSR_TSTARGT;
+                let ints = self.mac.read(MAC_INTS);
+                self.mac.write(MAC_INTS, ints | INTS_TSIS);
+            }
+        }
+    }
+
+    fn ptp_write_ctrl(&mut self, v: u32) {
+        if v & PTP_TSINIT != 0 {
+            self.ptp_sec = self.mac.read(PTP_STSUR);
+            self.ptp_nsec = self.mac.read(PTP_STNSUR) & 0x7fff_ffff;
+            self.ptp_accum = 0;
+        }
+        if v & PTP_TSUPDT != 0 {
+            let usec = self.mac.read(PTP_STSUR);
+            let raw_ns = self.mac.read(PTP_STNSUR);
+            let unsec = raw_ns & 0x7fff_ffff;
+            let roll = self.ptp_rollover();
+            if raw_ns & PTP_ADDSUB != 0 {
+                if self.ptp_nsec < unsec {
+                    self.ptp_nsec = self.ptp_nsec + roll - unsec.min(roll);
+                    self.ptp_sec = self.ptp_sec.wrapping_sub(usec.wrapping_add(1));
+                } else {
+                    self.ptp_nsec -= unsec;
+                    self.ptp_sec = self.ptp_sec.wrapping_sub(usec);
+                }
+            } else {
+                let ns = u64::from(self.ptp_nsec) + u64::from(unsec);
+                let carry = ns / u64::from(roll);
+                self.ptp_nsec = (ns % u64::from(roll)) as u32;
+                self.ptp_sec = self.ptp_sec.wrapping_add(usec).wrapping_add(carry as u32);
+            }
+        }
+        if v & PTP_TSADDREG != 0 {
+            self.ptp_addend = self.mac.read(PTP_TSAR);
+        }
+        if v & PTP_TSTRIG != 0 {
+            self.ptp_trig_armed = true;
+        }
+        self.mac.write(PTP_TS_CTRL, v & !(PTP_TSINIT | PTP_TSUPDT | PTP_TSTRIG | PTP_TSADDREG));
+    }
+
     fn status_read(&self) -> u32 {
         let en = self.dma.read(DMA_INTEN);
         let abn = self.status & en & ABN_MASK != 0;
@@ -983,6 +1078,15 @@ impl Device for S31Emac {
                     self.mac.write(MAC_INTS, ints & !INTS_RGSMIIIS);
                     if self.phy_link { v | RGMII_LNKSTS } else { v & !RGMII_LNKSTS }
                 }
+                PTP_STSR => self.ptp_sec,
+                PTP_STNSR => self.ptp_nsec & 0x7fff_ffff,
+                PTP_TSR => {
+                    let st = self.ptp_status;
+                    self.ptp_status = 0;
+                    let ints = self.mac.read(MAC_INTS);
+                    self.mac.write(MAC_INTS, ints & !INTS_TSIS);
+                    st
+                }
                 _ => v,
             }
         } else {
@@ -1022,6 +1126,8 @@ impl Device for S31Emac {
                     self.pmt_sync();
                 }
                 MAC_INTS => {} // RO status (gmac_reg.h:1162ff): hardware-latched only
+                PTP_TS_CTRL => self.ptp_write_ctrl(v),
+                PTP_STSR | PTP_STNSR | PTP_TSR => {} // RO time/status
                 _ => self.mac.write(off, v),
             }
         } else {
@@ -1196,6 +1302,7 @@ impl S31Bus {
         }
         let tx_before = self.emac.tx_out.len();
         self.emac.ts_counter = self.emac.ts_counter.wrapping_add(1);
+        self.emac.ptp_step();
         self.emac.pause_gen_step();
         self.eth_tx();
         self.eth_rx();
@@ -2700,5 +2807,36 @@ mod tests {
         let csr2 = b.read32(MAC + MAC_LPI_CSR).unwrap();
         assert_ne!(csr2 & LPI_TLPIEX, 0);
         assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_LPIIS, 0);
+    }
+
+    #[test]
+    fn s31_ptp_timebase_init_update_rollover_and_target_irq() {
+        let mut b = S31Bus::new();
+        eth_setup(&mut b);
+        b.write32(MAC + PTP_SSINC, 100).unwrap();
+        // Digital rollover (1e9 ns), initialize to (10s, 999_999_950ns).
+        b.write32(MAC + PTP_STSUR, 10).unwrap();
+        b.write32(MAC + PTP_STNSUR, 999_999_950).unwrap();
+        b.write32(MAC + PTP_TS_CTRL, PTP_EN_TS | PTP_CTRL_SSR | PTP_TSINIT).unwrap();
+        assert_eq!(b.read32(MAC + PTP_TS_CTRL).unwrap() & PTP_TSINIT, 0, "TSINIT self-clears");
+        assert_eq!((b.read32(MAC + PTP_STSR).unwrap(), b.read32(MAC + PTP_STNSR).unwrap()), (10, 999_999_950));
+        // Arm target at (11s, 40ns).
+        b.write32(MAC + PTP_TTSR, 11).unwrap();
+        b.write32(MAC + PTP_TTNSR, 40).unwrap();
+        b.write32(MAC + PTP_TS_CTRL, PTP_EN_TS | PTP_CTRL_SSR | PTP_TSTRIG).unwrap();
+        // One step adds 100ns -> rolls over to (11s, 50ns) >= target -> sets TSIS & DMA_TTI.
+        b.eth_step();
+        assert_eq!((b.read32(MAC + PTP_STSR).unwrap(), b.read32(MAC + PTP_STNSR).unwrap()), (11, 50));
+        assert_ne!(b.read32(MAC + MAC_INTS).unwrap() & INTS_TSIS, 0);
+        assert_ne!(b.read32(DMA + DMA_STATUS).unwrap() & DMA_TTI, 0);
+        // Clear-on-read PTP_TSR drains TSIS and DMA_TTI.
+        assert_ne!(b.read32(MAC + PTP_TSR).unwrap() & PTP_TSR_TSTARGT, 0);
+        assert_eq!(b.read32(MAC + MAC_INTS).unwrap() & INTS_TSIS, 0);
+        assert_eq!(b.read32(DMA + DMA_STATUS).unwrap() & DMA_TTI, 0);
+        // Subtract 1s, 100ns via TSUPDT + ADDSUB -> (9s, 999_999_950ns).
+        b.write32(MAC + PTP_STSUR, 1).unwrap();
+        b.write32(MAC + PTP_STNSUR, PTP_ADDSUB | 100).unwrap();
+        b.write32(MAC + PTP_TS_CTRL, PTP_EN_TS | PTP_CTRL_SSR | PTP_TSUPDT).unwrap();
+        assert_eq!((b.read32(MAC + PTP_STSR).unwrap(), b.read32(MAC + PTP_STNSR).unwrap()), (9, 999_999_950));
     }
 }
