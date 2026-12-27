@@ -254,6 +254,8 @@ pub struct Opts {
     pub i2s_tone: Vec<String>,
     pub mic_wav: Vec<String>,
     pub wav: Option<String>, pub tft_png: Option<String>, pub gram_png: Option<String>, pub dump: bool,
+    /// `--display-rotate N`: the view turned N degrees clockwise, for `--tft-png`, a script's touches and the page's start
+    pub display_rotate: Option<esp_soc::rotate::Rotation>,
     pub trace: bool, pub trace_from: u64, pub breaks: Vec<u32>, pub watch: Option<u32>, pub peeks: Vec<(u32, usize)>, pub pwm_pins: Vec<u8>, pub adc_pins: Vec<u8>, pub adc_raw: Vec<(u8, u16)>, pub disasms: Vec<(u32, usize)>,
     pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>, pub buslog: Option<String>,
     pub regstat: Option<String>, pub regtrace: Option<String>, pub regtrace_max: u64, pub regtrace_from_pc: Option<u32>,
@@ -349,6 +351,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--mic-wav" => o.mic_wav.push(next()),
             "--wav" => o.wav = Some(next()),
             "--tft-png" => o.tft_png = Some(next()),
+            "--display-rotate" => o.display_rotate = Some(next().parse().unwrap_or_else(|e| usage_error(&format!("--display-rotate: {e}")))),
             "--gram-png" => o.gram_png = Some(next()),
             "--no-dump" => o.dump = false,
             "--trace" => o.trace = true,
@@ -1232,6 +1235,12 @@ fn set_rtc_epoch(board: &mut dyn esp_soc::BoardModel, o: &Opts) {
     if !board.set_rtc_epoch(seconds) { usage_error(&format!("--rtc-epoch: board '{}' has no RTC that takes an epoch (custom board with a pcf85063 --device on the S3)", board.name())); }
 }
 
+/// `--display-rotate`: how the board's panel is mounted, or refuse on a board without one.
+fn set_display_rotate<S: Soc>(m: &mut Machine<S>, o: &Opts) {
+    if o.display_rotate.is_some() && m.bus.board_ref().display().is_none() { usage_error(&format!("--display-rotate: board '{}' has no display", m.bus.board_ref().name())); }
+    m.display_rotate = o.display_rotate;
+}
+
 /// Load `--script` (if given), ending uart0/uart1 payload lines with CRLF under `--script-uart-crlf`.
 fn load_action_script<S: Soc>(m: &mut Machine<S>, o: &Opts) -> Result<(), String> {
     let Some(p) = &o.script else { return Ok(()) };
@@ -1433,6 +1442,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let rom_boot = S::ROM_BOOT_DEFAULT;
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
     let console = o.console.clone().unwrap_or_else(|| if rom_boot { "uart0".into() } else { "both".into() });
+    set_display_rotate(m, o);
     m.bus.misc().log_unknown = o.log_periph;
     if !o.breaks.is_empty() { m.add_observer(Box::new(Breakpoints { pcs: o.breaks.clone() })); }
     if o.trace { m.add_observer(Box::new(Trace { from: o.trace_from })); }

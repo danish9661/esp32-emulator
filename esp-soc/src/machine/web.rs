@@ -58,6 +58,12 @@ fn trace_message(t: &GpioTrace, gen: u64, on: bool, first: u64, edges: &str) -> 
             on as u8, t.capacity(), t.len(), t.total(), t.dropped(), t.late())
 }
 
+/// The `board` message a page gets on connect. `display_rotate` (degrees) only with `--display-rotate`.
+fn board_message(name: &str, chip: &str, rotate: Option<crate::rotate::Rotation>) -> String {
+    let rotate = rotate.map_or_else(String::new, |r| format!(",\"display_rotate\":{}", r.degrees()));
+    format!("{{\"t\":\"board\",\"name\":\"{name}\",\"chip\":\"{chip}\"{rotate}}}")
+}
+
 /// Most trace edges one push carries to the page (50 pushes a second); the ring keeps the rest.
 const TRACE_LIVE_MAX: u64 = 512;
 
@@ -184,7 +190,7 @@ impl<S: Soc> Machine<S> {
             let mut hello: Vec<Vec<u8>> = Vec::new();
             if self.console.web_mask & 2 != 0 { hello.push(frame(1, format!("{{\"t\":\"serial\",\"src\":\"uart0\",\"data\":\"{}\"}}", json_escape(&String::from_utf8_lossy(&self.console.uart0))).as_bytes())); }
             if self.console.web_mask & 1 != 0 { hello.push(frame(1, format!("{{\"t\":\"serial\",\"src\":\"usb\",\"data\":\"{}\"}}", json_escape(&String::from_utf8_lossy(&self.console.usb))).as_bytes())); }
-            hello.push(frame(1, format!("{{\"t\":\"board\",\"name\":\"{}\",\"chip\":\"{}\"}}", board.name(), S::NAME).as_bytes()));
+            hello.push(frame(1, board_message(board.name(), S::NAME, self.display_rotate).as_bytes()));
             if self.net_tap.as_ref().is_some_and(|t| t.lock().unwrap().live_enabled()) { hello.push(frame(1, b"{\"t\":\"netmon\",\"linktype\":1}")); }
             if let Some((w_, h_, px, _)) = board.display() { hello.push(frame(2, &display_message(w_, h_, &px))); }
             // several panels on one bare board: caption each slot, then hand over every frame
