@@ -4,7 +4,7 @@
 //! image loading, reboot.
 use crate::observe::{Ctx, Observer, Wants};
 use crate::rotate::Rotation;
-use crate::soc::{CoreState, RunUntil, Soc, SocBus, Stop};
+use crate::soc::{CoreState, RunUntil, Soc, SocBus, Stop, StopRequest};
 use crate::web::WebServer;
 use crate::{elf, png};
 use emu_core::core::pc_bit;
@@ -234,6 +234,8 @@ pub struct Machine<S: Soc> {
     /// at waiti, batches that ran the whole grant, granted rounds, batches the bound refused, reserved.
     pub bb_stats: [u64; 8],
     run_steps: u64,
+    /// The host's request to end the run (`stop_request`), read where a run can end.
+    stop: StopRequest,
     /// `--display-rotate`: how the panel `display()` shows is mounted, for `write_tft_png`, a script's
     /// touches and the page's first view. The frames and touches on the web socket stay the panel's.
     pub display_rotate: Option<Rotation>,
@@ -270,6 +272,7 @@ impl<S: Soc> Machine<S> {
             camera_input: None, net_tap: None, web: None, host: HostIo::default(), ws: WebState { last_push_cycles: 0, push_interval: 0, audio_sent: 0, ring_updates: 0, grid_updates: Vec::new(), px_pending: 0, px_sent: 0, px_deferred: false, px_sent_extra: Vec::new(), panels_announced: 0, cam_pushed: u64::MAX, cam_sent: false, gpio_trace: None, trace_gen: 0, trace_sent: 0, trace_state: false },
             rt: Realtime { enabled: false, requested_speed: 1.0, wall_start: None, last_check: 0, behind: 0.0, resyncs: 0, speed: None, speed_mark: None, log: false, log_last: None, log_insns: (0, 0) },
             debug_rom: false, cost: None, model_accesses: Vec::new(), approximate_jit_timing: None, approximate_jit_frontiers: false, model_ready_at: vec![0; S::CORES], model_stop: None, model_attach_error: None,
+            stop: StopRequest::default(),
             display_rotate: None,
         }
     }
@@ -284,6 +287,15 @@ impl<S: Soc> Machine<S> {
     /// Scheduling steps consumed by `run`, including idle skips, retained across reboots.
     /// This is the budget unit accepted by `run`, not the sum of retired core instructions.
     pub fn run_steps(&self) -> u64 { self.run_steps }
+    /// A handle a board, a BLE controller or another host thread can use to end `run` early.
+    pub fn stop_request(&self) -> StopRequest { self.stop.clone() }
+    #[cold]
+    #[inline(never)]
+    fn requested_stop(&mut self) -> Option<Stop> {
+        if !self.stop.take() { return None; }
+        self.drain_console();
+        Some(Stop::Requested)
+    }
     /// Whether the chip reset that just stopped the run was the board's reset button (the page's
     /// Restart), not the firmware's doing. Reading it clears it.
     pub fn take_button_reset(&mut self) -> bool { std::mem::take(&mut self.button_reset) }
@@ -938,6 +950,7 @@ impl<S: Soc> Machine<S> {
             self.refresh_irq();
             if self.bus.sw_reset() { self.drain_console(); return Stop::SwReset; }
             if self.bus.cycles() >= self.max_cycles { self.drain_console(); return Stop::Halted; }
+            if self.stop.is_requested() { if let Some(s) = self.requested_stop() { return s; } }
             for (i, state) in on.iter_mut().enumerate().take(S::CORES).skip(1) {
                 *state = match S::core_state(&self.bus, i) {
                     CoreState::Reset => { self.core_held[i] = true; false }
@@ -1312,6 +1325,7 @@ impl<S: Soc> Machine<S> {
         let blocks = !self.probes.contains(Wants::INSN);
         let no_skip = self.probes.contains(Wants::NO_IDLE_SKIP);
         loop {
+            if self.stop.is_requested() && self.requested_stop().is_some() { return RunUntil::Requested; }
             let now = self.bus.cycles();
             if now >= target { return RunUntil::Reached; }
             if self.apply_script_events() { self.drain_console(); return RunUntil::Stop(Stop::Halted); }

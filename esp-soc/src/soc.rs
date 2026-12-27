@@ -24,6 +24,24 @@ pub enum Stop {
     CostModel { core: usize, pc: u32, reason: String },
     /// A timing configuration or lifecycle event was rejected.
     CostModelLifecycle { kind: LifecycleKind, reason: String },
+    /// The host asked for the run to end ([`StopRequest`]) at the end of the scheduling round.
+    Requested,
+}
+
+/// A host's request to end `Machine::run` (`Machine::stop_request`).
+#[derive(Clone, Default, Debug)]
+pub struct StopRequest(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl StopRequest {
+    /// Ask the run to end at its next round boundary.
+    pub fn request(&self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+    /// Whether a request is pending.
+    #[inline]
+    pub fn is_requested(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Relaxed) }
+    /// Whether a request was pending; clears it.
+    #[inline]
+    pub fn take(&self) -> bool { self.is_requested() && self.0.swap(false, std::sync::atomic::Ordering::Acquire) }
+    /// Withdraw a pending request.
+    pub fn clear(&self) { self.0.store(false, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// Why `Machine::run_until_cycle` returned.
@@ -33,6 +51,8 @@ pub enum RunUntil {
     Reached,
     /// the bus flagged a host event (`SocBus::take_host_event`): time stands at the instruction that caused it
     Yield,
+    /// a [`StopRequest`] was made in the round that ended here, or before the call
+    Requested,
     Stop(Stop),
 }
 

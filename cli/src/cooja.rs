@@ -173,7 +173,7 @@ impl<'a> Peer<'a> {
             RunUntil::Stop(Stop::Halted)
         } else { result };
         match result {
-            RunUntil::Reached => { self.drain_console(); self.report_radio(); None }
+            RunUntil::Reached | RunUntil::Requested => { self.drain_console(); self.report_radio(); None }
             RunUntil::Yield => {
                 self.drain_console();
                 let t = self.now_ns();
