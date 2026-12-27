@@ -15,10 +15,9 @@ const INT_RXFIFO_FULL: u32 = 1 << 0;
 const INT_TXFIFO_EMPTY: u32 = 1 << 1;
 pub const INT_FRM_ERR: u32 = 1 << 3;
 const INT_RXFIFO_OVF: u32 = 1 << 4;
-/// RXFIFO_TOUT (bit 8 on the S3/C3/C6 maps): silicon raises it once the line has been idle for
-/// rx_tout_thrhd symbols with bytes still in the FIFO. The IDF / Arduino drivers rely on it to
-/// pick up short messages below rxfifo_full_thrhd (a one-character command). Modelled as a level
-/// with no idle delay: raised while the FIFO holds bytes, so the driver's ISR drains them.
+/// RXFIFO_TOUT (bit 8 on every map). Where the layout names the timeout registers (`ToutRegs`), it is
+/// raised once `rx_tout_en` is set and `rx_tout_thrhd` has passed since the last byte entered the FIFO
+/// while bytes are still in it. Without `ToutRegs` (the S31) it stays raised while the FIFO holds bytes.
 const INT_RXFIFO_TOUT: u32 = 1 << 8;
 const INT_TX_DONE: u32 = 1 << 14;
 /// TXFIFO_EMPTY and TX_DONE: always true here, so INT_CLR cannot take them down.
@@ -44,26 +43,54 @@ pub struct UartLayout {
     pub autobaud_regs: u32,
     /// UART core clock the ROM runs the detector on when it is not in CLK_CONF (0x78), as on the C6 (PCR); 0 = CLK_CONF.
     pub autobaud_clock_hz: u32,
+    /// The receive-timeout registers, or None to keep RXFIFO_TOUT raised while the FIFO holds bytes.
+    pub rx_tout: Option<ToutRegs>,
 }
 impl UartLayout {
     // LOOPBACK: S3/C3 CONF0 bit 14 (uart_reg.h UART_LOOPBACK), C6 CONF0_SYNC bit 12;
     // the C5/H2/C61/P4 maps carry the same bit 12 and mount the C6 layout.
-    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0 };
-    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, loopback: 1 << 12, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000 };
+    pub const S3: UartLayout = UartLayout { thrhd_mask: 0x3ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, rx_tout: Some(ToutRegs::S3) };
+    pub const C3: UartLayout = UartLayout { thrhd_mask: 0x1ff, rxfifo_rst: 1 << 17, loopback: 1 << 14, rxfifo_cnt_mask: 0x3ff, autobaud_en: 1 << 27, autobaud_regs: 0x28, autobaud_clock_hz: 0, rx_tout: Some(ToutRegs::C3) };
+    pub const C6: UartLayout = UartLayout { thrhd_mask: 0xff, rxfifo_rst: 1 << 22, loopback: 1 << 12, rxfifo_cnt_mask: 0xff, autobaud_en: 1 << 19, autobaud_regs: 0x7c, autobaud_clock_hz: 40_000_000, rx_tout: Some(ToutRegs::C6) };
+}
+
+/// Where `rx_tout_en` and `rx_tout_thrhd` sit, and the threshold's unit.
+/// ESP-IDF v5.5.5 `components/soc/<chip>/register/soc/uart_reg.h`.
+#[derive(Clone, Copy, Debug)]
+pub struct ToutRegs {
+    pub en: (u32, u32),
+    pub thr: (u32, u32, u32),
+    pub thr_high: (u32, u32, u32),
+    pub eighths_per_unit: u64,
+    pub apb_select: (u32, u32),
+    pub reset: u32,
+}
+impl ToutRegs {
+    pub const ESP32: ToutRegs = ToutRegs { en: (0x24, 1 << 31), thr: (0x24, 24, 0x7f), thr_high: (0x58, 18, 7), eighths_per_unit: 64, apb_select: (0x20, 1 << 27), reset: 0 };
+    pub const S3: ToutRegs = ToutRegs { en: (0x24, 1 << 23), thr: (0x60, 17, 0x3ff), thr_high: (0, 0, 0), eighths_per_unit: 8, apb_select: (0, 0), reset: 10 };
+    pub const C3: ToutRegs = ToutRegs { en: (0x24, 1 << 21), thr: (0x60, 16, 0x3ff), thr_high: (0, 0, 0), eighths_per_unit: 8, apb_select: (0, 0), reset: 10 };
+    pub const C6: ToutRegs = ToutRegs { en: (0x64, 1), thr: (0x64, 2, 0x3ff), thr_high: (0, 0, 0), eighths_per_unit: 8, apb_select: (0, 0), reset: 10 };
 }
 
 // ------------------------------------------------------------------ UART
-pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64 }
+/// `idle` is the time since the last byte entered the FIFO, in CPU cycles x 8 x baud.
+pub struct Uart { pub tx_out: Vec<u8>, pub int_raw: u32, pub int_ena: u32, layout: UartLayout, rx: VecDeque<u8>, ram: RegRam, edges: u32, queue: VecDeque<u8>, credit: u64, idle: u64, tout_counting: bool, tout_expired: bool }
 impl Uart {
-    pub fn new(layout: UartLayout) -> Self { Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram: RegRam::new(), edges: 0, queue: VecDeque::new(), credit: 0 } }
+    pub fn new(layout: UartLayout) -> Self {
+        let mut ram = RegRam::new();
+        if let Some(t) = layout.rx_tout { ram.write(t.thr.0, t.reset << t.thr.1); }
+        Uart { tx_out: Vec::new(), int_raw: INT_ALWAYS, int_ena: 0, layout, rx: VecDeque::new(), ram, edges: 0, queue: VecDeque::new(), credit: 0, idle: 0, tout_counting: false, tout_expired: false }
+    }
     /// Bytes from the host into the receive FIFO; what does not fit is dropped and flagged RXFIFO_OVF.
     pub fn host_input(&mut self, data: &[u8]) {
         if self.autobaud_on() { self.edges = self.edges.saturating_add(9 * data.len() as u32).min(0x3ff); }
+        let mut moved = false;
         for &b in data {
             if self.rx.len() >= RX_FIFO_SIZE { self.int_raw |= INT_RXFIFO_OVF; break; }
             self.rx.push_back(b);
+            moved = true;
         }
+        if moved { self.byte_arrived(0); }
         self.refresh_rx_full();
     }
     /// Bytes injected by the host (a console, esptool through a bridge). The host has no line rate and can send far more
@@ -94,8 +121,9 @@ impl Uart {
         self.queue.extend(&data[..take]);
         if take < data.len() { self.int_raw |= INT_RXFIFO_OVF; }
     }
-    /// Host bytes waiting for room in the FIFO: the only case in which `advance` has work.
-    pub fn has_queued(&self) -> bool { !self.queue.is_empty() }
+    /// Host bytes waiting for room in the FIFO, or an active RX timeout countdown:
+    /// the cases in which `advance` has work (shared across all chip buses).
+    pub fn has_queued(&self) -> bool { !self.queue.is_empty() || self.tout_counting }
     fn pump(&mut self, max: usize) -> usize {
         let mut moved = 0;
         while moved < max && self.rx.len() < RX_FIFO_SIZE {
@@ -103,32 +131,77 @@ impl Uart {
             self.rx.push_back(b);
             moved += 1;
         }
-        if moved > 0 { self.refresh_rx_full(); }
+        if moved > 0 { self.byte_arrived(0); self.refresh_rx_full(); }
         moved
     }
+    /// The configured baud, 115200 when none is.
+    fn line_baud(baud: Option<u32>) -> u64 { baud.filter(|b| *b > 0).unwrap_or(115_200) as u64 }
+    /// `idle` units per CPU cycle: eight times the baud.
+    fn idle_rate(baud: Option<u32>) -> u64 { 8 * Self::line_baud(baud) }
     /// CPU cycles per byte at `baud` (10 bits per byte; 115200 when none is configured).
-    fn cycles_per_byte(cpu_hz: u64, baud: Option<u32>) -> u64 {
-        let baud = baud.filter(|b| *b > 0).unwrap_or(115_200) as u64;
-        (cpu_hz * 10 / baud).max(1)
-    }
-    /// Release queued host bytes at 10 bits per byte. `baud` is the configured rate (115200 when none is set). Credit
-    /// only accrues while a byte could move, so a full FIFO holds the line and no burst follows when it drains.
-    /// Returns whether any byte moved (the receive interrupt level may have changed).
+    fn cycles_per_byte(cpu_hz: u64, baud: Option<u32>) -> u64 { (cpu_hz * 10 / Self::line_baud(baud)).max(1) }
+    /// Release queued host bytes at 10 bits per byte, and count the receive timeout.
     pub fn advance(&mut self, cycles: u64, cpu_hz: u64, baud: Option<u32>) -> bool {
-        if self.queue.is_empty() || self.rx.len() >= RX_FIFO_SIZE { self.credit = 0; return false; }
-        let per_byte = Self::cycles_per_byte(cpu_hz, baud);
-        self.credit += cycles;
-        let due = (self.credit / per_byte) as usize;
-        if due == 0 { return false; }
-        let moved = self.pump(due);
-        self.credit = if moved < due { 0 } else { self.credit - moved as u64 * per_byte };
-        moved > 0
+        let mut changed = false;
+        let mut counted = false;
+        if self.queue.is_empty() || self.rx.len() >= RX_FIFO_SIZE { self.credit = 0; } else {
+            let per_byte = Self::cycles_per_byte(cpu_hz, baud);
+            self.credit += cycles;
+            let due = (self.credit / per_byte) as usize;
+            if due > 0 {
+                let moved = self.pump(due);
+                self.credit = if moved < due { 0 } else { self.credit - moved as u64 * per_byte };
+                if moved > 0 { self.idle = self.credit.saturating_mul(Self::idle_rate(baud)); counted = true; changed = true; }
+            }
+        }
+        if self.tout_counting {
+            if !counted { self.idle = self.idle.saturating_add(cycles.saturating_mul(Self::idle_rate(baud))); }
+            if self.idle >= self.tout_eighths().unwrap_or(0).saturating_mul(cpu_hz) { self.tout_expired = true; self.refresh_tout(); changed = true; }
+        }
+        changed
     }
-    /// CPU cycles until `advance` would release the next queued byte, or None when nothing can move (no queue, or a full
-    /// FIFO that only a read can open). An idle core must not be fast-forwarded past it.
+    /// CPU cycles until `advance` releases the next queued byte or the receive timeout expires.
     pub fn input_deadline(&self, cpu_hz: u64, baud: Option<u32>) -> Option<u64> {
-        if self.queue.is_empty() || self.rx.len() >= RX_FIFO_SIZE { return None; }
-        Some(Self::cycles_per_byte(cpu_hz, baud).saturating_sub(self.credit).max(1))
+        let input = (!self.queue.is_empty() && self.rx.len() < RX_FIFO_SIZE)
+            .then(|| Self::cycles_per_byte(cpu_hz, baud).saturating_sub(self.credit).max(1));
+        let tout = self.tout_counting.then(|| {
+            let left = self.tout_eighths().unwrap_or(0).saturating_mul(cpu_hz).saturating_sub(self.idle);
+            left.div_ceil(Self::idle_rate(baud)).max(1)
+        });
+        input.into_iter().chain(tout).min()
+    }
+    /// rx_tout_thrhd in eighths of a bit time while rx_tout_en is set; None while clear or unmodelled.
+    fn tout_eighths(&self) -> Option<u64> {
+        let t = self.layout.rx_tout?;
+        if self.ram.read(t.en.0) & t.en.1 == 0 { return None; }
+        let (off, shift, mask) = t.thr;
+        let (hoff, hshift, hmask) = t.thr_high;
+        let low = (self.ram.read(off) >> shift) & mask;
+        let high = if hmask == 0 { 0 } else { (self.ram.read(hoff) >> hshift) & hmask };
+        let thr = u64::from(low | high << mask.count_ones());
+        let (soff, sbit) = t.apb_select;
+        if sbit != 0 && self.ram.read(soff) & sbit == 0 {
+            let div = self.ram.read(0x14);
+            let int = u64::from(div & 0xfffff);
+            let bit16 = (int * 16 + u64::from((div >> 20) & 15)).max(1);
+            return Some(if thr == 0 { 0 } else { (thr * 8 * 16 * int * 2 / (10 * bit16)).div_ceil(2).max(1) });
+        }
+        Some(thr * t.eighths_per_unit)
+    }
+    fn byte_arrived(&mut self, idle: u64) { self.idle = idle; self.tout_expired = false; self.refresh_tout(); }
+    fn tout_config_written(&mut self) {
+        let was = self.tout_counting;
+        self.refresh_tout();
+        if !was && self.tout_counting { self.idle = 0; }
+    }
+    fn refresh_tout(&mut self) {
+        if self.layout.rx_tout.is_none() {
+            if !self.rx.is_empty() { self.int_raw |= INT_RXFIFO_TOUT; }
+            return;
+        }
+        let bits = self.tout_eighths();
+        self.tout_counting = matches!(bits, Some(b) if b > 0) && !self.rx.is_empty() && !self.tout_expired;
+        if bits == Some(0) || (bits.is_some() && self.tout_expired && !self.rx.is_empty()) { self.int_raw |= INT_RXFIFO_TOUT; }
     }
     /// CONF1 rxfifo_full_thrhd (the layout says how wide); the silicon reset value is 0x60, a
     /// driver that wants every byte sets 1. RXFIFO_FULL is a level here: it stays raised while the count is at or
@@ -143,7 +216,7 @@ impl Uart {
     }
     fn refresh_rx_full(&mut self) {
         if self.rx.len() >= self.rx_full_threshold() { self.int_raw |= INT_RXFIFO_FULL; }
-        if !self.rx.is_empty() { self.int_raw |= INT_RXFIFO_TOUT; }
+        self.refresh_tout();
     }
     /// Configured baud, including the fractional UART and source-clock dividers.
     /// `clock` is CLK_CONF on S3/C3 or PCR_UARTn_SCLK_CONF on C6.
@@ -193,6 +266,7 @@ impl Uart {
             0x0 => {
                 let b = self.rx.pop_front().map(|b| b as u32).unwrap_or(0);
                 self.lower_rx_full_when_drained();
+                if self.rx.is_empty() { self.tout_counting = false; }
                 b
             }
             0x4 => self.int_raw,
@@ -218,13 +292,21 @@ impl Uart {
             0xc => self.int_ena = v,
             0x10 => { self.int_raw &= !v | INT_ALWAYS; self.refresh_rx_full(); }
             0x20 => {
-                if v & self.layout.rxfifo_rst != 0 { self.rx.clear(); }
+                if v & self.layout.rxfifo_rst != 0 { self.rx.clear(); self.tout_counting = false; }
                 let ab = self.layout.autobaud_en;
                 if ab != 0 && v & ab != 0 && self.ram.read(off) & ab == 0 { self.edges = 0; }   // detector restarts
                 self.ram.write(off, v);
+                if matches!(self.layout.rx_tout, Some(t) if t.apb_select.0 == off && t.apb_select.1 != 0) { self.tout_config_written(); }
             }   // CONF0 rxfifo_rst
-            0x24 => { self.ram.write(off, v); self.refresh_rx_full(); }
-            _ => self.ram.write(off, v),
+            0x24 => {
+                self.ram.write(off, v);
+                if self.layout.rx_tout.is_some() { self.tout_config_written(); }
+                self.refresh_rx_full();
+            }
+            _ => {
+                self.ram.write(off, v);
+                if let Some(t) = self.layout.rx_tout { if off == t.thr.0 || off == t.en.0 || off == t.thr_high.0 && t.thr_high.2 != 0 { self.tout_config_written(); } }
+            }
         }
     }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
@@ -444,11 +526,13 @@ mod tests {
     fn loopback_tx_byte_is_received_and_times_out_after_the_last_byte() {
         let mut u = Uart::new(UartLayout::S3);
         u.write(0x20, 1 << 14);                   // LOOPBACK
-        u.write(0x24, 120);                       // rxfifo_full_thrhd above one byte
+        u.write(0x24, 120 | (1 << 23));                       // rxfifo_full_thrhd + rx_tout_en
         u.write(0xc, INT_RXFIFO_FULL | INT_RXFIFO_TOUT);
         u.write(0x0, b'A' as u32);
         assert_eq!(u.tx_out, b"A", "the byte still transmits on the pin");
         assert_eq!(u.read(0x1c) & 0x3ff, 1, "and arrives in the own RX FIFO");
+        assert_eq!(u.read(0x4) & INT_RXFIFO_TOUT, 0, "waits for the idle threshold");
+        u.advance((160_000_000u64 * 10).div_ceil(115_200), 160_000_000, None);
         assert_ne!(u.read(0x4) & INT_RXFIFO_TOUT, 0, "timeout interrupt after the byte");
         assert_eq!(u.read(0x4) & INT_RXFIFO_FULL, 0, "below the full threshold");
         assert!(u.irq());
@@ -501,8 +585,13 @@ mod tests {
     #[test]
     fn short_message_raises_rx_timeout() {
         let mut u = Uart::new(UartLayout::S3);
-        u.write(0x24, 120); u.write(0xc, INT_RXFIFO_TOUT);
+        u.write(0x24, 120 | (1 << 23)); u.write(0x60, 10 << 17); u.write(0xc, INT_RXFIFO_TOUT);
         u.host_input(b"?");
+        assert!(!u.irq(), "not raised before the idle threshold");
+        let ten_bits = (160_000_000u64 * 10).div_ceil(115_200);
+        u.advance(ten_bits - 1, 160_000_000, None);
+        assert!(!u.irq(), "still waiting before 10 bit times");
+        u.advance(1, 160_000_000, None);
         assert!(u.irq() && u.read(0x4) & INT_RXFIFO_FULL == 0);
         let _ = u.read(0x0);                      // the driver drains the byte
         u.write(0x10, INT_RXFIFO_TOUT);
