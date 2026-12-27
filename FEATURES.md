@@ -728,8 +728,9 @@ Tests: `cargo test --release --workspace -- --include-ignored --skip external_`
   `#501` (BLE flash patch protection across `write_flash`), `#503` (block cache 16K
   victim slots), `#505` (S31 CLINT MSIP→CLIC ID 3), `#506` (RMT `MEM_RADDR_EX` + 384-word
   RAM), `#507` (BLE hook sorted binary search), `#508` (UART `RXFIFO_TOUT` idle threshold
-  across all chips), `#515` (`tools/make-sd-image.py`), `#516`+`#529` (I2C clock stretching,
-  timeout & peripheral reset), `#526` (C3/C6 idle skip to `next_deadline`), `#532` (Xtensa
-  FP/PIE fixes).
-- Last updated: 2026-12-27 (`md` branch after upstream backports, `#21`, C6 `LP_WDT`/`LP_I2C`,
+  across all chips), `#509` (`--net station=A.B.C.D`), `#511` (`StopRequest`), `#514`
+  (`--display-rotate`), `#515` (`tools/make-sd-image.py`), `#516`+`#529` (I2C clock stretching,
+  timeout & peripheral reset), `#517` (`Emu::new_with_board`), `#521` (classic `fast_mem`),
+  `#526` (C3/C6 idle skip to `next_deadline`), `#532` (Xtensa FP/PIE fixes).
+- Last updated: 2026-12-27 (`md` branch after 17 upstream backports, `#21`, C6 `LP_WDT`/`LP_I2C`,
   and S31 CLINT).
