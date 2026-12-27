@@ -210,6 +210,12 @@ pub trait SocBus: Bus {
     fn cpu_cycles_for_bus(&self, cycles: u64) -> u64 { cycles }
     /// CPU cycles from the current device horizon to the next transition that may wake a core.
     fn next_deadline(&self) -> Option<u64> { None }
+    /// How many CPU cycles a machine whose cores all sleep may skip in one step, when that is more
+    /// than `Soc::IDLE_CHUNK`: nonzero only while `next_deadline` or the limit itself bounds every
+    /// timed change of the bus, and no further than they can see. The limit bounds what a round does
+    /// when it finds it due, in whole chunks (`esp_periph::whole_chunks_before`, EX283). 0 (the
+    /// default, for a bus nobody has audited) keeps the chunk.
+    fn idle_skip_limit(&self) -> u64 { 0 }
     fn irq_dirty(&mut self) -> &mut bool;
     /// Arm or disarm device-register deferral for a multi-quantum run (EX133); clears the flag.
     /// Whether `set_defer` is honoured; without it a multi-quantum run is never attempted.

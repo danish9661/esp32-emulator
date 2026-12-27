@@ -44,7 +44,7 @@ pub mod usb_otg;
 pub mod twai;
 pub mod twaifd;
 
-pub use device::{Device, WriteEffect};
+pub use device::{whole_chunks_before, Device, WriteEffect};
 pub use mmio::{DeviceSet, Dispatch, Misc, NO_SOURCE};
 pub use regram::RegRam;
 pub use uart::{Uart, UartLayout};

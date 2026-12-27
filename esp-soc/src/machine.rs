@@ -948,8 +948,13 @@ impl<S: Soc> Machine<S> {
             if idle[..S::CORES].iter().all(|&x| x) && !slow_path {
                 // Stop at every known source of new work, including core-local timers. Device
                 // deadlines alone do not include CCOMPARE or host-script actions.
-                let limit = S::IDLE_CHUNK.min(max_insns - n).min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles()));
+                let limit = self.idle_chunk().min(max_insns - n).min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles()));
                 let chunk = self.idle_budget(limit, &on);
+                // A skip passes the rounds that would have printed what waits; `--exit-on` may end the run on it.
+                if chunk > S::IDLE_CHUNK {
+                    self.drain_console();
+                    if self.bus.cycles() >= self.max_cycles { return Stop::Halted; }
+                }
                 for (i, &enabled) in on.iter().enumerate().take(S::CORES) { if enabled { self.cores[i].idle_advance(chunk as u32); } }
                 n += chunk;
                 self.run_steps += chunk;
@@ -1250,6 +1255,14 @@ impl<S: Soc> Machine<S> {
             Stop::SwReset => Err(self.finish_reset(if core > 0 { q } else { at })),
             s => { self.drain_console(); Err(s) }
         }
+    }
+
+    /// Maximum idle skip allowed by this machine's configuration (EX283): observers, real-time
+    /// pacing and the web UI keep `S::IDLE_CHUNK` without asking the bus.
+    #[inline]
+    pub fn idle_chunk(&self) -> u64 {
+        if self.probes.0 != 0 || self.rt.enabled || self.web.is_some() { return S::IDLE_CHUNK; }
+        self.bus.idle_skip_limit().max(S::IDLE_CHUNK)
     }
 
     /// Positive idle advance bounded by device work, enabled cores' wakeups and host actions.

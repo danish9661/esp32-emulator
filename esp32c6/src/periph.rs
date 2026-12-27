@@ -895,6 +895,13 @@ impl Peripherals {
         }
     }
 
+    /// Whether a device advances with time and neither `cycles_until_timer` nor the bounds of
+    /// `idle_skip_limit` say when it next acts (EX283): MCPWM with its clock on, I2S RX/TX, and an
+    /// LEDC interrupt other than a fade's end. (LP_TIMER and LP_WDT both report `next_deadline`.)
+    pub(crate) fn untimed_activity(&self) -> bool {
+        self.mcpwm.clock_enabled || self.optional.i2s0.rx_running() || self.optional.i2s0.tx_running() || self.ledc.untimed_interrupt()
+    }
+
     pub fn refresh_work(&mut self) { self.work_pending = self.spi_exec || self.optional.i2s0.rx_running() || self.optional.i2s0.tx_running(); }
 
     /// PCR reset pulse for a peripheral modeled here; only ECC uses it so far.

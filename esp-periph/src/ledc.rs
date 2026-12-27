@@ -250,6 +250,11 @@ impl Ledc<$classic> {
             self.fade[ch] = f;
         }
     }
+    /// Whether an enabled LEDC interrupt source other than a fade's end could fire on a wrap.
+    pub fn untimed_interrupt(&self) -> bool {
+        self.active != 0 && self.ena != 0 && (self.ena & u32::from(self.active) != 0
+            || (0..self.channels()).any(|ch| self.pending[ch] && self.ena & (1 << (4 + ch)) != 0))
+    }
     /// Ticks until the next wrap of a timer that matters: one with a fading channel whose
     /// DUTY_CHNG_END interrupt is enabled, and with `all`, one with its overflow interrupt
     /// enabled or a pending plain update.

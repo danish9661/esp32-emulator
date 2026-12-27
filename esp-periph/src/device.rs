@@ -40,6 +40,9 @@ pub trait Device {
     fn debug(&mut self, _on: bool) {}
 }
 
+/// Largest multiple of `chunk` that leaves at least one full `chunk` before `due`.
+pub fn whole_chunks_before(due: u64, chunk: u64) -> u64 { due.saturating_sub(chunk + 1) / chunk * chunk }
+
 impl<T: Device> Device for Box<T> {
     fn read(&mut self, off: u32) -> u32 { (**self).read(off) }
     fn write(&mut self, off: u32, v: u32) -> WriteEffect { (**self).write(off, v) }

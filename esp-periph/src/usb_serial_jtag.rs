@@ -36,6 +36,7 @@ impl UsbSerialJtag {
     pub fn new(cpu_hz: u64) -> Self { UsbSerialJtag { sof_period: cpu_hz / 4000, connected: true, dbg: false, sof_count: 0, sof_acc: 0, tx_fifo: Vec::new(), tx_out: Vec::new(), rx_packets: Default::default(), rx_queued: 0, rx_dropped: 0, rx: Default::default(), int_raw: 0, int_ena: 0, conf0: 0, ram: RegRam::new() } }
     /// advance by CPU cycles; raise SOF interrupt every 1 ms of emulated time
     pub fn tick(&mut self, cycles: u64) { if !self.connected { return; } self.sof_acc += cycles; if self.sof_acc >= self.sof_period { self.sof_acc -= self.sof_period; self.int_raw |= 1 << 1; if self.dbg { self.sof_count += 1; } } /* 4x per tick: HWCDC's tick hook clears it each tick */ }
+    pub fn sof_due(&self) -> Option<u64> { (self.connected && self.int_ena & 1 << 1 != 0).then(|| self.sof_period.saturating_sub(self.sof_acc)) }
     pub fn read(&mut self, off: u32) -> u32 {
         match off {
             0x0 => { let b = self.rx.pop_front().map(|b| b as u32).unwrap_or(0); self.present_packet(); b }

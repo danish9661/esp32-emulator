@@ -168,6 +168,16 @@ impl esp_soc::SocBus for SocBus {
         let timer = if self.uart_busy { timer.into_iter().chain(self.uart_deadline()).min() } else { timer };
         if self.periph.i2s_rx || self.periph.i2s_tx { Some(timer.unwrap_or(u64::MAX).min(256)) } else { timer }
     }
+    /// EX283: skip idle time to `next_deadline` when every active device is bounded.
+    fn idle_skip_limit(&self) -> u64 {
+        let p = &self.periph;
+        let air = p.wifi.link.on_air();
+        if air && p.wifi.link.host_may_answer() || p.untimed_activity() || (self.uart_pins && (!self.board_edges || self.board.next_deadline().is_none())) { return 0; }
+        let mut limit = u64::from(u32::MAX >> 1);
+        if air { limit = limit.min(self.cycles_until_us(p.wifi.link.quiet_until())); }
+        if let Some(due) = p.usb.sof_due() { limit = limit.min(due); }
+        esp_periph::whole_chunks_before(limit, <crate::soc::C3 as Soc>::IDLE_CHUNK)
+    }
     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
     fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }

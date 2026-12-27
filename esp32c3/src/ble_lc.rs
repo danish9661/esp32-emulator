@@ -141,6 +141,9 @@ impl BleLc {
         }
     }
     pub fn enabled(&self) -> bool { self.state.is_some() }
+    /// An event entry waits for the one in progress: `service` takes it up in the first round after
+    /// that one ends, and only then knows when it is due (`next_deadline` cannot say).
+    pub fn event_queued(&self) -> bool { self.state.as_ref().is_some_and(|s| !s.kicks.is_empty()) }
 }
 
 fn half(bytes: &[u8], offset: usize) -> u16 { u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) }
