@@ -234,7 +234,7 @@ impl DeviceSpec {
             u8::try_from(v).map_err(|_| format!("--device: {what} {v} outside 0..255"))
         };
         match kind.as_str() {
-            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" | "pcf8523" | "pcf85063" => {
+            "tmp102" | "max30205" | "adxl345" | "ina226" | "amg8833" | "ms5611" | "ms5837" | "max30100" | "bmp180" | "bmp280" | "bmp388" | "bmp390" | "bmi160" | "bma400" | "bmi270" | "bmm150" | "qmc5883l" | "qmc5883p" | "lis2mdl" | "lsm303dlhc-accel" | "lsm303dlhc-mag" | "ft5x06" | "aht10" | "aht20" | "aht21" | "lsm6ds3" | "mpu6500" | "mpu6886" | "mpu9250" | "lis3dh" | "lis2dw12" | "sh1106" | "tcs34725" | "htu21d" | "sht21" | "si7021" | "max30102" | "vl6180x" | "cardkb2" | "pn532" | "pcf8523" | "pcf85063" | "axp2101" => {
                 if fields.len() != 2 {
                     return Err(format!("--device: I2C needs BUS:ADDR:{kind}, got {s:?}"));
                 }
@@ -283,7 +283,7 @@ impl DeviceSpec {
                 let x_offset = u16::try_from(n[3]).map_err(|_| format!("--device: x offset {} too large", n[3]))?;
                 Ok(DeviceSpec::Co5300 { host: byte(n[0], "host")?, width: n[1] as usize, height: n[2] as usize, x_offset })
             }
-            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, pcf8523, pcf85063, ws2812, st7735, ili9341, ili9486, ili9488, nt7534, co5300)")),
+            _ => Err(format!("--device: unknown model {kind:?} (tmp102, max30205, adxl345, ina226, amg8833, ms5611, ms5837, max30100, bmp180, bmp280, bmp388, bmp390, bma400, bmi160, bmi270, bmm150, qmc5883l, qmc5883p, lis2mdl, lsm303dlhc-accel, lsm303dlhc-mag, ft5x06, aht10, aht20, aht21, lsm6ds3, mpu6500, mpu6886, mpu9250, lis3dh, lis2dw12, sh1106, tcs34725, htu21d, sht21, si7021, max30102, vl6180x, cardkb2, pn532, pcf8523, pcf85063, axp2101, ws2812, st7735, ili9341, ili9486, ili9488, nt7534, co5300)")),
         }
     }
 }
@@ -628,6 +628,7 @@ impl BoardModel for ConfigurableBoard {
                     "vl6180x" => Box::new(devices::vl6180x::Vl6180x::with_address(*addr)),
                     "pcf8523" => Box::new(devices::pcf8523::Pcf8523::new(self.motion.clone(), self.clock_hz)),
                     "pcf85063" => Box::new(devices::pcf85063::Pcf85063::new(self.pcf85063_rtcs[&(*bus, *addr)].clone())),
+                    "axp2101" => Box::new(devices::axp2101::Axp2101::new(std::sync::Arc::new(std::sync::Mutex::new(devices::axp2101::Axp2101State::new((self.clock_hz / 1000).max(1)))))),
                     "ina226" => Box::new(devices::ina226::Ina226::new(self.motion.clone(), self.clock_hz)),
                     "amg8833" => Box::new(devices::amg8833::Amg8833::new(self.motion.clone(), self.clock_hz)),
                     "ms5611" | "ms5837" => Box::new(devices::ms56xx::Ms56xx::new(model == "ms5837")),

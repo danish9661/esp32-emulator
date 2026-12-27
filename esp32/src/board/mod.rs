@@ -35,7 +35,7 @@ pub fn make_board(name: &str) -> Option<esp_soc::Board> {
         { let _ = addr; return None; }
     }
     match name {
-        "none" | "bare" | "esp32dev" => Some(Box::new(esp_soc::NoBoard)),
+        "none" | "bare" | "esp32dev" | "wroom32" | "esp32-wroom32" => Some(Box::new(esp_soc::NoBoard)),
         "ttgo-tdisplay" | "tdisplay" => Some(Box::new(TtgoTDisplay::new())),
         "ai-thinker-cam" | "esp32cam" => Some(Box::new(aithinker::AiThinkerCam::default())),
         "cyd" | "esp32-2432s028" => Some(Box::new(cyd::Cyd::new())),
