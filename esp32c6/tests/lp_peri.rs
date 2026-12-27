@@ -72,17 +72,16 @@ fn lp_wdt_config_storage_and_date() {
     assert_eq!(b.periph.lpsys.reset_cause, esp_periph::RST_RTCWDT_SYS);
 }
 
-/// GAP (named): LP_I2C has no device in the C6 `device_set!` table (block 0xb1
-/// mounts LP_AON/LP_UART/LP_WDT only), so its registers at 0x600B1800 fall into
-/// the generic misc storage backing unmapped blocks: writes read back, but
-/// there is no SCL/CTR/INT semantics and no I2C transaction behaviour. When a
-/// device lands, this cell should flip to behavioural readbacks.
 #[test]
-fn lp_i2c_registers_are_dead_named_gap() {
+fn lp_i2c_mounted_controller_semantics() {
     let mut b = SocBus::new(1024, [0; 6]);
-    for off in [0x00, 0x04, 0x20] {
-        b.write32(LP_I2C + off, 0x1234_5678).unwrap();
-        assert_eq!(b.read32(LP_I2C + off).unwrap(), 0x1234_5678,
-            "LP_I2C +{off:#x} unmounted: misc storage only, no device behaviour");
-    }
+    // LP_I2C is mounted on block 0xb1 @ 0x800..=0xbff (0x600B_1800) using the shared I2c controller.
+    b.write32(LP_I2C + 0x00, 0x123).unwrap();
+    assert_eq!(b.read32(LP_I2C + 0x00).unwrap(), 0x123, "SCL_LOW_PERIOD round-trip");
+    // INT_RAW (+0x20) is driven by controller state, not plain storage.
+    b.write32(LP_I2C + 0x20, 0xffff_ffff).unwrap();
+    assert_eq!(b.read32(LP_I2C + 0x20).unwrap(), 0, "INT_RAW is hardware-set only");
+    // CTR.TRANS_START (bit 5) self-clears.
+    b.write32(LP_I2C + 0x04, (1 << 4) | (1 << 5)).unwrap();
+    assert_eq!(b.read32(LP_I2C + 0x04).unwrap() & (1 << 5), 0, "TRANS_START self-clears");
 }

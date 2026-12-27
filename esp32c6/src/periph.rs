@@ -634,6 +634,7 @@ pub struct OptionalPeripherals {
     pub ecc: crate::ecc::Ecc,
     pub parlio: crate::parlio::Parlio,
     pub sdio: crate::sdio::SdioSlave,
+    pub lp_i2c: esp_periph::i2c::I2c,
 }
 
 pub struct Peripherals {
@@ -748,6 +749,7 @@ device_set! { Peripherals; inline always; clock: (clock) CPU_HZ, [(ClockDomain::
     0xb0 "LP_TIMER" alias (lpsys) @ 0xc00..=0xfff => [];
     0xb1 "LP_AON" alias (lpsys) delta 0x400 @ 0x000..=0x3ff => [];
     0xb1 "LP_UART" (lp_uart) delta -0x400 @ 0x400..=0x49f => [];
+    0xb1 "LP_I2C" optional (optional.lp_i2c) delta -0x800 @ 0x800..=0xbff => [];
     0xb1 "LP_WDT" alias (lpsys) delta -0x400 @ 0xc00..=0xfff => [];
     0xb2 "LPPERI_RNG" (rng) @ 0x808..=0x80b => [];
     0xb2 "LPPERI" (lpperi) delta -0x800 @ 0x800..=0xbff => [];
@@ -795,7 +797,7 @@ impl Peripherals {
             intmtx: IntMatrix::new(), intc: Intc::new(), cache: Cache::new(), lpsys: LpSys::new(), pmu: Pmu::new(), lp_uart: LpUart::new(), lpperi: LpPeri::new(), pcr: Pcr::new(), ana_mst: AnaMst::new(), assist_debug: AssistDebug::new(),
             rng: Rng::with_seed(mac_rng_seed(mac)), cpu_sub: RegRam::new(),
             misc: Misc::new(), spi_exec: false, clock: Self::new_clock(),
-            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default() }), work_pending: false,
+            optional: Box::new(OptionalPeripherals { i2s0: esp_periph::I2s::new(CPU_HZ), ecc: Default::default(), parlio: crate::parlio::Parlio::new(), sdio: Default::default(), lp_i2c: esp_periph::i2c::I2c::new() }), work_pending: false,
             flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM),
         }
     }
