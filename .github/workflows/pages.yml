@@ -27,7 +27,7 @@ jobs:
         run: node tools/check-wasm-sections.mjs web/wasm/esp32sim.wasm
       - name: Assemble Pages site (_site/)
         run: |
-          rm -rf _site && mkdir -p _site/wasm
+          rm -rf _site && mkdir -p _site/wasm _site/fw
           cp -r demo/* _site/
           cp wasm/worker.js wasm/jit.mjs wasm/pacing.mjs wasm/experiments.mjs _site/wasm/
           if [ -f wasm/esp32sim-bridge.wasm ]; then
@@ -35,8 +35,11 @@ jobs:
           else
             cp web/wasm/esp32sim.wasm _site/wasm/esp32sim-bridge.wasm
           fi
+          cp web/wasm/fw/public/*.bin _site/fw/ 2>/dev/null || true
+          tools/fetch-rom-elfs.sh _site/fw || true
           v=${GITHUB_SHA::8}
-          sed -i "s|./styles.css|./styles.css?v=$v|; s|./app.js|./app.js?v=$v|" _site/index.html
+          sed -i "s|./landing.css|./landing.css?v=$v|" _site/index.html
+          sed -i "s|./styles.css|./styles.css?v=$v|; s|./app.js|./app.js?v=$v|" _site/console.html
           sed -i "s|./wasm/worker.js|./wasm/worker.js?v=$v|; s|./wasm/esp32sim-bridge.wasm|./wasm/esp32sim-bridge.wasm?v=$v|" _site/app.js
       - uses: actions/upload-pages-artifact@v3
         with:

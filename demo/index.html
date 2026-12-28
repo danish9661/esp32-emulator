@@ -3,224 +3,153 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>esp32-emu — Interactive ESP32 WebAssembly Emulator</title>
-  <meta name="description" content="Run ESP32, ESP32-S3, C3, C6, C5, C61, H2, P4, and S31 firmware directly in your browser with WebAssembly. Live LCD/OLED display, serial console, GPIO trace, Wi-Fi, BLE, and Thread/Zigbee support." />
-  <meta name="keywords" content="esp32, esp32-s3, esp32-c3, esp32-c6, esp32-c5, esp32-h2, esp32-p4, esp32-s31, emulator, simulator, webassembly, wasm, browser, microcontroller, risc-v, xtensa, ble, thread, zigbee, wifi" />
+  <title>esp32-emu — Open-Source ESP32 Emulator in Rust &amp; WebAssembly</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <meta name="description" content="Open-source ESP32 emulator in Rust & WebAssembly. Run real ESP32, S3, C3, C6, C5, C61, H2, P4, and S31 firmware in your browser with Wi-Fi, BLE, Thread, Zigbee, Ethernet, and live displays." />
+  <meta name="keywords" content="esp32, esp32 emulator, esp32 simulator, esp32-s3, esp32-c3, esp32-c6, esp32-c5, esp32-h2, esp32-p4, esp32-s31, webassembly, wasm, rust, risc-v, xtensa, micropython, ble, thread, zigbee, wifi" />
   <meta name="author" content="Danish" />
   <meta name="robots" content="index, follow" />
   <link rel="canonical" href="https://esp32-emu.danish9661.me/" />
 
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="esp32-emu" />
-  <meta property="og:title" content="esp32-emu — Interactive ESP32 WebAssembly Emulator" />
-  <meta property="og:description" content="Full-system ESP32-family emulator running in the browser via WebAssembly with live display, serial console, GPIO, Wi-Fi, BLE, and 802.15.4." />
+  <meta property="og:title" content="esp32-emu — Open-Source ESP32 Emulator in Rust & WebAssembly" />
+  <meta property="og:description" content="Boot real ESP32, S3, C3, C6, C5, C61, H2, P4, and S31 firmware right in your browser with live LCD/OLED display, serial console, Wi-Fi, BLE, and Thread/Zigbee." />
   <meta property="og:url" content="https://esp32-emu.danish9661.me/" />
 
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="esp32-emu — Interactive ESP32 WebAssembly Emulator" />
-  <meta name="twitter:description" content="Run ESP32, S3, C3, C6, C5, C61, H2, P4, and S31 firmware right in your browser with WebAssembly." />
+  <meta name="twitter:title" content="esp32-emu — Open-Source ESP32 Emulator in Rust & WebAssembly" />
+  <meta name="twitter:description" content="Run unmodified ESP32-family firmware in a browser tab with Rust & WebAssembly." />
 
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "esp32-emu",
+    "alternateName": ["ESP32 Emulator", "ESP32-S3 Emulator", "ESP32-C6 Emulator"],
     "url": "https://esp32-emu.danish9661.me/",
+    "codeRepository": "https://github.com/danish9661/esp32-emu",
+    "license": "https://opensource.org/licenses/MIT",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "Web Browser",
-    "description": "Full-system ESP32-family emulator (ESP32, S3, C3, C6, C5, C61, H2, P4, S31) running in WebAssembly with live display, serial console, GPIO, Wi-Fi, BLE, and Thread/Zigbee support.",
-    "offers": {
-      "@type": "Offer",
-      "price": "0",
-      "priceCurrency": "USD"
-    }
+    "operatingSystem": "Any (runs in a web browser)",
+    "description": "Open-source full-system ESP32 emulator written in Rust & WebAssembly supporting ESP32, S3, C3, C6, C5, C61, H2, P4, and S31 with Wi-Fi, BLE, BR/EDR, Thread, Zigbee, Ethernet, and live displays.",
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
   }
   </script>
 
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./landing.css" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-dot" aria-hidden="true"></span>
-      <span class="brand-name">esp32-emu</span>
-      <span class="brand-tag">WASM</span>
-    </div>
-
-    <div class="controls">
-      <label class="field">
-        <span>Chip</span>
-        <select id="chip-select" aria-label="Target chip">
-          <option value="esp32s3">ESP32-S3 (240 MHz)</option>
-          <option value="esp32">ESP32 Classic (240 MHz)</option>
-          <option value="esp32c3">ESP32-C3 (160 MHz)</option>
-          <option value="esp32c6">ESP32-C6 (160 MHz)</option>
-          <option value="esp32c5">ESP32-C5 (240 MHz)</option>
-          <option value="esp32c61">ESP32-C61 (160 MHz)</option>
-          <option value="esp32h2">ESP32-H2 (96 MHz)</option>
-          <option value="esp32p4">ESP32-P4 (400 MHz)</option>
-          <option value="esp32s31">ESP32-S31 (320 MHz)</option>
-        </select>
-      </label>
-
-      <label class="field">
-        <span>Board</span>
-        <select id="board-select" aria-label="Board preset">
-          <option value="none">Bare Module</option>
-        </select>
-      </label>
-
-      <label class="field">
-        <span>Speed</span>
-        <select id="speed-select" aria-label="Simulation speed">
-          <option value="0.25">0.25×</option>
-          <option value="0.5">0.5×</option>
-          <option value="1" selected>1.0×</option>
-          <option value="2">2.0×</option>
-          <option value="0">Uncapped</option>
-        </select>
-      </label>
-
-      <div class="btn-group">
-        <button id="btn-run" class="btn primary" type="button">▶ Run</button>
-        <button id="btn-pause" class="btn" type="button" disabled>❚❚ Pause</button>
-        <button id="btn-reset" class="btn" type="button" disabled>↺ Reset</button>
-      </div>
-
-      <label class="btn upload-btn" title="Load a merged flash .bin image">
-        <span>Upload .bin</span>
-        <input id="fw-file" type="file" accept=".bin,.elf" hidden />
-      </label>
+  <header class="nav">
+    <div class="nav-inner">
+      <a class="brand" href="./">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="#0e0e10" stroke-width="2.4" stroke-linecap="round">
+            <rect x="6" y="6" width="12" height="12" rx="2" fill="#0e0e10" stroke="#0e0e10"/>
+            <rect x="9" y="9" width="6" height="6" rx="1" fill="none" stroke="#ff7a1a" stroke-width="1.8"/>
+          </svg>
+        </span>
+        <span class="brand-name">esp32-emu</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#chips">Chips</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="https://github.com/danish9661/esp32-emu" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn primary sm" href="./console.html">Launch Console →</a>
+      </nav>
     </div>
   </header>
 
-  <main class="workspace">
-    <section class="panel board-panel" aria-label="Board and peripherals">
-      <div class="panel-header">
-        <h2>Hardware &amp; Controls</h2>
-        <span id="status-pill" class="pill idle">Idle</span>
+  <main>
+    <section class="hero">
+      <div class="badge">Rust + WebAssembly · 9+ ESP32 Chips · MIT Licensed</div>
+      <h1>Run real <span>ESP32 firmware</span><br />right in your browser.</h1>
+      <p class="lead">
+        An open-source, full-system ESP32 emulator that boots real mask ROMs, second-stage bootloaders,
+        and unmodified ESP-IDF, Arduino, and MicroPython binaries — with live displays, Wi-Fi, BLE,
+        Thread, Zigbee, and Ethernet.
+      </p>
+      <div class="hero-actions">
+        <a class="btn primary lg" href="./console.html">Launch Interactive Console →</a>
+        <a class="btn ghost lg" href="https://github.com/danish9661/esp32-emu" target="_blank" rel="noopener">Star on GitHub</a>
       </div>
-
-      <div id="drop-zone" class="drop-zone">
-        <strong>Drop firmware <code>.bin</code> here</strong>
-        <span>or click <em>Upload .bin</em> in the toolbar</span>
-        <small id="fw-name">No firmware loaded</small>
-      </div>
-
-      <div class="metrics-grid">
-        <div class="metric">
-          <span class="metric-label">Architecture</span>
-          <strong id="m-arch">Xtensa LX7 · 2 cores</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Clock</span>
-          <strong id="m-clock">240 MHz</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Achieved Speed</span>
-          <strong id="m-speed">—</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Emulated Time</span>
-          <strong id="m-time">0.00 s</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">WASM Memory</span>
-          <strong id="m-ram">—</strong>
-        </div>
-        <div class="metric">
-          <span class="metric-label">Instructions</span>
-          <strong id="m-insns">0</strong>
-        </div>
-      </div>
-
-      <div class="gpio-section">
-        <div class="section-title">Quick Inputs (Active-Low Buttons)</div>
-        <div id="gpio-buttons" class="gpio-buttons">
-          <button class="gpio-btn" data-pin="0" type="button">BOOT (GPIO 0)</button>
-          <button class="gpio-btn" data-pin="9" type="button">IO9 (GPIO 9)</button>
-          <button class="gpio-btn" data-pin="14" type="button">BTN (GPIO 14)</button>
-          <button class="gpio-btn" data-pin="21" type="button">KEY (GPIO 21)</button>
-        </div>
-      </div>
-
-      <div class="led-section">
-        <div class="section-title">RGB / NeoPixel Strip</div>
-        <div id="led-strip" class="led-strip" aria-live="polite">
-          <span class="muted">No active strip data</span>
-        </div>
+      <div class="chip-strip">
+        <span>ESP32</span><span>ESP32-S3</span><span>ESP32-C3</span><span>ESP32-C6</span>
+        <span>ESP32-C5</span><span>ESP32-C61</span><span>ESP32-H2</span><span>ESP32-P4</span><span>ESP32-S31</span>
       </div>
     </section>
 
-    <section class="panel display-panel" aria-label="Display output">
-      <div class="panel-header">
-        <h2 id="display-title">Display Output</h2>
-        <div class="display-actions">
-          <button id="btn-rotate" class="btn small" type="button" title="Rotate display 90° clockwise">↻ 0°</button>
-          <span id="display-res" class="muted mono">— × —</span>
-        </div>
+    <section id="features" class="section">
+      <h2>Built for real firmware development</h2>
+      <div class="cards">
+        <article class="card">
+          <h3>Real ROM &amp; Bootloader</h3>
+          <p>Executes unmodified Espressif mask ROMs, 2nd-stage bootloaders, partition tables, flash encryption, and Secure Boot V2.</p>
+        </article>
+        <article class="card">
+          <h3>Xtensa &amp; RISC-V Cores</h3>
+          <p>Supports dual-core LX6/LX7 and single/dual-core RV32IMAC/IMAFC with PLIC/CLIC interrupt routing and idle skipping.</p>
+        </article>
+        <article class="card">
+          <h3>Wireless &amp; Networking</h3>
+          <p>Virtual Wi-Fi (2.4 &amp; 5 GHz), ESP-NOW, BLE &amp; BR/EDR (CVSD/mSBC), IEEE 802.15.4 for Thread/Zigbee, and GMAC Ethernet.</p>
+        </article>
+        <article class="card">
+          <h3>Live Displays &amp; Sensors</h3>
+          <p>Pixel-crisp ST7735, ILI9341/9486/9488/9225, SSD1351, ST7920, NT7534, SH1106, CO5300, WS2812 strips, touch, and I²C/SPI sensors.</p>
+        </article>
+        <article class="card">
+          <h3>Interactive Console</h3>
+          <p>Full-viewport dark workbench with live UART0 serial console, GPIO buttons, edge tracing, rotation, and speed pacing.</p>
+        </article>
+        <article class="card">
+          <h3>Zero-Install WASM</h3>
+          <p>Runs 100% locally in your browser with zero server uploads. Embed anywhere with the <code>esp32-emu</code> npm package.</p>
+        </article>
       </div>
+    </section>
 
-      <div class="canvas-stage">
-        <canvas id="screen" width="320" height="240"></canvas>
-        <div id="screen-placeholder" class="screen-placeholder">
-          <span>No framebuffer yet</span>
-          <small>Boot a board preset with an LCD/OLED display to render live pixels here.</small>
-        </div>
+    <section id="chips" class="section">
+      <h2>Supported Chips</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Chip</th><th>Architecture</th><th>Clock</th><th>Highlights</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>ESP32</strong></td><td>Xtensa LX6 · 2 cores</td><td>240 MHz</td><td>Wi-Fi, BLE/BR-EDR, EMAC, PSRAM, ULP, SDMMC</td></tr>
+            <tr><td><strong>ESP32-S3</strong></td><td>Xtensa LX7 · 2 cores</td><td>240 MHz</td><td>Wi-Fi, BLE, USB-OTG, LCD/CAM, AMOLED, PSRAM</td></tr>
+            <tr><td><strong>ESP32-C3</strong></td><td>RISC-V RV32IMC</td><td>160 MHz</td><td>Wi-Fi, BLE virtual controller, GDMA, I2S</td></tr>
+            <tr><td><strong>ESP32-C6</strong></td><td>RISC-V RV32IMAC + LP</td><td>160 MHz</td><td>Wi-Fi 6, BLE, Thread/Zigbee 802.15.4, LP_WDT/LP_I2C</td></tr>
+            <tr><td><strong>ESP32-C5</strong></td><td>RISC-V RV32IMAC</td><td>240 MHz</td><td>Dual-band 2.4/5 GHz Wi-Fi, BLE, 802.15.4, PSRAM, CLIC</td></tr>
+            <tr><td><strong>ESP32-C61</strong></td><td>RISC-V RV32IMAC</td><td>160 MHz</td><td>Wi-Fi, BLE, CLIC, 512-entry MMU, PSRAM</td></tr>
+            <tr><td><strong>ESP32-H2</strong></td><td>RISC-V RV32IMA</td><td>96 MHz</td><td>BLE, IEEE 802.15.4 (Thread/Zigbee)</td></tr>
+            <tr><td><strong>ESP32-P4</strong></td><td>RISC-V RV32IMAFC · 2 cores</td><td>400 MHz</td><td>High-speed LCD, USB, Ethernet, C6 co-processor</td></tr>
+            <tr><td><strong>ESP32-S31</strong></td><td>RISC-V RV32IMAFC · 2 cores</td><td>320 MHz</td><td>ESP-Mosaico, GMAC PTP/LPI, PARLIO, ETM, Linux boot</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="quickstart" class="section">
+      <h2>Quick Start</h2>
+      <div class="code-card">
+        <pre><code><span class="c"># Install the WebAssembly package</span>
+npm install esp32-emu
+
+<span class="c"># Or run the standalone browser console right now</span>
+# → https://esp32-emu.danish9661.me/console.html</code></pre>
       </div>
     </section>
   </main>
 
-  <section class="panel drawer" aria-label="Console and diagnostics">
-    <div class="tabs" role="tablist">
-      <button class="tab active" data-tab="serial" role="tab" aria-selected="true" type="button">Serial Console</button>
-      <button class="tab" data-tab="gpio" role="tab" aria-selected="false" type="button">GPIO Trace</button>
-      <button class="tab" data-tab="net" role="tab" aria-selected="false" type="button">Network &amp; Wireless</button>
-      <div class="tab-spacer"></div>
-      <button id="btn-clear-log" class="btn small" type="button">Clear</button>
-      <button id="btn-download-log" class="btn small" type="button">Download</button>
-    </div>
-
-    <div id="tab-serial" class="tab-pane active" role="tabpanel">
-      <pre id="console" class="console"></pre>
-      <form id="serial-form" class="serial-input">
-        <input id="serial-text" type="text" placeholder="Type command and press Enter to send over UART0…" autocomplete="off" />
-        <button class="btn primary small" type="submit">Send</button>
-      </form>
-    </div>
-
-    <div id="tab-gpio" class="tab-pane" role="tabpanel">
-      <div class="trace-list" id="gpio-trace">
-        <div class="muted">Button clicks and guest pin events will appear here.</div>
-      </div>
-    </div>
-
-    <div id="tab-net" class="tab-pane" role="tabpanel">
-      <div class="wireless-grid">
-        <div class="wireless-card">
-          <h3>Wi-Fi / Ethernet</h3>
-          <p id="net-status" class="muted">Idle — attach via worker config or gateway relay.</p>
-          <div class="mono small">Frames captured: <strong id="net-frames">0</strong></div>
-        </div>
-        <div class="wireless-card">
-          <h3>Bluetooth LE / BR-EDR</h3>
-          <p id="ble-status" class="muted">Disconnected</p>
-          <div class="mono small">HCI / GATT events: <strong id="ble-events">0</strong></div>
-        </div>
-        <div class="wireless-card">
-          <h3>Thread / Zigbee (802.15.4)</h3>
-          <p id="radio-status" class="muted">Standby (C6 / C5 / C61 / H2 / S31)</p>
-          <div class="mono small">PSDU frames TX: <strong id="radio-frames">0</strong></div>
-        </div>
-      </div>
-    </div>
-  </section>
-
   <footer class="footer">
-    <span><strong>esp32-emu</strong> · Full-system ESP32 WebAssembly Emulator</span>
-    <span>Runs locally in your browser · No server upload</span>
+    <span><strong>esp32-emu</strong> · MIT License · Fork of <a href="https://github.com/mikroverk/esp32sim" target="_blank" rel="noopener">mikroverk/esp32sim</a></span>
+    <span><a href="./console.html">Console</a> · <a href="https://github.com/danish9661/esp32-emu" target="_blank" rel="noopener">GitHub</a> · <a href="https://www.npmjs.com/package/esp32-emu" target="_blank" rel="noopener">npm</a></span>
   </footer>
-
-  <script type="module" src="./app.js"></script>
 </body>
 </html>
