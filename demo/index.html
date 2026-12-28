@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>esp32-emu — Interactive ESP32 Workbench</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name">esp32-emu</span>
+      <span class="brand-tag">WASM</span>
+    </div>
+
+    <div class="controls">
+      <label class="field">
+        <span>Chip</span>
+        <select id="chip-select" aria-label="Target chip">
+          <option value="esp32s3">ESP32-S3 (240 MHz)</option>
+          <option value="esp32">ESP32 Classic (240 MHz)</option>
+          <option value="esp32c3">ESP32-C3 (160 MHz)</option>
+          <option value="esp32c6">ESP32-C6 (160 MHz)</option>
+          <option value="esp32c5">ESP32-C5 (240 MHz)</option>
+          <option value="esp32c61">ESP32-C61 (160 MHz)</option>
+          <option value="esp32h2">ESP32-H2 (96 MHz)</option>
+          <option value="esp32p4">ESP32-P4 (400 MHz)</option>
+          <option value="esp32s31">ESP32-S31 (320 MHz)</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Board</span>
+        <select id="board-select" aria-label="Board preset">
+          <option value="none">Bare Module</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>Speed</span>
+        <select id="speed-select" aria-label="Simulation speed">
+          <option value="0.25">0.25×</option>
+          <option value="0.5">0.5×</option>
+          <option value="1" selected>1.0×</option>
+          <option value="2">2.0×</option>
+          <option value="0">Uncapped</option>
+        </select>
+      </label>
+
+      <div class="btn-group">
+        <button id="btn-run" class="btn primary" type="button">▶ Run</button>
+        <button id="btn-pause" class="btn" type="button" disabled>❚❚ Pause</button>
+        <button id="btn-reset" class="btn" type="button" disabled>↺ Reset</button>
+      </div>
+
+      <label class="btn upload-btn" title="Load a merged flash .bin image">
+        <span>Upload .bin</span>
+        <input id="fw-file" type="file" accept=".bin,.elf" hidden />
+      </label>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel board-panel" aria-label="Board and peripherals">
+      <div class="panel-header">
+        <h2>Hardware &amp; Controls</h2>
+        <span id="status-pill" class="pill idle">Idle</span>
+      </div>
+
+      <div id="drop-zone" class="drop-zone">
+        <strong>Drop firmware <code>.bin</code> here</strong>
+        <span>or click <em>Upload .bin</em> in the toolbar</span>
+        <small id="fw-name">No firmware loaded</small>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric">
+          <span class="metric-label">Architecture</span>
+          <strong id="m-arch">Xtensa LX7 · 2 cores</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Clock</span>
+          <strong id="m-clock">240 MHz</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Achieved Speed</span>
+          <strong id="m-speed">—</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Emulated Time</span>
+          <strong id="m-time">0.00 s</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">WASM Memory</span>
+          <strong id="m-ram">—</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Instructions</span>
+          <strong id="m-insns">0</strong>
+        </div>
+      </div>
+
+      <div class="gpio-section">
+        <div class="section-title">Quick Inputs (Active-Low Buttons)</div>
+        <div id="gpio-buttons" class="gpio-buttons">
+          <button class="gpio-btn" data-pin="0" type="button">BOOT (GPIO 0)</button>
+          <button class="gpio-btn" data-pin="9" type="button">IO9 (GPIO 9)</button>
+          <button class="gpio-btn" data-pin="14" type="button">BTN (GPIO 14)</button>
+          <button class="gpio-btn" data-pin="21" type="button">KEY (GPIO 21)</button>
+        </div>
+      </div>
+
+      <div class="led-section">
+        <div class="section-title">RGB / NeoPixel Strip</div>
+        <div id="led-strip" class="led-strip" aria-live="polite">
+          <span class="muted">No active strip data</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel display-panel" aria-label="Display output">
+      <div class="panel-header">
+        <h2 id="display-title">Display Output</h2>
+        <div class="display-actions">
+          <button id="btn-rotate" class="btn small" type="button" title="Rotate display 90° clockwise">↻ 0°</button>
+          <span id="display-res" class="muted mono">— × —</span>
+        </div>
+      </div>
+
+      <div class="canvas-stage">
+        <canvas id="screen" width="320" height="240"></canvas>
+        <div id="screen-placeholder" class="screen-placeholder">
+          <span>No framebuffer yet</span>
+          <small>Boot a board preset with an LCD/OLED display to render live pixels here.</small>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <section class="panel drawer" aria-label="Console and diagnostics">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="serial" role="tab" aria-selected="true" type="button">Serial Console</button>
+      <button class="tab" data-tab="gpio" role="tab" aria-selected="false" type="button">GPIO Trace</button>
+      <button class="tab" data-tab="net" role="tab" aria-selected="false" type="button">Network &amp; Wireless</button>
+      <div class="tab-spacer"></div>
+      <button id="btn-clear-log" class="btn small" type="button">Clear</button>
+      <button id="btn-download-log" class="btn small" type="button">Download</button>
+    </div>
+
+    <div id="tab-serial" class="tab-pane active" role="tabpanel">
+      <pre id="console" class="console"></pre>
+      <form id="serial-form" class="serial-input">
+        <input id="serial-text" type="text" placeholder="Type command and press Enter to send over UART0…" autocomplete="off" />
+        <button class="btn primary small" type="submit">Send</button>
+      </form>
+    </div>
+
+    <div id="tab-gpio" class="tab-pane" role="tabpanel">
+      <div class="trace-list" id="gpio-trace">
+        <div class="muted">Button clicks and guest pin events will appear here.</div>
+      </div>
+    </div>
+
+    <div id="tab-net" class="tab-pane" role="tabpanel">
+      <div class="wireless-grid">
+        <div class="wireless-card">
+          <h3>Wi-Fi / Ethernet</h3>
+          <p id="net-status" class="muted">Idle — attach via worker config or gateway relay.</p>
+          <div class="mono small">Frames captured: <strong id="net-frames">0</strong></div>
+        </div>
+        <div class="wireless-card">
+          <h3>Bluetooth LE / BR-EDR</h3>
+          <p id="ble-status" class="muted">Disconnected</p>
+          <div class="mono small">HCI / GATT events: <strong id="ble-events">0</strong></div>
+        </div>
+        <div class="wireless-card">
+          <h3>Thread / Zigbee (802.15.4)</h3>
+          <p id="radio-status" class="muted">Standby (C6 / C5 / C61 / H2 / S31)</p>
+          <div class="mono small">PSDU frames TX: <strong id="radio-frames">0</strong></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span><strong>esp32-emu</strong> · Full-system ESP32 WebAssembly Emulator</span>
+    <span>Runs locally in your browser · No server upload</span>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
