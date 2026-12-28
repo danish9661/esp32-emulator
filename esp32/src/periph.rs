@@ -4365,7 +4365,8 @@ mod tests {
         assert_ne!(p.read32(0x3ff0_00ec) & (1 << SRC_GPIO), 0);
 
         p.write32(0x3ff0_0104 + 4 * SRC_UART0 as u32, 8);
-        p.write32(0x3ff4_000c, 1 << 8);
+        p.write32(0x3ff4_0024, 1); // CONF1 rxfifo_full_thrhd = 1
+        p.write32(0x3ff4_000c, 1); // INT_ENA RXFIFO_FULL
         p.uart[0].host_input(b"x");
         assert_ne!(p.cpu_lines(0) & (1 << 8), 0);
 
