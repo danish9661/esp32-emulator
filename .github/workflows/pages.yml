@@ -1,12 +1,9 @@
 name: pages
-# Build the WebAssembly emulator and publish web/ to GitHub Pages: the emulator, the public demo
-# firmware under web/wasm/fw/public, and what tools/fetch-demo-assets.sh fetches, the same files a
-# local checkout needs: the mask ROM ELFs (Apache-2.0, espressif/esp-rom-elfs), xterm.js for the
-# Terminal tab (MIT, pinned by version and hash) and the Linux-on-esp32-S3 flash image (GPL-3.0,
-# svermigo/Linux-on-esp32-S3, pinned by commit and hash).
+# Build the WebAssembly emulator and deploy the standalone esp32-emu demo
+# (https://esp32-emu.danish9661.me/) to GitHub Pages.
 on:
   push:
-    branches: [main]
+    branches: [md]
   workflow_dispatch:
 permissions:
   contents: read
@@ -28,30 +25,22 @@ jobs:
         run: tools/wasm-build.sh
       - name: Production WASM sections (no DWARF, profile names retained)
         run: node tools/check-wasm-sections.mjs web/wasm/esp32sim.wasm
-      - name: Fetch the demo assets (mask ROM ELFs, xterm.js, the Linux-on-esp32-S3 image)
-        run: tools/fetch-demo-assets.sh
-      # pocket-tank's bootloader, partition table and app are committed under web/wasm/fw/public/ (its
-      # installer site answers runners with other bytes); this checks their hashes and fetches the model
-      # from GitHub.
-      - name: Fetch the pocket-tank model (MIT, mediacutlet/pocket-tank, pinned by SHA-256)
-        run: tools/fetch-pocket-tank.sh
-      - name: Fetch the unchanged Web Bluetooth demo for web/webble (Apache-2.0, WebBluetoothCG/demos, pinned by SHA-256)
-        run: tools/fetch-webble-demo.sh
-      - name: Version-stamp the script and module URLs (Pages caches for 10 minutes)
+      - name: Assemble Pages site (_site/)
         run: |
+          rm -rf _site && mkdir -p _site/wasm
+          cp -r demo/* _site/
+          cp wasm/worker.js wasm/jit.mjs wasm/pacing.mjs wasm/experiments.mjs _site/wasm/
+          if [ -f wasm/esp32sim-bridge.wasm ]; then
+            cp wasm/esp32sim-bridge.wasm _site/wasm/esp32sim-bridge.wasm
+          else
+            cp web/wasm/esp32sim.wasm _site/wasm/esp32sim-bridge.wasm
+          fi
           v=${GITHUB_SHA::8}
-          sed -i "s|src=\"emu.js\"|src=\"emu.js?v=$v\"|; s|src=\"workbench.js\"|src=\"workbench.js?v=$v\"|; s|href=\"workbench.css\"|href=\"workbench.css?v=$v\"|" web/run.html
-          sed -i "s|'wasm/worker.js'|'wasm/worker.js?v=$v'|; s|fetch('wasm/esp32sim.wasm')|fetch('wasm/esp32sim.wasm?v=$v')|" web/emu.js
-          test "$(grep -o "v=$v" web/run.html | wc -l)" -eq 3
-          grep -c "v=$v" web/run.html web/emu.js
-          # web/webble: its modules, and the worker and wasm module it starts, which must be one build
-          sed -i "s|from './bluetooth.mjs'|from './bluetooth.mjs?v=$v'|; s|from './emulator.mjs'|from './emulator.mjs?v=$v'|; s|from './demo.mjs'|from './demo.mjs?v=$v'|" web/webble/index.html
-          sed -i "s|new URL('worker.js', root)|new URL('worker.js?v=$v', root)|; s|new URL('esp32sim.wasm', root)|new URL('esp32sim.wasm?v=$v', root)|" web/webble/emulator.mjs
-          test "$(grep -o "v=$v" web/webble/index.html | wc -l)" -eq 3
-          test "$(grep -o "v=$v" web/webble/emulator.mjs | wc -l)" -eq 2
+          sed -i "s|./styles.css|./styles.css?v=$v|; s|./app.js|./app.js?v=$v|" _site/index.html
+          sed -i "s|./wasm/worker.js|./wasm/worker.js?v=$v|; s|./wasm/esp32sim-bridge.wasm|./wasm/esp32sim-bridge.wasm?v=$v|" _site/app.js
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: web
+          path: _site
   deploy:
     needs: build
     runs-on: ubuntu-latest

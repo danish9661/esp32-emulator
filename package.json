@@ -1,7 +1,7 @@
 {
   "name": "esp32-emu",
   "version": "0.4.0",
-  "description": "ESP32-family full-system emulator in WebAssembly (ESP32, ESP32-S3/C3/C6/C5/H2/H4/P4/S31): the bridge module, browser worker and JIT host, vendored under wasm/.",
+  "description": "Open-source ESP32 emulator in Rust & WebAssembly — ESP32, S3, C3, C6, C5, C61, H2, P4 & S31 with Wi-Fi, BLE, Thread/Zigbee & live displays",
   "type": "module",
   "main": "./wasm/worker.js",
   "exports": {
@@ -32,12 +32,29 @@
   },
   "keywords": [
     "esp32",
-    "esp32s3",
-    "esp32c6",
+    "esp32-emulator",
+    "esp32-emu",
+    "esp32-s3",
+    "esp32-c3",
+    "esp32-c6",
+    "esp32-c5",
+    "esp32-c61",
+    "esp32-h2",
+    "esp32-p4",
+    "esp32-s31",
     "emulator",
+    "simulator",
+    "webassembly",
     "wasm",
+    "rust",
     "riscv",
-    "xtensa"
+    "xtensa",
+    "micropython",
+    "ble",
+    "thread",
+    "zigbee",
+    "wifi",
+    "embedded"
   ],
   "author": "Danish",
   "license": "MIT",
@@ -48,7 +65,7 @@
   "bugs": {
     "url": "https://github.com/danish9661/esp32-emu/issues"
   },
-  "homepage": "https://github.com/danish9661/esp32-emu#readme",
+  "homepage": "https://esp32-emu.danish9661.me/",
   "engines": {
     "node": ">=18"
   }

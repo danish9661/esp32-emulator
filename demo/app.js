@@ -172,7 +172,7 @@ async function initWorker() {
   if (worker) return;
   try {
     setStatus('idle', 'Loading WASM…');
-    worker = new Worker('../wasm/worker.js', { type: 'module' });
+    worker = new Worker('./wasm/worker.js', { type: 'module' });
     worker.onmessage = (ev) => {
       const m = ev.data || {};
       if (m.ready) {
@@ -211,7 +211,7 @@ async function initWorker() {
         appendConsole(`[esp32-emu] Error: ${m.error}\n`);
       }
     };
-    const res = await fetch('../wasm/esp32sim-bridge.wasm');
+    const res = await fetch('./wasm/esp32sim-bridge.wasm');
     if (!res.ok) throw new Error(`HTTP ${res.status} fetching WASM binary`);
     const bytes = await res.arrayBuffer();
     worker.postMessage({ op: 'init', wasm: bytes }, [bytes]);

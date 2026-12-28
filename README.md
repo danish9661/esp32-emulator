@@ -15,15 +15,13 @@
   <img src="docs/assets/esp32sim-logo-icon.png" alt="esp32sim logo: a smiling chip in an emulator window" width="240">
 </p>
 
-# esp32sim
+# esp32-emu
 
-esp32sim is an ESP32 emulator written in Rust. It runs real ESP32 firmware on your computer or in
-a browser tab, without the hardware.
+**esp32-emu** is an open-source **ESP32 emulator** written in Rust and WebAssembly. It runs real ESP32, ESP32-S3, ESP32-C3, ESP32-C6, ESP32-C5, ESP32-C61, ESP32-H2, ESP32-P4, and ESP32-S31 firmware on your computer or directly in a browser tab, without physical hardware.
 
-It boots the chip's own mask ROM, the real second-stage bootloader and your unmodified application.
-It also models the board around the chip: displays, touch, LEDs, buttons, audio, camera and WiFi.
+It boots the chip's own mask ROM, the real second-stage bootloader and your unmodified application (including MicroPython, Arduino, and ESP-IDF). It models the peripherals and boards around the chip: LCD/OLED displays, touch, LEDs, buttons, audio, camera, Wi-Fi (2.4 & 5 GHz), Bluetooth LE / BR-EDR, Thread, Zigbee (802.15.4), and Ethernet.
 
-Try it in your browser, nothing to install: https://mikroverk.github.io/esp32sim/
+Try it live in your browser, nothing to install: **https://esp32-emu.danish9661.me/**
 
 `--chip esp32 --board ai-thinker-cam --cam-image image.ppm` supplies the AI-Thinker
 ESP32-CAM's OV2640 with a BMP/PPM still image. Capture supports raw RGB565/YUV422

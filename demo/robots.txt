@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://esp32-emu.danish9661.me/sitemap.xml
