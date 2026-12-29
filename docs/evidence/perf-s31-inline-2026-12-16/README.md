@@ -193,7 +193,7 @@ not as a low-end-core measurement.
   x86 `block()` emitter, which gained the `has_inline` parameter).
 - Builds: isolated `CARGO_TARGET_DIR=<wt>/.tmp-vitest/target`,
   `CARGO_BUILD_JOBS=2`; Compiling paths verified in-tree
-  (`/home/danish1075/Documents/simulator/wt-esp32-s31inline/…`).
+  (`/home/alice/Documents/simulator/wt-esp32-s31inline/…`).
   Baseline binaries were built from the same `md` tip before edits;
   fixed binaries rebuilt after final tree (S31 sha `1d89e02f…` — differs
   from the ABBA2 build only via the shared CLI lib after the P4 revert;

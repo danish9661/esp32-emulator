@@ -1,5 +1,5 @@
 [emu] rom section .eh_frame @ 0x2fbc: load: address 0x00002fbc not mapped
-[emu] ROM loaded from /home/danish1075/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32c61_rev100_rom.elf
 [emu] ROM boot from reset vector 0x40000000
 ESP-ROM:esp32c61-eco3-20250228
 Build:Feb 28 2025

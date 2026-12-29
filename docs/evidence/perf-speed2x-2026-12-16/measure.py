@@ -10,7 +10,7 @@ Usage: measure.py --chips esp32,s3 --out runs.jsonl [--reps 3] [--gate-max-wait 
 """
 import argparse, hashlib, json, os, re, subprocess, sys, time
 
-WT = '/home/danish1075/Documents/simulator/wt-esp32-speed2x'
+WT = '/home/alice/Documents/simulator/wt-esp32-speed2x'
 B = os.path.join(WT, '.tmp-vitest/cargo-target/release')
 R = os.path.expanduser('~/.espressif/tools/esp-rom-elfs/20260528')
 FW = 'web/wasm/fw/public'

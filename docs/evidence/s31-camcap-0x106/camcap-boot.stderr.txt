@@ -1,4 +1,4 @@
-[emu] ROM loaded from /home/danish1075/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32s31_rev0_rom.elf
+[emu] ROM loaded from /home/alice/Documents/simulator/OpenHW-studio-frontend/public/firmware/esp32s31_rev0_rom.elf
 [emu] ROM boot from reset vector 0x2f800000
 
 [emu] stop: Halted — core0 3200000000 + core1 3197654016 insns in 4.5s wall = 1420.2 Minsn/s; emulated 10.000s (3200000000 cycles); 0 exceptions, 2011 interrupts

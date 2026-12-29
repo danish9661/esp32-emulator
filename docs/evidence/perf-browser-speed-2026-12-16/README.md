@@ -3,7 +3,7 @@
 Lane `wt-fe-btc29` (FE branch `agent/s31-btc-cell`), spec
 `tests/e2e/esp32sim-browser-speed.spec.js` (committed to FE md `d6c696c9`).
 Fe-run log verbatim: `speed-run.log` in this directory (copied from
-`/home/danish1075/Documents/simulator/wt-fe-btc29/.tmp-vitest/logs/speed-run.log`).
+`/home/alice/Documents/simulator/wt-fe-btc29/.tmp-vitest/logs/speed-run.log`).
 
 Question: after the S31 block-JIT gate fix (`65bbeebe`: `!translating(Load)`
 instead of `!privileged`) and the tick-budget scaling fix (FE `45d055ee`),
