@@ -886,7 +886,7 @@ match self.gather_dma_out(ch, limit + 1, &mut data) {
     #[inline(never)]
     fn pcnt_edges(&mut self) {
         let before = self.periph.pcnt.irq();
-        self.periph.pcnt.matrix_edges(&mut self.periph.gpio);
+        self.periph.pcnt.matrix_edges_at(&mut self.periph.gpio, self.cycles);
         if before != self.periph.pcnt.irq() { self.irq_dirty = true; }
     }
 
