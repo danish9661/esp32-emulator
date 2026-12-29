@@ -1107,6 +1107,8 @@ impl esp_soc::SocBus for SocBus {
             || s.emac.clock_on() && s.emac.active()
             || s.periph.etm.any_enabled()
             || s.matrix_in
+            || (s.lp_cpu.is_some() && !s.lp_asleep)
+            || (s.power.policy.lp_wakeup_en() & 1 != 0 && s.power.policy.lp_int_raw() & (1 << 31) != 0)
         {
             return 0;
         }
