@@ -1328,11 +1328,11 @@ impl Dwc2 {
     // payload through HCDMAn; slave mode (GAHBCFG.DMAEN clear) pops OUT/SETUP packets from
     // the guest's DFIFO[ch] staging (DFIFO0 for channel 0, the shared NP TX FIFO port, also
     // the fallback NP source) and pushes IN packets into the shared RX FIFO behind host
-    // GRXSTSP words (`host_rxsts`). Seams, named: split transactions and HS bulk-OUT PING
-    // (HCTSIZ.DoPING) are not modelled; a data
-    // activation (PID DATA0/DATA1) runs its packets with no status stage, a SETUP activation
-    // (control endpoint 0 only, on any channel) runs setup+data+status whole (a SETUP
-    // programmed with PktCnt 1 completes as a setup-only stage).
+    // GRXSTSP words (`host_rxsts`). Seams, named: QTD scatter/gather, HCSPLT split
+    // transactions, and HS bulk-OUT PING (HCTSIZ.DoPING) are modelled as detailed below;
+    // a data activation (PID DATA0/DATA1) runs its packets with no status stage, a SETUP
+    // activation (control endpoint 0 only, on any channel) runs setup+data+status whole
+    // (a SETUP programmed with PktCnt 1 completes as a setup-only stage).
     //
     // Slave-mode host datapath: `rxsts` carries only the device GRXSTSP codes (used only
     // when FHMOD is clear; `pop_rx_status` raises DOEPINT0 SETUP/STPKTRX for those alone),
