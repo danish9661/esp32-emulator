@@ -191,7 +191,14 @@ impl esp_soc::SocBus for SocBus {
     fn idle_skip_limit(&self) -> u64 {
         let p = &self.periph;
         let air = p.wifi_mac.link.on_air();
-        if air && p.wifi_mac.link.host_may_answer() || p.untimed_activity() || (self.uart_pins && self.board.next_deadline().is_none()) { return 0; }
+        if air && p.wifi_mac.link.host_may_answer()
+            || p.untimed_activity()
+            || (self.uart_pins && self.board.next_deadline().is_none())
+            || (self.lp_cpu.is_some() && !self.lp_asleep)
+            || (p.pmu.lp_wakeup_en & 1 != 0 && p.pmu.lp_int_raw & (1 << 31) != 0)
+        {
+            return 0;
+        }
         let mut limit = u64::from(u32::MAX >> 1);
         if air { limit = limit.min(p.wifi_mac.link.quiet_until().saturating_mul(crate::periph::CPU_HZ / 1_000_000).saturating_sub(self.cycles)); }
         if let Some(due) = p.usb.sof_due() { limit = limit.min(due); }
