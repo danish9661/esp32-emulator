@@ -691,7 +691,7 @@ impl Peripherals {
         let mut irq_changed = Dispatch::tick(self, cycles);
         if !self.gpio.input_changes.is_empty() {
             let before = self.pcnt.irq();
-            self.pcnt.matrix_edges(&mut self.gpio);
+            self.pcnt.matrix_edges_at(&mut self.gpio, self.clock.cycles());
             irq_changed |= before != self.pcnt.irq();
         }
         irq_changed

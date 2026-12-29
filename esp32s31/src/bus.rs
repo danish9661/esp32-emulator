@@ -1046,14 +1046,14 @@ impl S31Bus {
     /// One sampled pad-input edge into both pulse counters, through the
     /// FUNC_IN_SEL_CFG routing (`counters::route_level`); `sampled` is the
     /// pad input snapshot as of this edge. True when a counter's IRQ moved.
-    pub(crate) fn pcnt_edge(&mut self, pin: u8, level: bool, sampled: &[u32; 2]) -> bool {
+    pub(crate) fn pcnt_edge(&mut self, pin: u8, level: bool, at_cycles: u64, sampled: &[u32; 2]) -> bool {
         let mut changed = false;
         for inst in 0..2 {
             let before = self.pcnt[inst].irq();
             let pcnt = &mut self.pcnt[inst];
             let unmod = &self.unmodelled;
             let sig = |idx: u32| crate::counters::route_level(unmod, idx, sampled);
-            pcnt.edge(inst, pin, level, &sig);
+            pcnt.edge_at(inst, pin, level, at_cycles, &sig);
             changed |= before != self.pcnt[inst].irq();
         }
         changed

@@ -876,7 +876,7 @@ impl SocBus {
                 let bit = m.trailing_zeros(); m &= m - 1;
                 let mask = 1u32 << bit;
                 at[bank] = (at[bank] & !mask) | (now[bank] & mask);
-                if self.inner.pcnt_edge((bank * 32 + bit as usize) as u8, now[bank] & mask != 0, &at) { self.irq_dirty = true; }
+                if self.inner.pcnt_edge((bank * 32 + bit as usize) as u8, now[bank] & mask != 0, self.cycles, &at) { self.irq_dirty = true; }
             }
         }
         self.sampled = Some(now);

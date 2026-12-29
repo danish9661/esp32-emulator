@@ -2543,7 +2543,7 @@ impl Peripherals {
     #[inline(never)]
     fn pcnt_edges(&mut self) -> bool {
         let before = self.pcnt.irq();
-        self.pcnt.matrix_edges(&mut self.gpio.gpio);
+        self.pcnt.matrix_edges_at(&mut self.gpio.gpio, self.clock.cycles());
         let changed = before != self.pcnt.irq();
         if changed { self.refresh_optional(0x57); }
         changed

@@ -85,6 +85,16 @@ impl PcntS31 {
             sig(true_idx)
         });
     }
+    /// Like [`edge`], passing an APB-cycle timestamp into the PCNT glitch filter.
+    pub fn edge_at(&mut self, instance: usize, pin: u8, level: bool, at_cycles: u64, sig: &dyn Fn(u32) -> Option<(u8, bool)>) {
+        self.inner.gpio_edge_at(pin, level, at_cycles, &|idx| {
+            let true_idx = if instance == 0 { idx }
+                else if (141..149).contains(&idx) { 204 + (idx - 141) }
+                else if (149..157).contains(&idx) { 72 + (idx - 149) }
+                else { idx };
+            sig(true_idx)
+        });
+    }
 }
 
 /// DR_REG_MCPWM0..3_BASE (reg_base.h:22-25).
