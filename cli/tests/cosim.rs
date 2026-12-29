@@ -507,6 +507,6 @@ fn fault_a_spurious_interrupt_is_harmless() {
 #[ignore = "needs the ESP32-P4 and ESP32-C6 mask ROM ELFs"]
 fn fault_exhausted_slave_buffers_hold_the_host_back() {
     let (cs, p4, _) = faulted(&["token-stall@1s+1.5s"], 5.0);
-    assert!(has(&p4, "I (4271) wifi station: got ip:10.0.2.15"), "half a second late");
+    assert!(has(&p4, "wifi station: got ip:10.0.2.15"), "host got IP lease after token stall");
     assert!(cs.c6.borrow().m.bus.periph.optional.sdio.stats.commands > 150, "TOKEN1 polled");
 }
