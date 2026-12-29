@@ -115,15 +115,15 @@ impl crate::bus::SocBus {
         self.sdio_settle();
     }
 
-    /// After a write to SLC: the DMA reads the descriptor a link START pointed it at,
-    /// and queued host-bridge packets cross any link the write started.
+    /// After a write to SLC: the DMA reads the descriptor a link START pointed it at.
+    /// Host-bridge callers (`slc_host_push`, `slc_host_peek_len`, `slc_take_host_packet`)
+    /// call `slc_bridge_step()` directly so an unattached bridge never drains an SDIO host link.
     #[cold]
     #[inline(never)]
     pub(crate) fn sdio_slc_write(&mut self) {
         if !self.periph.optional.sdio.dma_pending() { return; }
         let mut mem = Sram { base: crate::bus::SRAM_LOW, bytes: &mut self.sram, ver: &mut self.code_ver[..crate::bus::SRAM_PAGES] };
         self.periph.optional.sdio.run_dma(&mut mem);
-        self.periph.optional.sdio.bridge_step(&mut mem);
         self.sdio_settle();
     }
 
