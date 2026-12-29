@@ -169,14 +169,14 @@ fn spi_legacy_callback_remains_compatible() {
 fn gpio_matrix_reset_uses_h21_selector_width() {
     let mut m = esp32h21::machine([0; 6], 4 << 20);
     // H21 reset fill is the 256 software signal (9-bit OUT_SEL, gpio_reg.h:4173);
-    // FUNCn_OUT_SEL at GPIO+0xad4, modelled for pins 0..29 (the translated range).
-    for pin in 0..29 {
+    // FUNCn_OUT_SEL at GPIO+0xad4, modelled for pins 0..26 (H21 has 26 pins, gpio_reg.h).
+    for pin in 0..26 {
         let addr = 0x6009_1ad4 + pin * 4;
         assert_eq!(m.bus.read32(addr).unwrap(), 256);
         m.bus.write32(addr, 0x180).unwrap();
     }
     esp_soc::SocBus::reboot(&mut m.bus, [0; 6]);
-    for pin in 0..29 {
+    for pin in 0..26 {
         assert_eq!(m.bus.read32(0x6009_1ad4 + pin * 4).unwrap(), 256);
     }
 }
