@@ -365,8 +365,10 @@ impl SocBus {
                 cpu.advance_cycles(left);
                 break;
             }
+            let pending = pmu_st != 0 || self.periph.lp.lp_timer_st() != 0;
             let before = cpu.insn_count;
-            let (used, _trap) = cpu.run(self, left);
+            let slice = if pending && cpu.irq.is_none() { 1 } else { left };
+            let (used, _trap) = cpu.run(self, slice);
             self.lp_steps += cpu.insn_count - before;
             left -= used.min(left);
             if used == 0 { break; }

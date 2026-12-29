@@ -173,7 +173,15 @@ impl esp_soc::SocBus for SocBus {
     }
     /// EX283: skip idle time to `next_deadline` when no untimed peripheral is active.
     fn idle_skip_limit(&self) -> u64 {
-        if self.progress_active() || self.periph.i2s2.active() || self.periph.ledc.untimed_interrupt() || self.periph.mcpwm[0].clock_enabled || self.periph.mcpwm[1].clock_enabled {
+        let p = &self.periph;
+        if self.progress_active()
+            || p.i2s2.active()
+            || p.ledc.untimed_interrupt()
+            || p.mcpwm[0].clock_enabled
+            || p.mcpwm[1].clock_enabled
+            || (self.lp_cpu.is_some() && !self.lp_asleep)
+            || (p.pmu.lp_wakeup_en & 1 != 0 && p.pmu.lp_int_raw & (1 << 31) != 0)
+        {
             return 0;
         }
         let mut limit = u64::from(u32::MAX >> 1);
