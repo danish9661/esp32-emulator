@@ -238,7 +238,8 @@ impl SocBus {
                 break;
             }
             let before = cpu.insn_count;
-            let (used, _trap) = cpu.run(self, left);
+            let slice = if src != 0 && cpu.irq.is_none() { 1 } else { left };
+            let (used, _trap) = cpu.run(self, slice);
             self.lp_steps += cpu.insn_count - before;
             left -= used.min(left);
             if used == 0 { break; }
