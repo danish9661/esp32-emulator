@@ -10,17 +10,18 @@
 //! (step) register per unit (soc/esp32c5/register/soc/pcnt_reg.h:199), so its units stride 16
 //! bytes and CNT/INT/STATUS/CTRL sit one more word per unit up than the C6 map (U1_CONF0 +0x10
 //! :218 vs C6 +0xc register/soc/pcnt_reg.h:195; CNT_U0 +0x40 :821 vs +0x30 :729; INT_ENA +0x58
-//! :935 vs +0x48 :843; CTRL +0x70 :1337 vs +0x60 :1145). Not modelled: the glitch filter, the
-//! step registers and reset-pad inputs.
+//! :935 vs +0x48 :843; CTRL +0x70 :1337 vs +0x60 :1145). Glitch filter (`Un_CONF0` `FILTER_EN`
+//! bit 10, `FILTER_THRES` bits 9:0) is supported via `gpio_edge_at`. Not modelled: the step
+//! registers and reset-pad inputs.
 use crate::RegRam;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PcntLayout { Classic, S3, C6, P4, C5 }
 
-pub struct Pcnt { layout: PcntLayout, pub conf: [[u32; 3]; 8], pub cnt: [i16; 8], pub status: [u32; 8], pub int_raw: u32, pub int_ena: u32, pub ctrl: u32, ram: RegRam, pub events: u64 }
+pub struct Pcnt { layout: PcntLayout, pub conf: [[u32; 3]; 8], pub cnt: [i16; 8], pub status: [u32; 8], pub int_raw: u32, pub int_ena: u32, pub ctrl: u32, last_edge: [[Option<u64>; 2]; 8], ram: RegRam, pub events: u64 }
 
 impl Pcnt {
-    pub fn new(layout: PcntLayout) -> Self { Pcnt { layout, conf: [[0; 3]; 8], cnt: [0; 8], status: [0; 8], int_raw: 0, int_ena: 0, ctrl: 0, ram: RegRam::new(), events: 0 } }
+    pub fn new(layout: PcntLayout) -> Self { Pcnt { layout, conf: [[0; 3]; 8], cnt: [0; 8], status: [0; 8], int_raw: 0, int_ena: 0, ctrl: 0, last_edge: [[None; 2]; 8], ram: RegRam::new(), events: 0 } }
     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
     fn units(&self) -> u32 { if self.layout == PcntLayout::Classic { 8 } else { 4 } }
     /// Bytes per unit in the CONF register block: three registers on every layout but the C5,
@@ -64,13 +65,31 @@ impl Pcnt {
     }
     /// A GPIO input changed: `sig(idx)` gives the level of matrix input signal `idx` (None = not routed).
     pub fn gpio_edge(&mut self, pin: u8, level: bool, sig: &dyn Fn(u32) -> Option<(u8, bool)>) {
+        self.gpio_edge_inner(pin, level, None, sig);
+    }
+    /// Like [`gpio_edge`], with an APB-cycle timestamp so `Un_CONF0`'s glitch filter
+    /// (`FILTER_EN` bit 10, `FILTER_THRES` bits 9:0) drops pulses narrower than `FILTER_THRES`.
+    pub fn gpio_edge_at(&mut self, pin: u8, level: bool, at_cycles: u64, sig: &dyn Fn(u32) -> Option<(u8, bool)>) {
+        self.gpio_edge_inner(pin, level, Some(at_cycles), sig);
+    }
+    fn gpio_edge_inner(&mut self, pin: u8, level: bool, at_cycles: Option<u64>, sig: &dyn Fn(u32) -> Option<(u8, bool)>) {
         for u in 0..self.units() as usize {
             if self.ctrl & (1 << (2 * u)) != 0 || self.ctrl & (1 << (2 * u + 1)) != 0 { continue; }   // reset held / paused
             let conf0 = self.conf[u][0];
+            let filter_en = (conf0 >> 10) & 1 != 0;
+            let filter_thres = u64::from(conf0 & 0x3ff);
             for ch in 0..2u32 {
                 let (pulse, control) = self.signals(u as u32, ch);
                 let Some((sp, _)) = sig(pulse) else { continue };
                 if sp != pin { continue; }
+                if let Some(now) = at_cycles {
+                    if filter_en && filter_thres > 0 {
+                        if let Some(prev) = self.last_edge[u][ch as usize] {
+                            if now.saturating_sub(prev) < filter_thres { continue; }
+                        }
+                    }
+                    self.last_edge[u][ch as usize] = Some(now);
+                }
                 let sh = 16 + 8 * ch;
                 let mode = if level { (conf0 >> (sh + 2)) & 3 } else { (conf0 >> sh) & 3 };          // pos_mode / neg_mode
                 let mut delta: i32 = match mode { 1 => 1, 2 => -1, _ => 0 };
@@ -215,5 +234,30 @@ mod tests {
             p.matrix_edges(&mut gpio);
             assert_eq!(p.cnt[0], -1, "{layout:?}");
         }
+    }
+
+    #[test]
+    fn glitch_filter_drops_narrow_pulses_when_enabled() {
+        let mut p = Pcnt::new(PcntLayout::C6);
+        let pulse_sig = p.signals(0, 0).0;
+        let sig = |idx: u32| if idx == pulse_sig { Some((5, true)) } else { None };
+        // Rising increments (pos_mode=1 at bit 18), filter disabled (bit 10=0), thres=20.
+        p.write(0, (1 << 18) | 20);
+        p.gpio_edge_at(5, true, 100, &sig);
+        p.gpio_edge_at(5, true, 105, &sig);
+        assert_eq!(p.cnt[0], 2, "filter disabled: narrow pulse counts");
+
+        // Enable filter (bit 10=1) with thres=20.
+        p.write(0, (1 << 18) | (1 << 10) | 20);
+        p.gpio_edge_at(5, true, 200, &sig);
+        p.gpio_edge_at(5, true, 219, &sig); // 19 < 20: dropped
+        assert_eq!(p.cnt[0], 3, "edge narrower than filter_thres must be dropped");
+        p.gpio_edge_at(5, true, 220, &sig); // 20 >= 20 from last accepted (200): accepted
+        assert_eq!(p.cnt[0], 4, "edge at or past filter_thres must count");
+
+        // FILTER_EN=1 with FILTER_THRES=0 does not drop edges.
+        p.write(0, (1 << 18) | (1 << 10));
+        p.gpio_edge_at(5, true, 221, &sig);
+        assert_eq!(p.cnt[0], 5, "zero threshold must not drop edges");
     }
 }
