@@ -130,7 +130,6 @@ impl crate::bus::SocBus {
         if !self.periph.optional.sdio.dma_pending() { return; }
         let mut mem = Sram { base: crate::bus::SRAM_LOW, bytes: &mut self.sram, ver: &mut self.code_ver[..crate::bus::SRAM_PAGES] };
         self.periph.optional.sdio.run_dma(&mut mem);
-        self.periph.optional.sdio.bridge_step(&mut mem);
         self.sdio_settle();
     }
 
