@@ -10,5 +10,5 @@ license = "MIT"
 [profile.release]
 opt-level = 3
 debug = 1
-lto = "fat"
+lto = "thin"
 codegen-units = 1
