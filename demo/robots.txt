@@ -1,4 +1,9 @@
 User-agent: *
 Allow: /
 
+# Skip large runtime WASM/firmware assets to preserve crawl budget.
+Disallow: /*.wasm$
+Disallow: /*.bin$
+Disallow: /*.elf$
+
 Sitemap: https://esp32-emu.danish9661.me/sitemap.xml
