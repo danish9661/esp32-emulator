@@ -45,7 +45,7 @@ name: Publish to npm & GitHub Packages
           - instant
           - tested
       version:
-        description: 'Version x.y.z, major must be > 2 (e.g. 2.1.0)'
+        description: 'Version x.y.z, must be > 2.0.x (e.g. 2.1.0)'
         required: true
         default: '2.1.0'
         type: string
@@ -133,10 +133,9 @@ jobs:
             echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
             exit 1
           fi
-          major=${{ inputs.version }}
-          major=${major%%.*}
-          if [ "$major" -le 2 ]; then
-            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
+          IFS=. read -r vmaj vmin vpat <<< "${{ inputs.version }}"
+          if [ "$vmaj" -lt 2 ] || { [ "$vmaj" -eq 2 ] && [ "$vmin" -eq 0 ]; }; then
+            echo "::error::Version must be > 2.0.x (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Set version
@@ -180,10 +179,9 @@ jobs:
             echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
             exit 1
           fi
-          major=${{ inputs.version }}
-          major=${major%%.*}
-          if [ "$major" -le 2 ]; then
-            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
+          IFS=. read -r vmaj vmin vpat <<< "${{ inputs.version }}"
+          if [ "$vmaj" -lt 2 ] || { [ "$vmaj" -eq 2 ] && [ "$vmin" -eq 0 ]; }; then
+            echo "::error::Version must be > 2.0.x (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Set version
@@ -220,10 +218,9 @@ jobs:
             echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
             exit 1
           fi
-          major=${{ inputs.version }}
-          major=${major%%.*}
-          if [ "$major" -le 2 ]; then
-            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
+          IFS=. read -r vmaj vmin vpat <<< "${{ inputs.version }}"
+          if [ "$vmaj" -lt 2 ] || { [ "$vmaj" -eq 2 ] && [ "$vmin" -eq 0 ]; }; then
+            echo "::error::Version must be > 2.0.x (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Create and push tag
