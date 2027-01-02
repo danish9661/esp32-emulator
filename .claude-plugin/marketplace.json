@@ -1,0 +1,17 @@
+{
+  "name": "esp32sim-skills",
+  "description": "Marketplace listing for the esp32sim agent skills: run, debug, profile, network-test, memory-investigate and flash ESP32 firmware with the real esp32sim CLI.",
+  "owner": {
+    "name": "danish9661"
+  },
+  "plugins": [
+    {
+      "name": "esp32sim",
+      "source": "./",
+      "description": "Six skills for the esp32sim command-line emulator: run-firmware, debug-firmware, find-memory-leaks, profile-firmware, test-network-firmware and flash-and-efuse. The repository root is the plugin root; skills live in ./skills/.",
+      "skills": [
+        "./skills/"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "esp32sim",
+  "version": "0.4.0",
+  "description": "Agent skills for running, debugging, profiling, network-testing and flashing ESP32 firmware in the esp32sim CLI (esp32, S3, C3, C5, C6, C61, H2, H21, H4, P4, S31). Every command targets this fork's verified CLI flags.",
+  "license": "MIT",
+  "keywords": [
+    "esp32",
+    "esp32sim",
+    "emulator",
+    "firmware",
+    "esptool",
+    "wifi",
+    "thread",
+    "debugging",
+    "profiling"
+  ],
+  "skills": [
+    "./skills/"
+  ]
+}
