@@ -10,9 +10,20 @@ use std::path::PathBuf;
 
 pub mod cooja;
 pub mod socket_board;
+/// The YAML verdict mode behind `--script` (steps: wait-serial/write-serial/delay/control).
+mod verdict;
+/// `--heap-trace`: call-level guest allocation/free tracking and the exit leak table.
+mod heap_trace;
+/// `--nand`: CS-keyed SPI NAND decorator board (wraps the chip board in `prepare`).
+mod nand_board;
+/// `esp32sim update`: in-binary release updater sharing install.sh's asset layout.
+mod update;
 /// The P4 and its ESP32-C6 co-processor in lock-step (`esp32p4::coproc`), as the CLI's `--coproc` runs them.
 pub use esp32p4::coproc as cosim;
 mod camera;
+
+/// `--usb-device`: native file/TCP builders for plug-in DWC2 host-port devices.
+mod usb_device;
 
 fn usage(chip: &str) -> ! { help(chip, 2) }
 
@@ -48,6 +59,7 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --console usb|uart0|both|none   which consoles to print (uart0 shows the ROM and bootloader)");
     eprintln!("  --imu-motion N        scripted sensor motion: 0 at rest, 1 the 30 s tilt/flip/shake script");
     eprintln!("                        (amoled18-v2, mosaico; on --board custom it drives lsm6ds3 and mpu6500/mpu6886/mpu9250 and drifts aht20)");
+    eprintln!("  --heap-trace          track malloc/calloc/realloc/free and print a leak report at exit (uses ELF symbols)");
     eprintln!("  --rtc-epoch SECONDS   start the board RTC at this Unix time (custom board's PCF85063A)");
     eprintln!("  --script-uart-crlf    script uart0/uart1 actions end lines with CRLF instead of LF");
     eprintln!("  --wifi ssid=…,psk=…[,mode=wpa3-psk|wpa2-wpa3-psk|wpa2-ent|wpa3-ent]   a virtual access point with DHCP, DNS, NTP and NAT to the host network");
@@ -59,7 +71,10 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --pcap F              write the station's Ethernet frames (both ways) to pcap F (needs --wifi or --wifi-sta)");
     eprintln!("  --hostfwd tcp|udp:H:HP-G:GP  publish a guest TCP or UDP port on the host (repeatable; needs --wifi or --wifi-sta;");
     eprintln!("                        with --wifi-sta, through it to the guest's access point)");
-    eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop)");
+    eprintln!("  --script F            host actions at emulated times (button presses, touches, serial input, stop);");
+    eprintln!("                        a YAML file with a top-level steps: list runs in verdict mode instead");
+    eprintln!("                        (wait-serial/write-serial/delay/control steps, exit code is the verdict)");
+    eprintln!("  --fail-text TEXT      fail the run (exit 1) when TEXT is printed (repeatable)");
     eprintln!("  --exit-on TEXT        end the run, status 0, once the console prints TEXT (status 1 if it never does)");
     eprintln!("  --timeout DUR         end the run after DUR of wall-clock time (5s, 500ms), status 124");
     eprintln!("  --log-file F          append emulator diagnostics to F instead of stderr (console stays on stdout)");
@@ -77,7 +92,13 @@ fn help(chip: &str, code: i32) -> ! {
     eprintln!("  --adc PIN, --adc-raw PIN=N   last ADC sample at exit / a 12-bit count into that pad");
     eprintln!("  --sd IMG, --sd-rw IMG (P4, S3) an SD card, copy-on-write / write-through;");
     eprintln!("                        --sd-prg-us N, --sd-serial HEX for its programming time and serial");
-    eprintln!("  --usb-host F          (P4, S3, S31) a USB host on the USB-OTG port running F; --sd-timing (P4) for timed SD");
+    eprintln!("  --nand FILE,cs=PIN[,chip=NAME] a serial NAND flash on an SPI bus (repeatable);");
+    eprintln!("                        chips: gd5f1gm7 (default), w25n01gv, w35n04jw, zb35q01c");
+    eprintln!("  --usb-host F          (P4, S3, S31) a scripted USB host on the USB-OTG device port running F; --sd-timing (P4) for timed SD");
+    eprintln!("  --usb-device SPEC     (P4, S3, S31) plug a device into the DWC2 HOST port, repeatable for distinct port=N:");
+    eprintln!("                        cdc-acm[,port=N][,vid=V][,pid=P][,speed=full|high][,serial=S]  (CDC serial, OUT echoed on IN)");
+    eprintln!("                        cdc-acm:tcp:HOST:PORT[,...]  (the CDC serial bridged to a TCP server)");
+    eprintln!("                        msc:IMAGE[,ro][,port=N][,vid=V][,pid=P][,speed=full|high]  (BOT/SCSI disk, 512-byte blocks)");
     eprintln!("  --coproc c6:KEY=V,... (P4) an ESP32-C6 co-processor on SDIO, run in lock-step");
     eprintln!("  --no-dump             skip the register dump at exit");
     eprintln!();
@@ -219,8 +240,12 @@ pub struct Opts {
     /// `--sd IMAGE` (copy-on-write) or `--sd-rw IMAGE` (write-through): a card in the SD socket,
     /// with `--sd-prg-us` and `--sd-serial`
     pub sd: Option<(String, bool)>, pub sd_prg_us: Option<u64>, pub sd_serial: Option<u32>, pub sd_timing: bool,
-    /// `--usb-host FILE`: a USB host on the chip's USB-OTG port, running the commands in FILE
+    /// `--nand FILE,cs=PIN[,chip=NAME]` (repeatable): a serial NAND flash on an SPI bus
+    pub nands: Vec<nand_board::NandSpec>,
+    /// `--usb-host FILE`: a USB host on the chip's USB-OTG device port, running the commands in FILE
     pub usb_host: Option<String>,
+    /// `--usb-device SPEC`: plug-in devices on the chip's DWC2 host port (guest-as-host); repeatable per `port=N`
+    pub usb_devices: Vec<esp_soc::usb_device::UsbDeviceSpec>,
     /// `--pcap FILE`: every Ethernet frame the WiFi station sends and receives, as a pcap
     pub pcap: Option<String>,
     /// `--wifi-sta SPEC`: a virtual station that joins the guest's own access point
@@ -239,6 +264,8 @@ pub struct Opts {
     pub spi2_timing: bool, pub measured_te: bool,
     /// `--imu-motion N`: scripted IMU motion mode for boards with an IMU model (0 at rest, 1 the 30 s handling script)
     pub imu_motion: Option<u32>,
+    /// `--heap-trace`: call-level malloc/free tracking + end-of-run leak report (needs ELF symbols).
+    pub heap_trace: bool,
     /// `--rtc-epoch SECONDS`: start the board RTC at this Unix time (the custom board's PCF85063A)
     pub rtc_epoch: Option<u64>,
     /// `--script-uart-crlf`: script `uart0`/`uart1` actions end their lines with CRLF (serial actions keep LF)
@@ -246,6 +273,11 @@ pub struct Opts {
     pub max_insns: u64, pub max_seconds: Option<f64>, pub script: Option<String>, pub serial: Option<String>,
     /// `--exit-on TEXT`, `--timeout DURATION` (wall clock), `--inject DATA` / `--inject-on TEXT` (paired by position)
     pub exit_on: Option<String>, pub timeout: Option<std::time::Duration>, pub injects: Vec<String>, pub inject_ons: Vec<String>,
+    /// `--fail-text TEXT` (repeatable): fail the run (exit 1) when this text is printed.
+    pub fail_texts: Vec<String>,
+    /// Parsed YAML verdict script (top-level `steps:`), filled by `parse` when `--script`
+    /// names one; `None` for legacy timed scripts and no script.
+    pub verdict: Option<verdict::Verdict>,
     /// `--uart-tcp HOST:PORT`, `--uart1-tcp HOST:PORT`: UART0 / UART1 bytes over a TCP socket (esptool's `socket://`)
     pub uart_tcp: Option<String>, pub uart1_tcp: Option<String>,
     /// `--log-file F`: emulator diagnostics (our `[emu]` lines) append to F instead of stderr
@@ -296,7 +328,21 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--sd-prg-us" => o.sd_prg_us = Some(next().parse().unwrap_or_else(|_| usage_error("--sd-prg-us: expected microseconds"))),
             "--sd-serial" => o.sd_serial = Some(hex(&next(), "sd-serial")),
             "--usb-host" => o.usb_host = Some(next()),
+            "--usb-device" => {
+                let spec = next();
+                match esp_soc::usb_device::UsbDeviceSpec::parse(&spec) {
+                    Ok(s) => o.usb_devices.push(s),
+                    Err(e) => usage_error(&format!("--usb-device {spec}: {e}")),
+                }
+            }
             "--sd-timing" => o.sd_timing = true,
+            "--nand" => {
+                let spec = next();
+                match nand_board::parse_nand_spec(&spec) {
+                    Ok(s) => o.nands.push(s),
+                    Err(e) => usage_error(&e),
+                }
+            }
             "--mac" => { let v = next(); let b: Vec<u8> = v.split(':').filter_map(|x| u8::from_str_radix(x, 16).ok()).collect(); if b.len() != 6 { eprintln!("--mac wants xx:xx:xx:xx:xx:xx"); std::process::exit(2); } let mut m = [0u8; 6]; m.copy_from_slice(&b); o.mac = Some(m); }
             "--strap" => o.strap = Some(hex(&next(), "strap")),
             "--reset-cause" => o.reset_cause = Some(hex(&next(), "reset-cause")),
@@ -307,6 +353,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--spi2-timing" => o.spi2_timing = true,
             "--measured-te" => o.measured_te = true,
             "--imu-motion" => o.imu_motion = Some(next().parse().unwrap_or_else(|_| usage_error("--imu-motion: expected a mode number (0 rest, 1 handling script)"))),
+            "--heap-trace" => o.heap_trace = true,
             "--rtc-epoch" => o.rtc_epoch = Some(next().replace('_', "").parse().unwrap_or_else(|_| usage_error("--rtc-epoch: expected Unix seconds (e.g. 1727176181)"))),
             "--script-uart-crlf" => o.script_uart_crlf = true,
             "--wifi" => o.wifi.push(next()),
@@ -333,6 +380,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
             "--script" => o.script = Some(next()),
             "--serial" => o.serial = Some(next()),
             "--exit-on" => o.exit_on = Some(next()),
+            "--fail-text" => { let t = next(); if t.is_empty() { usage_error("--fail-text needs a non-empty string"); } o.fail_texts.push(t); }
             "--timeout" => o.timeout = Some(duration(&next()).unwrap_or_else(|e| usage_error(&format!("--timeout: {e}")))),
             "--inject" => o.injects.push(unescape(&next()).unwrap_or_else(|e| usage_error(&format!("--inject: {e}")))),
             "--inject-on" => o.inject_ons.push(next()),
@@ -429,7 +477,26 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
     if o.inject_ons.len() > o.injects.len() { usage_error("each --inject-on needs an --inject: they pair up in the order given"); }
     if !o.inject_ons.is_empty() && o.script.is_some() { usage_error("--inject-on with --script: the waits would hold the script back; put them in the script (waituart0, uart0)"); }
     if o.script_uart_crlf && o.script.is_none() { usage_error("--script-uart-crlf requires --script"); }
+    // Verdict YAML scripts are validated (and malformed ones rejected, exit 2) before any
+    // emulation; legacy timed scripts keep their own path in load_action_script.
+    o.verdict = match &o.script {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).unwrap_or_else(|e| usage_error(&format!("script: {e}")));
+            if verdict::looks_like_verdict(&text) {
+                match verdict::parse(&text) {
+                    Ok(v) => Some(v),
+                    Err(e) => usage_error(&e),
+                }
+            } else { None }
+        }
+        None => None,
+    };
+    if o.verdict.is_some() && o.exit_on.is_some() { usage_error("--exit-on cannot be combined with a verdict --script: end the script with wait-serial"); }
+    if o.verdict.is_some() && o.script_uart_crlf { usage_error("--script-uart-crlf is for legacy timed scripts, not verdict YAML"); }
     if o.uart_tcp.is_some() && o.uart_tcp == o.uart1_tcp && !o.uart_tcp.as_deref().is_some_and(|a| a.ends_with(":0")) { usage_error("--uart-tcp and --uart1-tcp need different addresses"); }
+    if o.usb_host.is_some() && !o.usb_devices.is_empty() {
+        usage_error("--usb-device is the guest-as-host role (a device on the DWC2 host port); --usb-host is the guest-as-device role (a scripted host on the cable): the one OTG core cannot be both, so use one or the other");
+    }
     if let Some(spec) = socket_board::Endpoint::parse(&o.board) {
         if let Err(e) = spec { usage_error(&e); }
         if !matches!(o.chip.as_str(), "esp32" | "s3" | "esp32s3" | "c6" | "esp32c6") { usage_error("--board socket:/tcp: the classic ESP32, the S3 and the C6 so far (--chip esp32, s3 or c6)"); }
@@ -484,6 +551,10 @@ fn redirect_stderr_to(_path: &std::path::Path) -> std::io::Result<()> {
 
 pub fn run_cli(default_chip: &str) {
     let args: Vec<String> = std::env::args().collect();
+    // `esp32sim update [...]` — in-binary self-updater (install.sh is the shell equivalent).
+    if args.get(1).map(|s| s.as_str()) == Some("update") {
+        update::run(&args[2..]);
+    }
     let mut o = parse(&args, default_chip);
     if o.cam_stream.is_some() != o.cam_size.is_some() { usage_error("--cam-stream and --cam-size must be supplied together"); }
     validate_timing(&o).unwrap_or_else(|e| usage_error(&e));
@@ -1243,8 +1314,39 @@ fn set_display_rotate<S: Soc>(m: &mut Machine<S>, o: &Opts) {
     m.display_rotate = o.display_rotate;
 }
 
+/// `--usb-device`: plug host-side USB functions (CDC-ACM / MSC) into the chip's DWC2 host
+/// root port. One device per port; hubs are out of scope. File/socket open failures and
+/// unsupported ports/speeds are CLI usage errors before the run starts.
+fn attach_usb_devices<S: Soc>(m: &mut Machine<S>, specs: &[esp_soc::usb_device::UsbDeviceSpec]) {
+    if specs.is_empty() { return; }
+    let ports = m.bus.usb_host_ports();
+    let mut used: std::collections::HashSet<u8> = std::collections::HashSet::new();
+    for spec in specs {
+        if !used.insert(spec.port) {
+            usage_error(&format!("--usb-device: port {} already has a device (one device per root port; hubs are not modelled)", spec.port));
+        }
+        let Some(info) = ports.iter().find(|p| p.index == spec.port) else {
+            let have = ports.iter().map(|p| p.index.to_string()).collect::<Vec<_>>().join(", ");
+            usage_error(&format!("--usb-device: port {} does not exist on this chip (host ports: {})", spec.port, if have.is_empty() { "none".to_string() } else { have }));
+        };
+        let speed = spec.speed.unwrap_or(if info.high_speed { esp_periph::usb_otg::Speed::High } else { esp_periph::usb_otg::Speed::Full });
+        if matches!(speed, esp_periph::usb_otg::Speed::High) && !info.high_speed {
+            usage_error(&format!("--usb-device: port {} is Full-Speed only; speed=high is unsupported", spec.port));
+        }
+        let peer = match crate::usb_device::build(spec, speed) {
+            Ok(p) => p,
+            Err(e) => usage_error(&format!("--usb-device: {e}")),
+        };
+        if let Err(e) = m.bus.set_usb_host_peer(peer, speed) {
+            usage_error(&format!("--usb-device: {e}"));
+        }
+        eprintln!("[usb-device] {} on host port {} ({:?})", spec.describe(), spec.port, speed);
+    }
+}
+
 /// Load `--script` (if given), ending uart0/uart1 payload lines with CRLF under `--script-uart-crlf`.
 fn load_action_script<S: Soc>(m: &mut Machine<S>, o: &Opts) -> Result<(), String> {
+    if o.verdict.is_some() { return Ok(()); } // verdict YAML drives the run in run(), not the timed script
     let Some(p) = &o.script else { return Ok(()) };
     let text = std::fs::read_to_string(p).map_err(|e| format!("script: {e}"))?;
     m.load_script_with_uart_eol(&text, if o.script_uart_crlf { "\r\n" } else { "\n" }).map_err(|e| format!("script: {e}"))
@@ -1275,6 +1377,14 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         eprintln!("[emu] APPROXIMATE timing: {:?}; use --boot rom; accuracy unvalidated", model.config);
     }
     let boot = prepare(&mut m, o);
+    // Heap tracing installs after prepare() so the ELF symbol map is loaded.
+    let heap = if o.heap_trace {
+        let ht = heap_trace::install(&mut m);
+        if !ht.lock().map(|h| h.has_hooks()).unwrap_or(false) {
+            eprintln!("[heap] warning: no malloc/free symbols found; pass --elf for function-level hooks");
+        }
+        Some(ht)
+    } else { None };
     if m.rt.enabled { m.set_realtime_origin(rt_origin); }
     let cmds = o.usb_host.as_ref().map(|path| {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| usage_error(&format!("--usb-host {path}: {e}")));
@@ -1283,6 +1393,7 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
         eprintln!("[emu] USB host on the device port: {} commands from {}", cmds.len(), path);
         cmds
     });
+    attach_usb_devices(&mut m, &o.usb_devices);
     let t0 = std::time::Instant::now();
     m.host.deadline = o.timeout.map(|d| t0.checked_add(d).unwrap_or_else(|| usage_error("--timeout: too long")));
     m.web_restart = !o.no_reboot;
@@ -1291,14 +1402,26 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
     if signal_poll { interrupt::install(); }
     let (reboot, app) = (!o.no_reboot && boot == "rom", boot == "app");
     let (insns, ended) = match cmds { Some(cmds) => run_usb_host(&mut m, &cmds, o.max_insns, reboot, app), None => (o.max_insns, None) };
-    let stop = match ended {
-        Some(stop) => stop,
-        None => run_with_reboots(&mut m, insns, reboot, app, signal_poll),
+    // Verdict mode: poll the YAML runner between instruction chunks; console bytes reach it
+    // through HostIo::capture (filled by drain_console). Exit code is the verdict:
+    // 0 pass, 1 fail/crash, 3 timeout before a verdict (2 = usage, handled in parse).
+    let verdict_end = if o.verdict.is_some() && ended.is_none() {
+        Some(run_verdict(&mut m, o, &VerdictCtx { heap: heap.as_ref(), reboot, app, signal_poll, t0 }, insns))
+    } else { None };
+    let stop = match (ended, &verdict_end) {
+        (Some(stop), _) => stop,
+        (None, Some(_)) => m.run(0),
+        (None, None) => run_with_reboots(&mut m, insns, reboot, app, signal_poll),
     };
     let dt = t0.elapsed().as_secs_f64();
     let interrupted = signal_poll && interrupt::pending();
     if interrupted { eprintln!("[emu] signal: stopping to write the flash image"); }
     report(&mut m, o, (!interrupted).then_some(stop), dt);
+    if let Some(ht) = &heap {
+        if let Ok(trace) = ht.lock() {
+            eprint!("{}", trace.render(&std::collections::BTreeMap::new()));
+        }
+    }
     let saved = save_flash(&m, o);
     let pending = m.bus.ble_pending_commands();
     if pending != 0 { eprintln!("[ble] {pending} command(s) still pending at end of run"); }
@@ -1313,6 +1436,12 @@ fn run<S: Soc>(mut m: Machine<S>, o: &Opts) {
     drop(m);
     if !saved { std::process::exit(1); }
     if interrupted { std::process::exit(130); }
+    if let Some(end) = &verdict_end {
+        use verdict::VerdictEnd;
+        let code = match end { VerdictEnd::Pass(_) => 0, VerdictEnd::Fail(_) => 1, VerdictEnd::Timeout(_) => 3 };
+        eprintln!("[verdict] {:?}", end);
+        std::process::exit(code);
+    }
     match ended {
         Some(esp_soc::HostEnd::Timeout) => std::process::exit(124),
         None if o.exit_on.is_some() => std::process::exit(1),
@@ -1393,6 +1522,114 @@ impl<S: Soc> esp_soc::usb_host::UsbPort for CliPort<'_, S> {
 ///
 /// `signal_poll` splits the run into chunks so a handled signal (`--flash-file`) is noticed while the
 /// guest is running; the chunk boundary is not a stop, so a run that is not polled behaves as before.
+/// Everything the verdict loop needs beyond the machine and options.
+struct VerdictCtx<'a> {
+    heap: Option<&'a std::sync::Arc<std::sync::Mutex<heap_trace::HeapTrace>>>,
+    reboot: bool,
+    app: bool,
+    signal_poll: bool,
+    t0: std::time::Instant,
+}
+
+/// Verdict mode run loop: alternate instruction chunks with runner polls. Console bytes
+/// arrive through `HostIo::capture`; commands are applied here (UART writes, reset via the
+/// normal reboot policy, heap marks against the `--heap-trace` tracer). Returns the verdict
+/// end; `run` maps it to the exit code. A guest stop before a verdict is a Fail; a chip
+/// reset follows the same reboot policy as `run_with_reboots` and the verdict continues —
+/// except that a reset right after `control: reset` is expected, not a crash.
+fn run_verdict<S: Soc>(m: &mut Machine<S>, o: &Opts, ctx: &VerdictCtx, mut remaining: u64) -> verdict::VerdictEnd {
+    let (heap, reboot, app, signal_poll, t0) = (ctx.heap, ctx.reboot, ctx.app, ctx.signal_poll, ctx.t0);
+    use verdict::{VerdictCmd, VerdictEnd};
+    let spec = o.verdict.clone().expect("verdict run without a parsed verdict script");
+    let mut runner = verdict::VerdictRunner::new(spec, &o.fail_texts, o.timeout, t0.elapsed().as_millis() as u64);
+    m.host.capture = Some(Vec::new());
+    if remaining == 0 { remaining = u64::MAX; }
+    let mut just_reset = false;
+    loop {
+        let now_ms = t0.elapsed().as_millis() as u64;
+        let chunk = if signal_poll { remaining.min(SIGNAL_POLL_INSNS) } else { remaining.min(1 << 24) };
+        let before_steps = m.run_steps();
+        let stop = m.run(chunk);
+        let ran = m.run_steps().saturating_sub(before_steps);
+        remaining = remaining.saturating_sub(ran);
+        let fresh: Vec<u8> = m.host.capture.as_mut().map(std::mem::take).unwrap_or_default();
+        let cmds = runner.poll(now_ms.max(1), &fresh);
+        for ev in runner.take_events() { eprintln!("[verdict] {ev}"); }
+        for cmd in cmds {
+            match cmd {
+                VerdictCmd::Write { uart, bytes } => {
+                    if uart == 0 { m.bus.serial_input(&bytes); } else { m.bus.uart_input(uart, &bytes); }
+                }
+                VerdictCmd::Reset => {
+                    just_reset = true;
+                    m.reboot();
+                    if !reboot {
+                        match m.boot_app(0x10000) {
+                            Ok(entry) => eprintln!("[emu] restart: app entry {:#010x} {}", entry, m.sym(entry)),
+                            Err(e) => eprintln!("[emu] restart: {}", e),
+                        }
+                    }
+                }
+                VerdictCmd::HeapMark(name) => {
+                    match (heap, name) {
+                        (Some(ht), Some(n)) => { if let Ok(mut t) = ht.lock() { t.mark(n); } }
+                        (Some(ht), None) => { if let Ok(mut t) = ht.lock() { t.mark("mark".into()); } }
+                        (None, _) => eprintln!("[verdict] heap-mark ignored: pass --heap-trace to enable heap marks"),
+                    }
+                }
+                VerdictCmd::HeapReport => {
+                    match heap {
+                        Some(ht) => { if let Ok(t) = ht.lock() { eprint!("{}", t.render(&std::collections::BTreeMap::new())); } }
+                        None => eprintln!("[verdict] heap-report ignored: pass --heap-trace"),
+                    }
+                }
+            }
+        }
+        if let Some(end) = &runner.end {
+            m.host.capture = None;
+            return end.clone();
+        }
+        if signal_poll && interrupt::pending() {
+            m.host.capture = None;
+            return VerdictEnd::Timeout("interrupted by signal".into());
+        }
+        match stop {
+            Stop::MaxInsns => {
+                if remaining == 0 {
+                    m.host.capture = None;
+                    return VerdictEnd::Timeout("instruction budget ran out before the verdict".into());
+                }
+            }
+            Stop::SwReset => {
+                if just_reset { just_reset = false; continue; }
+                let cause = m.bus.reset_cause();
+                eprintln!("[emu] chip reset at t={:.3}s: cause {:#x} ({})", m.seconds(), cause, esp_periph::reset_cause_name(cause));
+                let button = m.take_button_reset();
+                if (!reboot && !(button && app)) || remaining == 0 {
+                    m.host.capture = None;
+                    return VerdictEnd::Fail(format!("guest reset ({cause:#x}) before the verdict completed"));
+                }
+                m.reboot();
+                if !reboot {
+                    match m.boot_app(0x10000) {
+                        Ok(entry) => eprintln!("[emu] restart: app entry {:#010x} {}", entry, m.sym(entry)),
+                        Err(e) => {
+                            m.host.capture = None;
+                            return VerdictEnd::Fail(format!("restart failed: {e}"));
+                        }
+                    }
+                }
+            }
+            other => {
+                m.host.capture = None;
+                return VerdictEnd::Fail(format!("guest stopped ({other:?}) before the verdict completed"));
+            }
+        }
+        // Blocked on output/time: brief backoff so an idle guest is not a host busy-spin.
+        if runner.blocked() { std::thread::sleep(std::time::Duration::from_millis(2)); }
+    }
+}
+
 fn run_with_reboots<S: Soc>(m: &mut Machine<S>, mut remaining: u64, reboot: bool, app: bool, signal_poll: bool) -> Stop {
     loop {
         let before = m.run_steps();
@@ -1445,6 +1682,14 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
     let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
     let console = o.console.clone().unwrap_or_else(|| if rom_boot { "uart0".into() } else { "both".into() });
     set_display_rotate(m, o);
+    // --nand: wrap whatever board the chip setup installed (devices were attached to the
+    // bus already; the decorator only intercepts SPI transfers by CS).
+    if !o.nands.is_empty() {
+        let placeholder: Box<dyn esp_soc::BoardModel> = Box::new(esp_soc::NoBoard);
+        let inner = m.bus.replace_board(placeholder).unwrap_or_else(|| usage_error("--nand: this chip cannot swap its board"));
+        let wrapped = nand_board::wrap_board(inner, &o.nands);
+        if m.bus.replace_board(wrapped).is_none() { usage_error("--nand: this chip cannot swap its board"); }
+    }
     m.bus.misc().log_unknown = o.log_periph;
     if !o.breaks.is_empty() { m.add_observer(Box::new(Breakpoints { pcs: o.breaks.clone() })); }
     if o.trace { m.add_observer(Box::new(Trace { from: o.trace_from })); }
