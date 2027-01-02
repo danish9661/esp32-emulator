@@ -65,7 +65,8 @@ fn hd_pack_lanes(logical: &[u8], data_lines: u8, clocks: u32) -> Vec<u8> {
 pub struct GpSpiTransfer {
     pub tx: Vec<u8>,
     pub rx_len: usize,
-    data_len: usize,
+    /// Bytes of the MOSI data phase inside `tx` (the trailing `data_len` bytes).
+    pub data_len: usize,
     rx_word_base: usize,
 }
 

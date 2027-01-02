@@ -592,15 +592,12 @@ impl SocBus {
     fn deliver_board_events(&mut self) {
         if !self.periph.gpio.changes.is_empty() { self.deliver_gpio_output(); }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
-            let rx = if self.board.uses_spi_pins() {
-                // IDF v5.5.4 components/soc/esp32h21/include/soc/gpio_sig_map.h:115-126,197-209;
-                // register/soc/io_mux_reg.h:182-209,243-272 gives native function 2 and pins.
-                let pins = esp_soc::pins::ChipPins::H21.routes(&self.periph.gpio, &self.periph.io_mux)
-                    .spi_pins(&self.periph.spi2, [63, 64, 65, 68, 101, 102, 103, 104, 105], 256, &[(2, 2, 3, 4, &[12])]);   // H21 native SPI2: CLK2/MOSI3/MISO4/CS12 func 2 (spi_pins.h:20-26); GPIO_OUT signal 256
-                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
-            } else {
-                self.board.spi_transfer(2, &transfer.tx, transfer.rx_len)
-            };
+            // IDF v5.5.4 components/soc/esp32h21/include/soc/gpio_sig_map.h:115-126,197-209;
+            // register/soc/io_mux_reg.h:182-209,243-272 gives native function 2 and pins.
+            let pins = esp_soc::pins::ChipPins::H21.routes(&self.periph.gpio, &self.periph.io_mux)
+                .spi_pins(&self.periph.spi2, [63, 64, 65, 68, 101, 102, 103, 104, 105], 256, &[(2, 2, 3, 4, &[12])]);   // H21 native SPI2: CLK2/MOSI3/MISO4/CS12 func 2 (spi_pins.h:20-26); GPIO_OUT signal 256
+            // The route scan runs even for a non-pin board: a shared MOSI/MISO pad echoes.
+            let rx = esp_soc::board::master_miso(&mut *self.board, 2, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
             self.periph.spi2.finish_transfer(transfer, &rx);
             if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
         }

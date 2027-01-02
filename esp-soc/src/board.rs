@@ -22,6 +22,46 @@ pub struct SpiPins {
     pub cs: u64,
 }
 
+impl SpiPins {
+    /// The MISO input is routed from the same physical pad the MOSI output drives:
+    /// the GPIO matrix (or IOMUX) sends and receives on one wire, so the pad input
+    /// reads back the bytes the master shifts out. A controller with such a route
+    /// cannot hear an external MISO device on that pad.
+    pub fn mosi_miso_shared(&self) -> bool {
+        self.miso.is_some_and(|miso| self.mosi & (1u64 << miso) != 0)
+    }
+}
+
+/// Resolve the MISO bytes of one completed master transfer. When the routed MISO
+/// pad is the MOSI pad, the data-phase bytes echo back (single-pad loopback)
+/// instead of the unattached-line `0xff`; otherwise the board answers through
+/// its pin-aware callback when it uses pin routes, or the controller callback.
+///
+/// `tx` is the whole transfer (command/address phases then the MOSI data phase);
+/// `data_len` is the byte length of that trailing data phase.
+pub fn master_miso(
+    board: &mut dyn BoardModel,
+    host: u8,
+    pins: SpiPins,
+    tx: &[u8],
+    data_len: usize,
+    rx_len: usize,
+) -> Vec<u8> {
+    if pins.mosi_miso_shared() {
+        let start = tx.len().saturating_sub(data_len);
+        let data = &tx[start..];
+        let mut rx = vec![0xffu8; rx_len];
+        let n = data.len().min(rx_len);
+        rx[..n].copy_from_slice(&data[..n]);
+        return rx;
+    }
+    if board.uses_spi_pins() {
+        board.spi_transfer_pins(host, pins, tx, rx_len)
+    } else {
+        board.spi_transfer(host, tx, rx_len)
+    }
+}
+
 /// What a board does with the SoC's pin-level activity.
 pub trait BoardModel {
     fn name(&self) -> &'static str;
@@ -1133,6 +1173,30 @@ mod configurable_tests {
 
     /// Pins 1 (MOSI), 2 (SCLK) and 41 (CS) as the S3 bus reports a GP-SPI host routed onto them.
     fn routed(cs: u64) -> SpiPins { SpiPins { sclk: 1 << 2, mosi: 1 << 1, miso: None, cs } }
+
+    /// A bare board: no pin routes and the default unattached-MISO answer (0xff).
+    struct Bare;
+    impl BoardModel for Bare { fn name(&self) -> &'static str { "bare" } }
+
+    #[test]
+    fn shared_mosi_miso_pad_echoes_the_data_phase_even_without_a_pin_board() {
+        let mut board = Bare;
+        // MOSI and MISO both on GPIO7; command+address headers precede 4 data bytes.
+        let pins = SpiPins { sclk: 1 << 6, mosi: 1 << 7, miso: Some(7), cs: 1 << 10 };
+        assert!(pins.mosi_miso_shared());
+        let tx = [0x9f, 0x00, 0x01, 0x02, 0xde, 0xad, 0xbe, 0xef];
+        let rx = master_miso(&mut board, 2, pins, &tx, 4, 4);
+        assert_eq!(rx, [0xde, 0xad, 0xbe, 0xef], "only the trailing data phase loops back");
+        // An MISO phase longer than the driven data pads the tail with ones.
+        let rx = master_miso(&mut board, 2, pins, &tx[..4], 0, 2);
+        assert_eq!(rx, [0xff, 0xff]);
+        // Distinct MOSI/MISO pads are not a loopback: the bare board answers 0xff.
+        let separate = SpiPins { mosi: 1 << 7, miso: Some(8), ..pins };
+        assert!(!separate.mosi_miso_shared());
+        assert_eq!(master_miso(&mut board, 2, separate, &tx, 4, 4), [0xff; 4]);
+        // No MISO route at all (transmit-only wiring) is not a loopback either.
+        assert!(!SpiPins { miso: None, ..pins }.mosi_miso_shared());
+    }
 
     #[test]
     fn a_hardware_spi_host_on_a_panels_wires_drives_it() {

@@ -917,17 +917,14 @@ impl SocBus {
     fn deliver_board_events(&mut self) {
         if !self.periph.gpio.changes.is_empty() { self.deliver_gpio_output(); }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
-            let rx = if self.board.uses_spi_pins() {
-                // IDF v5.5.4 components/soc/esp32c5/include/soc/gpio_sig_map.h:100-111,179-187
-                // (FSPICLK/FSPIQ/FSPID/FSPICS0-5 and SIG_GPIO_OUT 256 at :248; the C6 numbers
-                // were 63/64/65/68 and 128); include/soc/spi_pins.h:20-26 gives native SPI2
-                // function 2 on CLK 6, MOSI 7, MISO 2 and CS0 10 (the C6's CS0 pin is 16).
-                let pins = esp_soc::pins::ChipPins::C5.routes(&self.periph.gpio, &self.periph.io_mux)
-                    .spi_pins(&self.periph.spi2, [56, 57, 58, 61, 101, 102, 103, 104, 105], 256, &[(2, 6, 7, 2, &[10])]);
-                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
-            } else {
-                self.board.spi_transfer(2, &transfer.tx, transfer.rx_len)
-            };
+            // IDF v5.5.4 components/soc/esp32c5/include/soc/gpio_sig_map.h:100-111,179-187
+            // (FSPICLK/FSPIQ/FSPID/FSPICS0-5 and SIG_GPIO_OUT 256 at :248; the C6 numbers
+            // were 63/64/65/68 and 128); include/soc/spi_pins.h:20-26 gives native SPI2
+            // function 2 on CLK 6, MOSI 7, MISO 2 and CS0 10 (the C6's CS0 pin is 16).
+            let pins = esp_soc::pins::ChipPins::C5.routes(&self.periph.gpio, &self.periph.io_mux)
+                .spi_pins(&self.periph.spi2, [56, 57, 58, 61, 101, 102, 103, 104, 105], 256, &[(2, 6, 7, 2, &[10])]);
+            // The route scan runs even for a non-pin board: a shared MOSI/MISO pad echoes.
+            let rx = esp_soc::board::master_miso(&mut *self.board, 2, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
             self.periph.spi2.finish_transfer(transfer, &rx);
             if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
         }

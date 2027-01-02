@@ -13,6 +13,8 @@ const USER_MOSI: u32 = 1 << 27;
 pub(crate) struct Transfer {
     pub tx: Vec<u8>,
     pub rx_len: usize,
+    /// Bytes of the MOSI data phase inside `tx` (its trailing `data_len` bytes).
+    pub data_len: usize,
     pub dma_tx_len: usize,
     pub dma_rx: bool,
     pub cs: Option<(usize, bool)>,
@@ -175,6 +177,7 @@ impl ClassicGpSpi {
         self.pending = Some(Transfer {
             tx,
             rx_len,
+            data_len: mosi_len,
             dma_tx_len,
             dma_rx: self.in_active && rx_len != 0,
             cs,

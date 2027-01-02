@@ -883,10 +883,9 @@ impl SocBus {
             self.board.gpio_output_at(self.cycles, &changes, self.periph.gpio.g.enable, self.periph.gpio.g.out);
         }
         if let Some(transfer) = self.periph.spi2.take_transfer() {
-            let rx = if self.board.uses_spi_pins() {
-                let pins = self.spi_pins();
-                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
-            } else { self.board.spi_transfer(2, &transfer.tx, transfer.rx_len) };
+            // Routed unconditionally: a shared MOSI/MISO pad echoes even without a pin board.
+            let pins = self.spi_pins();
+            let rx = esp_soc::board::master_miso(&mut *self.board, 2, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
             self.periph.spi2.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }

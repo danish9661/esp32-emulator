@@ -755,15 +755,16 @@ impl SocBus {
                     .set_output_signal(cs_signals[cs], polarity, true);
             }
             self.flush_gpio();
-            let rx = if self.board.uses_spi_pins() {
-            let gpio = &self.periph.gpio;
-            let pins = esp_soc::board::SpiPins {
-                sclk: gpio.output_pins(clock_signal), mosi: gpio.output_pins(mosi_signal),
-                miso: gpio.input_pin(miso_signal),
-                cs: gpio.low_outputs(),
+            // Shared helper: a MOSI/MISO shared pad echoes the data phase even with no pin board.
+            let rx = {
+                let gpio = &self.periph.gpio;
+                let pins = esp_soc::board::SpiPins {
+                    sclk: gpio.output_pins(clock_signal), mosi: gpio.output_pins(mosi_signal),
+                    miso: gpio.input_pin(miso_signal),
+                    cs: gpio.low_outputs(),
+                };
+                esp_soc::board::master_miso(&mut *self.board, host as u8, pins, &transfer.tx, transfer.data_len, transfer.rx_len)
             };
-            self.board.spi_transfer_pins(host as u8, pins, &transfer.tx, transfer.rx_len)
-            } else { self.board.spi_transfer(host as u8, &transfer.tx, transfer.rx_len) };
             let mut in_eof = 0;
             if dma_rx && rx_len != 0 {
                 match self.dma_write_chain(in_link, &rx[..rx.len().min(rx_len)]) {

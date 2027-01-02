@@ -232,17 +232,14 @@ impl SocBus {
         // while a predecessor is pending — taking() left every later
         // transfer pin-less (S3 MAX7219: only the first register landed).
         // CPU-mode sketches may never write the DMA-start reg at all, so
-        // fall back to the live routes when nothing was ever cached.
+        // fall back to the live routes when nothing was ever cached. The scan
+        // runs even without a pin board: a shared MOSI/MISO pad echoes the bytes.
         let pins = if host == 2 {
-            self.spi2_pins.or_else(|| self.board.uses_spi_pins().then(|| self.periph.spi2_pins()))
+            self.spi2_pins.unwrap_or_else(|| self.periph.spi2_pins())
         } else {
-            self.spi3_pins.or_else(|| self.board.uses_spi_pins().then(|| self.periph.spi3_pins()))
+            self.spi3_pins.unwrap_or_else(|| self.periph.spi3_pins())
         };
-        let rx = if let Some(pins) = pins {
-            self.board.spi_transfer_pins(host, pins, &transfer.tx, transfer.rx_len)
-        } else {
-            self.board.spi_transfer(host, &transfer.tx, transfer.rx_len)
-        };
+        let rx = esp_soc::board::master_miso(&mut *self.board, host, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
         self.periph.gpspi_mut(host).finish_transfer(transfer, &rx);
         if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() { self.gpspi_dma_rx(host, &data); }
     }

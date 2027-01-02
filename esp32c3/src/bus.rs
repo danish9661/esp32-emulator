@@ -417,11 +417,9 @@ impl SocBus {
 
     fn deliver_spi2_transfer(&mut self) {
         let Some(transfer) = self.periph.spi2.take_transfer() else { return };
-        let rx = if self.board.uses_spi_pins() {
-            self.board.spi_transfer_pins(2, self.periph.spi2_pins(), &transfer.tx, transfer.rx_len)
-        } else {
-            self.board.spi_transfer(2, &transfer.tx, transfer.rx_len)
-        };
+        // Routed first: a MOSI/MISO shared pad echoes the data phase even with no pin board.
+        let pins = self.periph.spi2_pins();
+        let rx = esp_soc::board::master_miso(&mut *self.board, 2, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
         self.periph.spi2.finish_transfer(transfer, &rx);
         if let Some(data) = self.periph.spi2.dma_rx.take() { self.spi2_dma_rx(&data); }
         self.irq_dirty = true;
