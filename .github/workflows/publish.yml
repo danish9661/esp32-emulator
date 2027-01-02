@@ -59,6 +59,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # Same cargo cache as ci.yml: without it every publish run cold-builds
+      # the whole --release workspace (the 2026-12-29 runs took ~34 min,
+      # almost all compile time).
+      - uses: Swatinem/rust-cache@v2
       - name: Install dependencies
         run: npm ci
       - name: Fetch the mask ROM ELFs
