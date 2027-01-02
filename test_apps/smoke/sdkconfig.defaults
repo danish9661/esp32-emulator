@@ -1,0 +1,3 @@
+# No target-specific defaults on purpose: `idf.py set-target <chip>` selects the chip, and the
+# app only uses FreeRTOS, esp_chip_info and UART stdout. Add overrides here only if a smoke target
+# genuinely needs them.

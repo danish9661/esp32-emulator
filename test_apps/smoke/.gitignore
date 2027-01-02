@@ -1,0 +1,6 @@
+build/
+sdkconfig
+sdkconfig.old
+sdkconfig.bak
+dependencies.lock
+managed_components/

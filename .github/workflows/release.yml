@@ -3,6 +3,15 @@ name: release
 # for that tag (created before the push, so the release is attributed to a person); the notes and
 # the Latest flag stay manual.
 # workflow_dispatch rebuilds the assets for a tag that already exists.
+#
+# Assets produced:
+#   esp32sim-<ver>-linux-x86_64.tar.gz
+#   esp32sim-<ver>-linux-aarch64.tar.gz   (+ linux-arm64 alias for the old name)
+#   esp32sim-<ver>-macos-x86_64.tar.gz
+#   esp32sim-<ver>-macos-aarch64.tar.gz   (+ macos-arm64 alias for the old name)
+#   examples.tar.gz                       (examples/ + docs/ + test_apps/)
+#   esp32sim-<ver>-wasm.tar.gz            (web/ + top-level wasm/*.wasm + web/serve.py)
+#   SHA256SUMS and esp32sim-<ver>-SHA256SUMS.txt
 on:
   push:
     tags: ['v*']
@@ -19,12 +28,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            platform: macos-arm64
+          # `arch` is the canonical release-asset token; `compat` keeps the previous
+          # arm64 asset names working for anything already downloading them.
           - runner: ubuntu-24.04
-            platform: linux-x86_64
+            os: linux
+            arch: x86_64
+            compat: ''
           - runner: ubuntu-24.04-arm
-            platform: linux-arm64
+            os: linux
+            arch: aarch64
+            compat: arm64
+          # macos-15-intel is the Intel runner paired with the macos-15 arm64 runner.
+          # If that label is unavailable when this runs, macos-13 is the Intel fallback.
+          - runner: macos-15-intel
+            os: macos
+            arch: x86_64
+            compat: ''
+          - runner: macos-15
+            os: macos
+            arch: aarch64
+            compat: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -41,26 +64,113 @@ jobs:
       - name: Build
         run: cargo build --release --workspace
       - name: Package
+        shell: bash
         run: |
+          set -euo pipefail
           tag='${{ inputs.tag || github.ref_name }}'
-          dir="esp32sim-${tag#v}-${{ matrix.platform }}"
-          mkdir -p "dist/$dir"
-          mkdir -p "dist/$dir/docs" "dist/$dir/tools"
+          ver=${tag#v}
+          name="esp32sim-$ver-${{ matrix.os }}-${{ matrix.arch }}"
+          mkdir -p "dist/$name/docs" "dist/$name/tools"
           # Every binary the esp32sim package declares, so a new chip alias cannot be left out again.
           bins=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys; print(" ".join(t["name"] for p in json.load(sys.stdin)["packages"] if p["name"] == "esp32sim" for t in p["targets"] if "bin" in t["kind"]))')
           test -n "$bins" || { echo "no esp32sim binaries found"; exit 1; }
-          for bin in $bins; do cp "target/release/$bin" "dist/$dir/"; done
-          cp LICENSE README.md "dist/$dir/"
-          cp docs/quick-start.md docs/getting-started.md docs/cli.md "dist/$dir/docs/"
-          cp tools/fetch-rom-elfs.sh "dist/$dir/tools/"
-          tar -czf "dist/$dir.tar.gz" -C dist "$dir"
-          tar -tzf "dist/$dir.tar.gz"
+          for bin in $bins; do cp "target/release/$bin" "dist/$name/"; done
+          cp LICENSE README.md "dist/$name/"
+          cp docs/quick-start.md docs/getting-started.md docs/cli.md "dist/$name/docs/"
+          cp tools/fetch-rom-elfs.sh "dist/$name/tools/"
+          names=("$name")
+          compat='${{ matrix.compat }}'
+          if [ -n "$compat" ]; then names+=("esp32sim-$ver-${{ matrix.os }}-$compat"); fi
+          for d in "${names[@]}"; do
+            if [ "$d" != "$name" ]; then cp -a "dist/$name" "dist/$d"; fi
+            tar -czf "dist/$d.tar.gz" -C dist "$d"
+            tar -tzf "dist/$d.tar.gz"
+          done
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.platform }}
+          name: binaries-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*.tar.gz
+
+  # The source kit: every example project, the docs and the test_apps index. No compilation.
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: The tag and the workspace version agree
+        run: |
+          tag='${{ inputs.tag || github.ref_name }}'
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$tag" = "v$version" || { echo "tag $tag does not match workspace version $version"; exit 1; }
+      - name: Package examples + docs
+        run: |
+          set -euo pipefail
+          tag='${{ inputs.tag || github.ref_name }}'
+          ver=${tag#v}
+          stage="esp32sim-$ver-examples"
+          mkdir -p "dist/$stage"
+          cp -a examples "dist/$stage/examples"
+          cp -a docs "dist/$stage/docs"
+          # Older tags predate test_apps/; a workflow_dispatch rebuild of one still gets examples+docs.
+          if [ -d test_apps ]; then cp -a test_apps "dist/$stage/test_apps"; fi
+          cp README.md LICENSE "dist/$stage/"
+          # The kit's release-asset name stays version-independent (the top-level folder is versioned).
+          tar -czf dist/examples.tar.gz -C dist "$stage"
+          tar -tzf dist/examples.tar.gz | sed -n '1,40p'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: examples
+          path: dist/examples.tar.gz
+
+  # The browser/wasm kit: the built module inside web/, the committed top-level wasm artifacts,
+  # and the no-cache static server. pages.yml is how the live demo site is assembled from demo/.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: The tag and the workspace version agree
+        run: |
+          tag='${{ inputs.tag || github.ref_name }}'
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$tag" = "v$version" || { echo "tag $tag does not match workspace version $version"; exit 1; }
+      - name: Build the wasm module
+        run: tools/wasm-build.sh
+      - name: Package the wasm kit
+        run: |
+          set -euo pipefail
+          tag='${{ inputs.tag || github.ref_name }}'
+          ver=${tag#v}
+          stage="esp32sim-$ver-wasm"
+          mkdir -p "dist/$stage/web" "dist/$stage/wasm"
+          # web/ already carries web/wasm/esp32sim.wasm (freshly built) plus worker, manifests,
+          # and the committed firmware under web/wasm/fw/public.
+          cp -a web/. "dist/$stage/web/"
+          # The top-level wasm/ crate also ships committed .wasm artifacts (bridge + module).
+          cp -a wasm/*.wasm "dist/$stage/wasm/"
+          # One copy at the archive root too, so the kit is runnable without descending into web/.
+          # An older tag may predate web/serve.py; rebuilds of it ship the kit without the helper.
+          if [ -f web/serve.py ]; then
+            cp web/serve.py "dist/$stage/serve.py"
+          else
+            echo "::warning::web/serve.py absent at this ref; wasm kit ships without the no-cache server"
+          fi
+          test -s web/wasm/esp32sim.wasm
+          tar -czf "dist/esp32sim-$ver-wasm.tar.gz" -C dist "$stage"
+          tar -tzf "dist/esp32sim-$ver-wasm.tar.gz" | sed -n '1,40p'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: dist/esp32sim-*-wasm.tar.gz
+
   publish:
-    needs: build
+    needs: [build, examples, wasm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -69,20 +179,31 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: |
+          set -euo pipefail
           tag='${{ inputs.tag || github.ref_name }}'
-          cd dist && sha256sum *.tar.gz | tee "esp32sim-${tag#v}-SHA256SUMS.txt"
+          ver=${tag#v}
+          cd dist
+          sha256sum *.tar.gz > "esp32sim-$ver-SHA256SUMS.txt"
+          # Canonical name most download verifiers expect; same bytes as the versioned file.
+          cp "esp32sim-$ver-SHA256SUMS.txt" SHA256SUMS
+          cat SHA256SUMS
       # The maintainer creates the (draft) release before pushing the tag, so the release is
       # attributed to a person and not to github-actions; this job only attaches the assets.
       - name: Attach the assets to the maintainer's release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag='${{ inputs.tag || github.ref_name }}'
+          ver=${tag#v}
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
             echo "::error::no release for $tag yet. Create the draft first, as CONTRIBUTING.md says:"
             echo "::error::  gh release create $tag --draft --target <merge commit> --title 'esp32sim ${tag#v}' --notes-file notes.md"
             echo "::error::then rerun this workflow (workflow_dispatch with tag=$tag)."
             exit 1
           fi
-          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*.tar.gz dist/*SHA256SUMS.txt
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            dist/*.tar.gz \
+            "dist/esp32sim-$ver-SHA256SUMS.txt" \
+            dist/SHA256SUMS
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'

@@ -1,0 +1,92 @@
+name: smoke
+# Fast post-release boot smoke. When the maintainer publishes the draft release (after
+# release.yml has attached the tarballs), install the released linux-x86_64 binaries and boot one
+# committed hello_world image per chip from the mask ROM, checking only for the app_main marker.
+# This deliberately does NOT run the bit-exact golden suite (that is ci.yml) and should finish
+# well inside 10 minutes: download, cached ROMs, a few simulated seconds per chip, in parallel.
+#
+# workflow_dispatch installs a chosen tag, or the latest release when tag is left empty.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to install (e.g. v0.4.0). Empty = latest published release.'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  boot:
+    name: hello boot ${{ matrix.chip }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each row mirrors one hello_* golden in cli/tests/goldens.rs; the exact command lines
+          # live in tools/smoke-boot.sh so they can be reproduced on a developer machine.
+          - chip: esp32
+          - chip: s3
+          - chip: c3
+          - chip: c6
+          - chip: p4
+          - chip: s31
+    steps:
+      - name: Resolve the release tag
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${EVENT_TAG:-}"
+          if [ -z "$tag" ]; then tag="${INPUT_TAG:-}"; fi
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          case "$tag" in v*) ;; *) echo "::error::resolved tag '$tag' does not start with v"; exit 1;; esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Smoking release $tag (${{ matrix.chip }})"
+      # Check out the SAME tag so the committed firmware (web/wasm/fw/public, esp32s31/firmware)
+      # matches the released binaries. For an empty dispatch input the tag was resolved to latest.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.rel.outputs.tag }}
+      - name: Download and unpack the released binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag='${{ steps.rel.outputs.tag }}'
+          mkdir -p dl emu
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern 'esp32sim-*-linux-x86_64.tar.gz' --dir dl --clobber
+          ls -la dl
+          # There is exactly one linux-x86_64 asset (the compat aliases are arm64-only).
+          tar -xzf dl/esp32sim-*-linux-x86_64.tar.gz -C emu --strip-components=1
+          test -x emu/esp32sim
+          ls -la emu | sed -n '1,20p'
+      # Same pinned, checksum-verified ROM fetch as ci.yml, cached by the script's hash.
+      - uses: actions/cache@v4
+        with:
+          path: roms
+          key: rom-elfs-${{ hashFiles('tools/fetch-rom-elfs.sh') }}
+      - name: Fetch the mask ROM ELFs
+        run: tools/fetch-rom-elfs.sh roms
+      - name: Boot hello_world on ${{ matrix.chip }}
+        env:
+          # Keep the script's mktemp logs under the directory the upload step collects from.
+          TMPDIR: ${{ runner.temp }}
+        run: tools/smoke-boot.sh "${{ matrix.chip }}" "$PWD/emu" "$PWD/roms"
+      - name: Upload the boot log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-log-${{ matrix.chip }}
+          path: ${{ runner.temp }}/esp32sim-smoke-*.log
+          if-no-files-found: ignore
