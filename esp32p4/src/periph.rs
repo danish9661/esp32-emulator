@@ -75,6 +75,17 @@ pub mod src {
     /// from ETS_LP_RTC_INTR_SOURCE = 0 at :18; ETS_GMII_PHY 89, ETS_LPI 90,
     /// ETS_PMT 91 precede it, ETS_USB_OTG 93 follows).
     pub const ETH_MAC: usize = 92;
+    /// ETS_JPEG_INTR_SOURCE (94), ETS_PPA_INTR_SOURCE (95), ETS_ISP_INTR_SOURCE (99),
+    /// ETS_DMA2D_IN_CH0/1 (103/104), ETS_DMA2D_OUT_CH0/1/2 (105/106/107)
+    /// (soc/esp32p4/include/soc/interrupts.h, counted from ETS_LP_RTC_INTR_SOURCE = 0).
+    pub const JPEG: usize = 94;
+    pub const PPA: usize = 95;
+    pub const ISP: usize = 99;
+    pub const DMA2D_IN_CH0: usize = 103;
+    pub const DMA2D_IN_CH1: usize = 104;
+    pub const DMA2D_OUT_CH0: usize = 105;
+    pub const DMA2D_OUT_CH1: usize = 106;
+    pub const DMA2D_OUT_CH2: usize = 107;
     pub const COUNT: usize = 128;
     /// The name IDF gives a source, for diagnostics.
     pub fn name(s: usize) -> &'static str {
@@ -1410,6 +1421,14 @@ pub struct Peripherals {
     /// EMAC_MAC/EMAC_PTP/EMAC_DMA, esp32p4.peripherals.ld:121-123): see eth.rs.
     pub emac: crate::eth::P4Emac,
     pub assist_debug: AssistDebug,
+    /// PPA pixel-processing accelerator (0x50087000) + 2D-DMA (0x50088000): the shared
+    /// models (same IP as S31, `esp_periph::ppa`/`dma2d`); serviced by the bus's
+    /// `run_dma2d` on PPA/DMA2D writes and in the tick round (see bus.rs).
+    pub ppa: esp_periph::ppa::Ppa,
+    pub dma2d: esp_periph::dma2d::Dma2d,
+    /// JPEG codec (0x50086000): register + DONE-interrupt model; the codec data
+    /// plane is not modelled (see `esp_periph::jpeg`).
+    pub jpeg: esp_periph::jpeg::Jpeg,
     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
     /// lp_system_reg.h:1251; hw_ver3/soc/wdev_reg.h:16, trng_reg.h:52). Both read this one generator.
@@ -1453,6 +1472,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
     0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
     0x3ff10 "CACHE" (cache) => [];
     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
+    0x50087 "PPA" (ppa) => [src::PPA];
+    0x50088 "DMA2D" (dma2d) => [src::DMA2D_IN_CH0, src::DMA2D_IN_CH1, src::DMA2D_OUT_CH0, src::DMA2D_OUT_CH1, src::DMA2D_OUT_CH2];
+    0x50086 "JPEG" (jpeg) => [src::JPEG];
     0x50085 "AHB_DMA" (ahb_dma) => [src::AHB_DMA_OUT_CH0, src::AHB_DMA_OUT_CH0 + 1, src::AHB_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
                                     src::AHB_DMA_IN_CH0, src::AHB_DMA_IN_CH0 + 1, src::AHB_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
     0x5008a "AXI_DMA" (axi_dma) => [src::AXI_DMA_OUT_CH0, src::AXI_DMA_OUT_CH0 + 1, src::AXI_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
@@ -1567,6 +1589,7 @@ impl Peripherals {
             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), flash_enc: FlashEncrypt::new(XTS_LAYOUT_SPI_MEM), psram1: psram_controller(),
             sha: Sha::new(), aes: Aes::new(), keymgr: KeyManager::with_layout(wafer.0 >= 3), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
             lp: LpAon::new(), pmu: Pmu::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+            ppa: esp_periph::ppa::Ppa::new(), dma2d: esp_periph::dma2d::Dma2d::new(), jpeg: esp_periph::jpeg::Jpeg::new(),
             spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), adc: SarAdcP4::new(CPU_HZ), tsens: TsensP4::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s2: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), twai: [esp_periph::Twai::new(false), esp_periph::Twai::new(false), esp_periph::Twai::new(false)], mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)], rmt: RmtP4::new(), etm: Etm::new(EtmLayout::P4), emac: crate::eth::P4Emac::new(),
             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
         }

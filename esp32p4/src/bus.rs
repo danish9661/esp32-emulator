@@ -607,6 +607,9 @@ impl SocBus {
         // An AHB-GDMA write (block 0x50085, 0x50085000) can be the last step before queued DIGI
         // words can move: drain into the trigger-8 channel in the same write, as on the C6.
         if a >> 12 == 0x50085 && self.periph.adc.digi_fifo_len() != 0 && self.periph.ahb_dma.gdma.adc_in_armed() { self.adc_dma_step(); }
+        // PPA (0x50087) / DMA2D (0x50088) writes can complete the last channel a started
+        // operation was waiting for (the S31 run_dma2d pattern).
+        if (a >> 12 == 0x50087 || a >> 12 == 0x50088) && self.run_dma2d() { self.irq_dirty = true; }
         // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch enables a UART's interrupt just before
         // it stores which UART its handler serves; an immediate interrupt runs the handler for the previous one.
         // Only newly enabled sources wait (`EnaLatency::on_write`); a mask takes effect at once.
@@ -1067,6 +1070,21 @@ impl SocBus {
         if self.periph.i2s2.poll_active() { self.i2s_tx(2, cycles as u64); self.i2s_rx(2, cycles as u64); }
         if self.periph.usb_otg.pending() { self.run_usb(); }
         if self.periph.sdmmc.timed { self.sd_time(); }
+        // PPA/DMA2D service round (M2M + channel-fed blends); gated on pending work.
+        if (!self.periph.ppa.pending().is_empty() || self.periph.dma2d.out.iter().any(|c| c.running) || self.periph.dma2d.inp.iter().any(|c| c.running)) && self.run_dma2d() {
+            self.irq_dirty = true;
+        }
+    }
+
+    /// Run the 2D-DMA transfers (M2M, PPA) whose channels are all started, over the
+    /// L2MEM/PSRAM view (the `DmaView` the AXI DMA uses). True when anything moved.
+    fn run_dma2d(&mut self) -> bool {
+        let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+        let before_ppa = self.periph.ppa.irq();
+        // Refusals (CSC/YUV on this core) complete the channel as errors inside
+        // `service`; the guest sees them through the channel interrupt state.
+        let _refused = self.periph.dma2d.service(&mut self.periph.ppa, &mut mem);
+        self.periph.ppa.irq() != before_ppa
     }
 
     /// A timed SD bus raises what has come due.
