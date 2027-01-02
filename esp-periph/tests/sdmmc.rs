@@ -31,6 +31,24 @@ fn to_tran(c: &mut SdCard) {
 // ------------------------------------------------------------------ card
 
 #[test]
+fn eject_takes_the_card_off_the_bus_and_reattach_works() {
+    let mut h = Sdmmc::new(SdmmcLayout::Esp32p4);
+    let idx = h.attach(Box::new(card()));
+    h.route[0] = Some(idx);
+    assert_eq!(h.devices.len(), 1);
+    assert_eq!(h.devices.len(), 1, "card present before eject");
+    assert_eq!(h.route[0], Some(idx), "slot 0 routed to the card");
+    h.eject();
+    assert!(h.devices.is_empty(), "device removed");
+    assert_eq!(h.route, [None, None], "routes cleared: slot reads empty");
+    // Re-insert at runtime: a fresh card comes up through the same attach path.
+    let idx = h.attach(Box::new(card()));
+    h.route[0] = Some(idx);
+    assert_eq!(h.devices.len(), 1, "re-inserted card present");
+    assert_eq!(h.route[0], Some(idx), "slot 0 routed again");
+}
+
+#[test]
 fn crc7_matches_the_specification_examples() {
     // SD spec §4.5: CMD0 with argument 0 ends 0x95, CMD8 with 0x1AA ends 0x87.
     assert_eq!(crc7(&[0x40, 0, 0, 0, 0]) << 1 | 1, 0x95);

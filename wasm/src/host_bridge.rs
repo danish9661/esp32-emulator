@@ -154,6 +154,9 @@ pub const SPI_SLAVE_NRF24: u32 = 2;
 pub const SPI_SLAVE_CC1101: u32 = 3;
 pub const SPI_SLAVE_MCP3008: u32 = 4;
 pub const SPI_SLAVE_SD: u32 = 5;
+/// Serial NAND flash (`esp_periph::spi_nand`); cfg[0] selects the chip index
+/// (0=gd5f1gm7, 1=w25n01gv, 2=w35n04jw, 3=zb35q01c; absent = gd5f1gm7).
+pub const SPI_SLAVE_NAND: u32 = 6;
 
 #[derive(Default)]
 struct SdState {
@@ -209,6 +212,7 @@ struct SpiSlave {
     vref: f32,
     mcp_code: u16,
     sd: Option<Box<SdState>>,
+    nand: Option<Box<esp_periph::spi_nand::SpiNand<esp_periph::spi_nand::MemNandStore>>>,
 }
 
 impl SpiSlave {
@@ -231,6 +235,7 @@ impl SpiSlave {
             vref: 5.0,
             mcp_code: 0,
             sd: None,
+            nand: None,
         };
         match kind {
             SPI_SLAVE_MFRC522 => {
@@ -279,6 +284,14 @@ impl SpiSlave {
                     s.vref = f(0);
                     for (i, v) in s.ain_volts.iter_mut().enumerate() { *v = f(i + 1); }
                 }
+            }
+            SPI_SLAVE_NAND => {
+                let idx = cfg.first().copied().unwrap_or(0) as usize;
+                let chip = esp_periph::spi_nand::CHIPS.get(idx).unwrap_or(&esp_periph::spi_nand::CHIPS[0]);
+                s.nand = Some(Box::new(esp_periph::spi_nand::SpiNand::new(
+                    esp_periph::spi_nand::MemNandStore::new(chip.record_len()),
+                    chip,
+                )));
             }
             SPI_SLAVE_SD => {
                 // Seed from cfg when the host supplied a card image (the FE
@@ -698,6 +711,12 @@ impl SpiSlave {
     fn exchange(&mut self, tx: &[u8], rx_len: usize, cs_asserted: bool) -> Vec<u8> {
         if !cs_asserted { self.cs_released(); }
         self.cs_was_asserted = cs_asserted;
+        // NAND is frame-oriented (opcode + address + data phase): buffer the
+        // whole transfer, run it through the shared model, return its bytes.
+        if self.nand.is_some() {
+            let dev = self.nand.as_deref_mut().unwrap();
+            return dev.exchange(tx, rx_len);
+        }
         let total = tx.len().max(rx_len);
         let mut rx = vec![0xFFu8; rx_len];
         let mut rx_iter = rx.iter_mut();
@@ -1162,6 +1181,34 @@ fn esp32s3_bus(e: &mut Emu) -> Option<&mut esp32s3::bus::SocBus> {
     }
 }
 
+/// Take the SD card out of the SDMMC socket at runtime (hot eject, the wasm
+/// `sd_eject()`): an in-flight transfer ends in a data error and the slot reads
+/// empty; `esp32sim_bridge_spi_slave_set` kind 5 / SDMMC attach can reinsert.
+/// Returns 0 when a card was present and is now out, 1 when the slot was
+/// already empty, the machine is not a bridge emulator, or the chip has no
+/// SDMMC host.
+///
+/// # Safety
+/// `e` must point to a live emulator to which the caller has exclusive access.
+#[no_mangle]
+pub unsafe extern "C" fn esp32sim_bridge_sd_detach(e: *mut Emu) -> u32 {
+    use super::machine::MachineKind;
+    // SAFETY: exclusive access is the ABI contract.
+    let emu = unsafe { &mut *e };
+    let had = match &mut emu.m {
+        MachineKind::Esp32(m) => esp_soc::SocBus::detach_sd_card(&mut m.bus),
+        MachineKind::S3(m) => esp_soc::SocBus::detach_sd_card(&mut m.bus),
+        MachineKind::P4Rev3(m) => esp_soc::SocBus::detach_sd_card(&mut m.bus),
+        MachineKind::P4(m) => esp_soc::SocBus::detach_sd_card(&mut m.bus),
+        MachineKind::P4C6(m) => esp_soc::SocBus::detach_sd_card(&mut m.p4.bus),
+        MachineKind::P4Rev3C6(m) => esp_soc::SocBus::detach_sd_card(&mut m.p4.bus),
+        MachineKind::S31(m) => esp_soc::SocBus::detach_sd_card(&mut m.bus),
+        _ => false,
+    };
+    if had { *emu.m.bus().irq_dirty() = true; }
+    if had { 0 } else { 1 }
+}
+
 fn state<'a>(e: *mut Emu) -> Option<std::sync::MutexGuard<'a, BridgeState>> {
     // SAFETY: the ABI caller guarantees a live, exclusively borrowed emulator.
     let emu = unsafe { &*e };
@@ -1470,7 +1517,7 @@ pub unsafe extern "C" fn esp32sim_bridge_spi_dc_set(e: *mut Emu, host: u32, cs_g
 /// `ptr` must be readable for `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn esp32sim_bridge_spi_slave_set(e: *mut Emu, host: u32, cs_gpio: u32, kind: u32, ptr: *const u8, len: usize) -> u32 {
-    if !(host == 2 || host == 3) || cs_gpio >= 64 || kind > 5 { return 1; }
+    if !(host == 2 || host == 3) || cs_gpio >= 64 || kind > 6 { return 1; }
     let Some(mut s) = state(e) else { return 1 };
     let key = (host as u8, cs_gpio as u8);
     if kind == 0 {

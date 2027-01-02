@@ -209,6 +209,11 @@ impl esp_soc::SocBus for SocBus {
         self.periph.sdmmc.attach(Box::new(card));
         Ok(what)
     }
+    fn detach_sd_card(&mut self) -> bool {
+        let had = !self.periph.sdmmc.devices.is_empty();
+        self.periph.sdmmc.eject();
+        had
+    }
     fn set_phy_link(&mut self, up: bool) -> Result<(), String> {
         self.periph.emac.set_phy_link(up);
         Ok(())
@@ -424,6 +429,7 @@ impl esp_soc::SocBus for SocBus {
     fn board_ref(&self) -> &dyn BoardModel {
         &*self.board
     }
+    fn replace_board(&mut self, board: Box<dyn BoardModel>) -> Option<Box<dyn BoardModel>> { Some(std::mem::replace(&mut self.board, board)) }
     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { self.periph.i2s[0].inner.pcm_bank_ref() }
     /// Classic ticks peripherals inline (no deferred ticks), so the bank syncs to the bus clock directly.
     fn attach_pcm_sources(&mut self) -> Option<&mut esp_periph::i2s::PcmSources> {

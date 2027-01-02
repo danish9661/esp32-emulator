@@ -1262,6 +1262,11 @@ impl esp_soc::SocBus for SocBus {
         self.inner.sdmmc.attach(0, Box::new(card));
         Ok(what)
     }
+    fn detach_sd_card(&mut self) -> bool {
+        let had = !self.inner.sdmmc.host.devices.is_empty();
+        self.inner.sdmmc.host.eject();
+        had
+    }
 
     fn refresh_irq(&mut self) -> bool {
         self.refresh_clic_inputs();
@@ -1532,6 +1537,7 @@ impl esp_soc::SocBus for SocBus {
     fn board_ref(&self) -> &dyn BoardModel {
         &*self.board
     }
+    fn replace_board(&mut self, board: Box<dyn BoardModel>) -> Option<Box<dyn BoardModel>> { Some(std::mem::replace(&mut self.board, board)) }
 
     fn audio(&self) -> (&[i16], u32) { let a = self.audio_i2s(); (&a.pcm, a.sample_rate) }
     fn audio_frames(&self) -> u64 { self.audio_i2s().frames_out }

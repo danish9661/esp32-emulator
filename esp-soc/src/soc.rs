@@ -332,6 +332,10 @@ pub trait SocBus: Bus {
     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)>;
     fn board(&mut self) -> &mut dyn BoardModel;
     fn board_ref(&self) -> &dyn BoardModel;
+    /// Replace the installed board box (returns the old one). Decorators such as the
+    /// CLI's `--nand` CS board wrap the chip board after setup without touching each
+    /// chip's setup path. Default: refuse (keeps the current board).
+    fn replace_board(&mut self, _board: Box<dyn BoardModel>) -> Option<Box<dyn BoardModel>> { None }
     /// Host PCM source for an I2S controller, or None when the controller is absent.
     fn i2s_input(&mut self, _port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { None }
     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
@@ -367,6 +371,9 @@ pub trait SocBus: Bus {
     /// Put an SD card holding `image` in the board's SD socket, in place of the one there; says
     /// where it went.
     fn attach_sd_card(&mut self, _image: Box<dyn esp_periph::sdmmc::SdStore>, _config: esp_periph::sdmmc::SdCardConfig) -> Result<String, String> { Err("this chip has no SD card host".into()) }
+    /// Take the SD card out of the board's socket while the run continues (runtime eject):
+    /// an in-flight transfer ends in a data error, the slot reads empty. Default: no SD host.
+    fn detach_sd_card(&mut self) -> bool { false }
     /// Plug a USB host into the chip's USB-OTG device port, in place of one there; host software
     /// (`crate::usb_host`) drives it through `usb_link`. Unpowered until it asks for VBUS.
     fn attach_usb_host(&mut self, _timing: esp_periph::usb_otg::UsbTiming) -> Result<(), String> { Err("this chip has no USB-OTG device port".into()) }

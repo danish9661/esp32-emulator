@@ -366,6 +366,7 @@ impl esp_soc::SocBus for SocBus {
     }
     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
+    fn replace_board(&mut self, board: Box<dyn BoardModel>) -> Option<Box<dyn BoardModel>> { Some(std::mem::replace(&mut self.board, board)) }
     fn audio(&self) -> (&[i16], u32) { let i = self.audio_i2s(); (&i.pcm, i.sample_rate) }
     fn audio_frames(&self) -> u64 { self.audio_i2s().frames_out }
     fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; self.periph.i2s1.keep_pcm = true; self.periph.i2s2.keep_pcm = true; }
@@ -382,6 +383,13 @@ impl esp_soc::SocBus for SocBus {
         self.periph.sdmmc.timed = timed;
         self.periph.attach_sd(periph::SdPins::SOCKET, Box::new(card));
         Ok(format!("{what}{}", if timed { ", bus timed" } else { "" }))
+    }
+    fn detach_sd_card(&mut self) -> bool {
+        let had = !self.periph.sdmmc.devices.is_empty();
+        self.periph.sdmmc.eject();
+        // Keep the routed-pins list in step so a later attach replaces in place.
+        self.periph.sd_pins.retain(|p| *p != periph::SdPins::SOCKET);
+        had
     }
     fn report(&self) -> String {
         let s = &self.periph.sdmmc.stats;

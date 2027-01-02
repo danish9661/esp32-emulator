@@ -34,6 +34,7 @@ pub mod i2s;
 pub mod rmt;
 pub mod rmt_compact;
 pub mod gpspi;
+pub mod spi_nand;
 pub mod rng;
 pub mod etm;
 pub mod intmtx;

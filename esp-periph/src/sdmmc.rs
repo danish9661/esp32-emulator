@@ -331,6 +331,20 @@ impl Sdmmc {
 
     /// Attach a device; returns its index for `route`.
     pub fn attach(&mut self, dev: Box<dyn SdDevice>) -> usize { self.devices.push(dev); self.devices.len() - 1 }
+
+    /// Take every card off the bus (runtime eject): an in-flight transfer is
+    /// aborted (its data phase ends in a data error for the firmware), routes
+    /// and deferred interrupts are dropped, and CDETECT reads empty slots.
+    /// Register state is kept, as physically pulling a card would.
+    pub fn eject(&mut self) {
+        self.devices.clear();
+        self.route = [None; SLOTS];
+        self.xfer = None;
+        self.pending = Pending::None;
+        self.bci_slot = None;
+        self.deferred.clear();
+        self.data_due = 0;
+    }
     /// `--debug sdmmc` is on.
     pub fn logging(&self) -> bool { self.log }
 
