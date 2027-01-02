@@ -18,6 +18,34 @@ function withBytes(bytes, f) { const p = put(bytes); try { return f(p, bytes.len
 const blockJit = createJitHost(() => wasm);
 let experiments = [], setupError = null, smoothDisplay = false, imuMotion = 0;
 let frameAck = false, framesInFlight = 0, pendingFrame = null;
+// Aggregated JIT/block counters (docs/wasm.md `esp32sim_jit_stats` order, summed over
+// all cores): field names in ABI order. Read on demand by the `stats` op below; a
+// module without the export (or no emulator) reads null, never a guessed zero row.
+const JIT_STATS_FIELDS = ['jit_enabled', 'blocks_built', 'block_flushes', 'blocks_compiled',
+  'resident_blocks', 'translated_instructions', 'jit_retired_instructions',
+  'interpreted_instructions', 'fallbacks', 'cache_hits', 'code_bytes', 'fused_loop_fires',
+  'insn_count'];
+function readJitStats() {
+  if (!emu || !wasm || typeof wasm.esp32sim_jit_stats !== 'function') return null;
+  const p = wasm.esp32sim_alloc(JIT_STATS_FIELDS.length * 8);
+  if (!p) return null;
+  try {
+    const n = wasm.esp32sim_jit_stats(emu, p, JIT_STATS_FIELDS.length);
+    const dv = new DataView(mem().buffer, p, 8 * n);
+    const fields = {};
+    for (let i = 0; i < n; i++) fields[JIT_STATS_FIELDS[i]] = Number(dv.getBigUint64(i * 8, true));
+    return fields;
+  } finally { wasm.esp32sim_free(p, JIT_STATS_FIELDS.length * 8); }
+}
+// Read a board's `report()` text (sensor/board-specific JSON-ish status); null when the
+// module lacks the export or there is no emulator.
+function readBoardReport() {
+  if (!emu || !wasm.esp32sim_board_report) return null;
+  const cap = 16384, p = wasm.esp32sim_alloc(cap);
+  if (!p) return null;
+  try { const n = wasm.esp32sim_board_report(emu, p, cap); return dec.decode(mem().subarray(p, p + n)); }
+  finally { wasm.esp32sim_free(p, cap); }
+}
 // The virtual BLE controller (`ble-virtual`): its [ble] lines go to the page as { ble }. `bleLink` is
 // the peer's link as those lines told it (`connected …` up, `disconnected` down).
 let bleVirtual = false, bleLink = false;
@@ -142,7 +170,10 @@ function loop() {
     const insns = wasm.esp32sim_insns(emu);
     // Emulated seconds per wall second over the window. Unlike `behind`, a resync does not reset it.
     const speed = Math.max(0, cur - lastStat.cycles) / CPU_HZ / ((wall - lastStat.wall) / 1000);
-    postMessage({ pace: { behind: Math.max(0, -aheadMs / 1000), resyncs, speed, mips: Math.max(0, (insns - lastStat.insns)) / (wall - lastStat.wall) / 1000 } });
+    // Emulated time derived from the same cycle counter the pace uses (no separate ABI):
+    // emuUs is the integer-microsecond form the page's emulated_us() wrapper returns.
+    const emuSec = cur / CPU_HZ;
+    postMessage({ pace: { behind: Math.max(0, -aheadMs / 1000), resyncs, speed, mips: Math.max(0, (insns - lastStat.insns)) / (wall - lastStat.wall) / 1000, emuSec, emuUs: Math.round(emuSec * 1e6), cycles: cur, insns } });
     lastStat = { wall, insns, cycles: cur };
   }
   // Only yield immediately when this turn left catch-up work unfinished. Once we reach
@@ -225,7 +256,7 @@ onmessage = async (ev) => {
       imuMotion = m.imuMotion | 0;
       bleVirtual = bleLink = false;
       if (emu !== 0 && wasm.esp32sim_cpu_hz) CPU_HZ = wasm.esp32sim_cpu_hz(emu);
-      postMessage({ created: emu !== 0 });
+      postMessage({ created: emu !== 0, ptr: emu });
     }
     else if (m.op === 'load') { const rc = withBytes(new Uint8Array(m.data), (p, n) => m.at !== undefined ? wasm.esp32sim_load_at(emu, m.at >>> 0, p, n) : wasm.esp32sim_load(emu, m.kind, p, n)); postMessage({ loaded: m.at !== undefined ? 'at' + m.at : m.kind, ok: rc === 0 }); }
     else if (m.op === 'stub') { if (withBytes(enc.encode(m.spec), (p, n) => wasm.esp32sim_stub_spec(emu, p, n)) !== 0) setupError ||= 'invalid stub: ' + m.spec; }
@@ -294,6 +325,81 @@ onmessage = async (ev) => {
       if (!emu || !wasm.esp32sim_set_console || mode === undefined) postMessage({ log: '[worker] console: no emulator or bad mode' });
       else ok = wasm.esp32sim_set_console(emu, mode) === 0;
       postMessage({ consoleDone: m.id, ok });
+    }
+    // ---- standalone workbench debug/control ops (all optional-export guarded) ----
+    // One-shot scalar snapshot: cycles/insns/cpu_hz and the derived emulated time.
+    else if (m.op === 'query') {
+      let q = null;
+      if (emu) {
+        const hz = wasm.esp32sim_cpu_hz ? wasm.esp32sim_cpu_hz(emu) : CPU_HZ;
+        const cycles = wasm.esp32sim_cycles(emu);
+        q = { cycles, insns: wasm.esp32sim_insns(emu), cpuHz: hz, emuSec: cycles / hz, emuUs: Math.round(cycles / hz * 1e6), running };
+      }
+      postMessage({ query: true, id: m.id, q });
+    }
+    // Full GPIO pad state for pins 0..max-1 in one crossing (esp32sim_bridge_gpio_get:
+    // bit0 in, bit1 out latch, bit2 OE, bit3 pull-up, bit4 pull-down; -1 unsupported).
+    else if (m.op === 'gpio-grid') {
+      const max = Math.max(1, Math.min(256, m.max | 0 || 64));
+      let states = null, error = '';
+      if (!emu) error = 'no emulator';
+      else if (!wasm.esp32sim_bridge_gpio_get) error = 'module has no esp32sim_bridge_gpio_get export';
+      else { states = []; for (let pin = 0; pin < max; pin++) states.push(wasm.esp32sim_bridge_gpio_get(emu, pin)); }
+      postMessage({ gpioGrid: true, id: m.id, states, error });
+    }
+    else if (m.op === 'gpio-get') {
+      let state = null, rc = 1;
+      if (emu && wasm.esp32sim_bridge_gpio_get) { state = wasm.esp32sim_bridge_gpio_get(emu, m.pin | 0); rc = state < 0 ? 1 : 0; }
+      postMessage({ gpioGet: true, id: m.id, pin: m.pin | 0, state, rc });
+    }
+    // Host-driven pad level (direct, non-inverted) and release of that drive. The same
+    // bus input the page's JSON {t:'gpio'} message reaches; the export returns 0/1.
+    else if (m.op === 'gpio-set') {
+      let rc = 1;
+      if (emu && wasm.esp32sim_bridge_gpio_set) rc = wasm.esp32sim_bridge_gpio_set(emu, m.pin | 0, m.level ? 1 : 0);
+      postMessage({ gpioDone: true, id: m.id, op: 'set', pin: m.pin | 0, level: m.level ? 1 : 0, rc, ok: rc === 0 });
+    }
+    else if (m.op === 'gpio-release') {
+      let rc = 1;
+      if (emu && wasm.esp32sim_bridge_gpio_release) rc = wasm.esp32sim_bridge_gpio_release(emu, m.pin | 0);
+      postMessage({ gpioDone: true, id: m.id, op: 'release', pin: m.pin | 0, rc, ok: rc === 0 });
+    }
+    // Read a range of the module's OWN WebAssembly linear memory (the `memory` export).
+    // This is host-side wasm memory, not the guest's address space: no guest-physical
+    // read export exists, so a guest-address hex viewer is blocked on the engine.
+    else if (m.op === 'mem-read') {
+      let bytes = null, error = '';
+      const addr = m.addr >>> 0, len = Math.max(1, Math.min(m.len | 0 || 256, 65536));
+      if (!wasm) error = 'wasm module not initialised';
+      else if (addr + len > wasm.memory.buffer.byteLength) error = `0x${addr.toString(16)}+${len} is past linear memory (${wasm.memory.buffer.byteLength} bytes)`;
+      else bytes = wasm.memory.buffer.slice(addr, addr + len);
+      postMessage({ memDump: true, id: m.id, addr, len: bytes ? bytes.byteLength : 0, bytes, error }, bytes ? [bytes] : []);
+    }
+    else if (m.op === 'board-report') {
+      postMessage({ boardReport: true, id: m.id, text: readBoardReport() });
+    }
+    // JIT/block counters on demand; null stats when the export is absent.
+    else if (m.op === 'stats') {
+      postMessage({ jitStats: true, id: m.id, stats: readJitStats() });
+    }
+    // Link/relay controls that DO have engine exports. `nat-relay` is the host side of
+    // the station's NAT queue switch (flags bit0 on, bit1 host DNS, bit2 host SNTP);
+    // packet take/event pumping is not wired through this worker. `eth-relay`/`eth-link`
+    // drive the wired EMAC path; there is no Wi-Fi host-link export.
+    else if (m.op === 'nat-relay') {
+      let rc = 1;
+      if (emu && wasm.esp32sim_nat_relay) rc = wasm.esp32sim_nat_relay(emu, m.flags | 0);
+      postMessage({ relayDone: true, id: m.id, which: 'nat', rc, ok: rc === 0 });
+    }
+    else if (m.op === 'eth-relay') {
+      let rc = 1;
+      if (emu && wasm.esp32sim_ethernet_relay) rc = wasm.esp32sim_ethernet_relay(emu, m.on ? 1 : 0);
+      postMessage({ relayDone: true, id: m.id, which: 'eth', rc, ok: rc === 0 });
+    }
+    else if (m.op === 'eth-link') {
+      let rc = 1;
+      if (emu && wasm.esp32sim_ethernet_phy_link) rc = wasm.esp32sim_ethernet_phy_link(emu, m.up ? 1 : 0);
+      postMessage({ relayDone: true, id: m.id, which: 'eth-link', rc, ok: rc === 0 });
     }
     else if (m.op === 'start') {
       // Optional timing-model exports (`?timing=hw`), applied after the loads and before the first instruction.
@@ -376,6 +482,7 @@ onmessage = async (ev) => {
         else if (rc === 2) postMessage({ log: '[worker] can: bad frame (length, identifier range, or FD on a classic controller)' });
       }
       postMessage({ canDone: m.id, ok: rc === 0, rc });
+    }
     // The page as the USB host on the guest's USB-OTG port (docs/wasm.md, "USB"): one host
     // request at a time through esp32sim_usb_* — attach the cable, VBUS/reset/suspend ops,
     // control and bulk transfers, then take the completion once the guest has run. Answered

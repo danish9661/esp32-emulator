@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>esp32sim · standalone workbench</title>
+<meta name="description" content="Standalone browser workbench for esp32sim: real ESP32 firmware in WebAssembly with performance, GPIO, cores, registers and memory inspection.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23171d28'/%3E%3Crect x='4' y='4' width='8' height='8' rx='1.5' fill='%234aa8ff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./dashboard.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">esp32sim <span class="sub">standalone workbench · web/</span></div>
+  <div class="boot-controls">
+    <select id="fw-select" title="Firmware manifest from wasm/fw/">
+      <optgroup label="ESP32-S3">
+        <option value="hello" selected>hello_world (S3)</option>
+        <option value="panel">Waveshare LCD-4B energy panel</option>
+        <option value="pocket-tank">Pocket Tank (AMOLED)</option>
+        <option value="atech">Atech 1.4&quot; demo</option>
+        <option value="tdisplay-schematik">TTGO T-Display schematik</option>
+      </optgroup>
+      <optgroup label="ESP32-C3">
+        <option value="c3-hello">hello_world (C3)</option>
+        <option value="mpy-c3-ble">MicroPython C3 BLE</option>
+      </optgroup>
+      <optgroup label="ESP32-C6">
+        <option value="c6-hello">hello_world (C6)</option>
+        <option value="c6-wifi">Wi-Fi station (C6)</option>
+        <option value="c6-contiki">Contiki-NG (C6)</option>
+        <option value="c6-energy-scan">802.15.4 energy scan</option>
+        <option value="c6-xiao">XIAO C6 demo</option>
+      </optgroup>
+      <optgroup label="ESP32-P4 / S31">
+        <option value="p4-hello">P4 hello (SMP)</option>
+        <option value="p4-c6-hosted">P4 + C6 ESP-Hosted (one tab, lock-step)</option>
+        <option value="p4-lcd35-synth">P4 LCD3.5 synth</option>
+        <option value="s31-mosaico">ESP-Mosaico demo (S31)</option>
+      </optgroup>
+    </select>
+    <button class="primary" id="btn-boot">▶ Boot</button>
+    <button id="btn-stop" disabled>■ Stop</button>
+    <button id="btn-reset" disabled>↻ Reboot</button>
+    <span class="pill idle" id="status">idle</span>
+  </div>
+  <div class="top-right">
+    <label class="chk" title="Block-JIT for guest code (reload/reboot to apply)"><input type="checkbox" id="chk-jit" checked> JIT</label>
+    <label class="chk">console
+      <select id="console-mode" title="esp32sim_set_console source filter">
+        <option value="">engine default</option>
+        <option value="both">both</option>
+        <option value="uart0">uart0</option>
+        <option value="usb">usb</option>
+      </select>
+    </label>
+    <a class="link" href="./mosaico.html">Mosaico kiosk ↗</a>
+  </div>
+</header>
+
+<details class="custom-strip" id="custom-strip">
+  <summary>Custom firmware files (ROM / bootloader / partition table / app)</summary>
+  <div class="custom-grid">
+    <label>board
+      <input type="text" id="cf-board" list="board-list" value="none" style="width:170px">
+      <datalist id="board-list"></datalist>
+    </label>
+    <label>flash MB <input type="number" id="cf-flash" value="8" min="1" max="32" style="width:70px"></label>
+    <label>PSRAM MB <input type="number" id="cf-psram" value="2" min="0" max="32" style="width:70px"></label>
+    <label>WiFi spec <input type="text" id="cf-wifi" placeholder="ssid=esp32sim,psk=…" style="width:200px"></label>
+    <label>ROM ELF <input type="file" id="cf-rom"></label>
+    <label>bootloader <input type="file" id="cf-bootloader"></label>
+    <label>ptable <input type="file" id="cf-ptable"></label>
+    <label>app.bin <input type="file" id="cf-app"></label>
+    <button class="primary" id="cf-boot">Boot files</button>
+    <span id="cf-status" class="muted small"></span>
+  </div>
+</details>
+
+<main class="grid">
+
+  <section class="card">
+    <div class="card-h">
+      <strong>Display</strong>
+      <span class="muted small" id="display-res">no frame</span>
+      <span class="spacer"></span>
+      <span class="muted small" id="display-frames"></span>
+    </div>
+    <div class="stage" id="stage">
+      <canvas id="screen" width="320" height="240"></canvas>
+      <div id="screen-placeholder">Boot a firmware with a display, or use a headless demo such as hello_world.</div>
+    </div>
+    <div class="display-meta">
+      <span class="muted small">Click / drag on the panel sends touch coordinates to the guest.</span>
+    </div>
+  </section>
+
+  <section class="card console-card">
+    <div class="card-h">
+      <strong>Console</strong>
+      <span class="spacer"></span>
+      <label class="chk" title="Send the input verbatim as the web JSON protocol instead of a serial line"><input type="checkbox" id="chk-raw-json"> raw JSON</label>
+      <button class="mini" id="btn-clear-console">clear</button>
+      <button class="mini" id="btn-download-log">save</button>
+    </div>
+    <pre id="console" aria-live="off"></pre>
+    <form id="serial-form">
+      <input type="text" id="serial-input" autocomplete="off" spellcheck="false"
+             placeholder="serial line → guest (Enter); tick raw JSON for {&quot;t&quot;:&quot;gpio&quot;,…}">
+      <button type="submit">Send</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h3>Performance</h3>
+    <div class="big-stats">
+      <div class="big-stat"><div class="k">insn rate</div><div class="v"><span id="m-mips">–</span> <span class="u">M/s</span></div></div>
+      <div class="big-stat"><div class="k">speed ratio</div><div class="v"><span id="m-speed">–</span><span class="u"> ×real</span></div></div>
+      <div class="big-stat"><div class="k">emulated time</div><div class="v"><span id="m-time">0.00</span><span class="u"> s</span></div></div>
+    </div>
+    <div class="sparks">
+      <figure class="spark"><figcaption>instructions / s <span class="now" id="spark-mips-now"></span></figcaption><canvas id="spark-mips"></canvas></figure>
+      <figure class="spark"><figcaption>speed (emu s / wall s) <span class="now" id="spark-speed-now"></span></figcaption><canvas id="spark-speed"></canvas></figure>
+      <figure class="spark"><figcaption>emulated seconds <span class="now" id="spark-time-now"></span></figcaption><canvas id="spark-time"></canvas></figure>
+    </div>
+    <p class="blocked ok-note">Emulated time is derived from <code>esp32sim_cycles() / esp32sim_cpu_hz()</code> — the same cycle counter the worker paces with. No separate emulated-time export exists.</p>
+  </section>
+
+  <section class="card">
+    <h3>Cores</h3>
+    <div id="cores"><div class="muted small">Boot a firmware to identify the chip and core count.</div></div>
+    <p class="blocked" id="cores-block">
+      Per-core <b>PC</b> and <b>held-in-reset / reset state</b> are <b>blocked on the engine</b>: the wasm ABI exports only
+      <code>esp32sim_cycles</code> / <code>esp32sim_insns</code> (whole-machine counters). The native runtime logger inside
+      <code>esp-soc/src/machine/web.rs</code> reads <code>cores[i].pc()</code>, but no <code>esp32sim_core_state</code>
+      export exposes it to JS. A future export would return <code>{pc, held, reset_cause}</code> per core.
+    </p>
+  </section>
+
+  <section class="card wide">
+    <div class="card-h">
+      <h3 style="margin:0">GPIO pad grid</h3>
+      <span class="spacer"></span>
+      <div class="gpio-controls">
+        <label class="chk">pads
+          <select id="gpio-range">
+            <option value="auto" selected>auto (chip)</option>
+            <option value="22">0–21 (C3)</option>
+            <option value="31">0–30 (C6)</option>
+            <option value="40">0–39 (ESP32)</option>
+            <option value="49">0–48 (S3)</option>
+            <option value="62">0–61 (S31)</option>
+            <option value="64">0–63</option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" id="gpio-live" checked> live input</label>
+        <button class="mini" id="gpio-refresh">refresh state</button>
+        <button class="mini" id="gpio-release-all">release host drives</button>
+      </div>
+    </div>
+    <div class="gpio-legend">
+      <span><i style="background:#3ddc84;border-color:#3ddc84"></i>input high</span>
+      <span><i style="border-color:#4aa8ff"></i>output enable</span>
+      <span><i style="outline:1.5px solid #b58cff"></i>host-driven (click toggles, right-click releases)</span>
+      <span>↑ pull-up · ↓ pull-down · struck-through = pin unsupported by this chip/board</span>
+    </div>
+    <div class="gpio-grid" id="gpio-grid"></div>
+    <div class="small muted" id="gpio-info" style="margin-top:8px">State bits via <code>esp32sim_bridge_gpio_get</code>: bit0 in · bit1 latch · bit2 OE · bit3 PU · bit4 PD. Live levels from the 20 ms <code>stat.gpio_in</code> mask; click drives via <code>esp32sim_bridge_gpio_set</code>.</div>
+  </section>
+
+  <section class="card">
+    <h3>Registers / live counters <span class="muted small">(change flash)</span></h3>
+    <div class="regs" id="regs"></div>
+    <p class="blocked">The CPU register file (Xtensa windows / RISC-V x0–x31, PC) is <b>not exported</b> by the wasm module. The rows above are the complete set of machine registers/counters the current ABI exposes; each changed value flashes.</p>
+  </section>
+
+  <section class="card">
+    <h3>Memory viewer · WASM linear memory</h3>
+    <div class="mem-controls">
+      <label>addr <input type="text" id="mem-addr" value="0x0" size="11" spellcheck="false"></label>
+      <label>len
+        <select id="mem-len"><option>128</option><option selected>256</option><option>512</option></select>
+      </label>
+      <button class="mini" id="mem-refresh">Read</button>
+      <label class="chk"><input type="checkbox" id="mem-auto" checked> auto-refresh while running</label>
+    </div>
+    <div class="mem-view" id="mem-view"><span class="muted">Enter a linear-memory address and press Read. After boot, 0x0 is replaced by the emulator struct pointer.</span></div>
+    <div class="err" id="mem-err"></div>
+    <p class="blocked">This is the module's own <b>WebAssembly linear memory</b> (<code>memory</code> export), read with a new worker <code>mem-read</code> op. The <b>guest address space is blocked</b>: there is no <code>esp32sim_debug_read_mem</code> / MMU-translate export, so a guest 0x3FC…/0x420… address cannot be dereferenced from JS.</p>
+  </section>
+
+  <section class="card wide">
+    <h3>Host API surface · what this wasm build exports</h3>
+    <table class="api-table">
+      <thead><tr><th>Requested API</th><th>Status</th><th>Backing export / worker op / notes</th></tr></thead>
+      <tbody>
+        <tr><td><code>set_console(mode)</code></td><td><span class="tag ok">available</span></td><td><code>esp32sim_set_console</code> (both|uart0|usb) — header select, <code>EmuClient.setConsole()</code>; also accepted at create.</td></tr>
+        <tr><td><code>emulated_us()</code></td><td><span class="tag ok">available</span></td><td>Derived: <code>esp32sim_cycles / esp32sim_cpu_hz × 1e6</code>; worker <code>query</code> op and <code>pace.emuUs</code>.</td></tr>
+        <tr><td>GPIO pad read/drive</td><td><span class="tag ok">available</span></td><td><code>esp32sim_bridge_gpio_get/set/release</code> — grid + <code>gpio-grid/gpio-set/gpio-release</code> ops. Edge capture <code>…_gpio_take</code> needs <code>esp32sim_new_bridge</code>; not used by this worker (stat mask covers levels).</td></tr>
+        <tr><td>board report / JIT stats</td><td><span class="tag ok">available</span></td><td><code>esp32sim_board_report</code>, <code>esp32sim_jit_stats</code> — buttons below.</td></tr>
+        <tr><td>SD card eject (<code>sd_eject</code>)</td><td><span class="tag no">blocked</span></td><td>No eject/remove export. Attach exists: load kind <code>8</code> (<code>LoadKind::SdCard</code>) via <code>EmuClient.load(8, bytes)</code>; removal needs an engine export.</td></tr>
+        <tr><td><code>set_psram_size</code> / <code>psram_size</code></td><td><span class="tag partial">create-time only</span></td><td><code>esp32sim_new(board, flash_mb, psram_mb)</code> sets PSRAM before boot (create card / manifest <code>psram_mb</code>). No runtime setter or getter export; <code>board_report</code> is board text, not a size query.</td></tr>
+        <tr><td><code>nand_attach</code></td><td><span class="tag no">blocked</span></td><td>No NAND export. Storage path is the SPI flash image (<code>load</code> kinds 1–3/5, <code>load_at</code>) plus optional SD-card image kind 8.</td></tr>
+        <tr><td><code>net_relay_state</code></td><td><span class="tag partial">switch only</span></td><td><code>esp32sim_nat_relay(flags)</code> is a host NAT <i>switch</i> (<code>nat-relay</code> op / <code>EmuClient.natRelay</code>); there is no state-getter export and the record <code>nat_take/nat_event</code> pump is not wired in this worker. Wired side: <code>ethernet_relay</code> + <code>ethernet_phy_link</code> fully wrapped (<code>eth-relay/eth-link</code>).</td></tr>
+        <tr><td><code>wifi_set_host_link</code></td><td><span class="tag no">blocked</span></td><td>No Wi-Fi host-link export. The only link-state export is wired <code>esp32sim_ethernet_phy_link</code> (classic ESP32 / S31 EMAC). Wi-Fi link is modelled by <code>esp32sim_wifi</code> config + virtual AP.</td></tr>
+        <tr><td><code>cosim_links</code></td><td><span class="tag no">blocked in wasm</span></td><td><code>esp32sim::cosim::CoSim</code> (P4 + C6 SDIO lock-step) is in-process Rust, not a wasm export. <code>p4-c6-hosted.json</code> already runs both cores in <b>one</b> worker; there is no ABI to split them across workers.</td></tr>
+        <tr><td><code>join_pads</code></td><td><span class="tag no">blocked</span></td><td>No symbol/export by that name (checked wasm exports and <code>esp-soc</code>/<code>cli</code> sources). Board pad bonding is compile-time board model data.</td></tr>
+        <tr><td>cores PC / held-reset</td><td><span class="tag no">blocked</span></td><td>No core-state export (see Cores card).</td></tr>
+        <tr><td>CPU registers</td><td><span class="tag no">blocked</span></td><td>No register-read export (see Registers card).</td></tr>
+        <tr><td>guest memory viewer</td><td><span class="tag no">blocked</span></td><td>No guest memory read/translate export (see Memory card).</td></tr>
+      </tbody>
+    </table>
+    <details class="report">
+      <summary>board_report() text</summary>
+      <div style="margin:8px 0"><button class="mini" id="btn-board-report">read board report</button></div>
+      <pre id="board-report">(not read yet)</pre>
+    </details>
+    <details class="report">
+      <summary>JIT / block counters (esp32sim_jit_stats)</summary>
+      <div style="margin:8px 0"><button class="mini" id="btn-jit-stats">read jit stats</button></div>
+      <pre id="jit-out">(not read yet)</pre>
+    </details>
+  </section>
+
+</main>
+
+<footer>
+  Standalone static page · <code>python3 serve.py 8790</code> · worker <code>wasm/worker.js</code> ·
+  engine <code>wasm/esp32sim.wasm</code> · firmware manifests <code>wasm/fw/*.json</code>. Nothing is uploaded.
+</footer>
+
+<pre id="selftest" hidden></pre>
+<script type="module" src="./dashboard.js"></script>
+</body>
+</html>

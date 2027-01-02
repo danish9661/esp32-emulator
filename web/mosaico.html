@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP-Mosaico · esp32sim</title>
+<meta name="description" content="ESP-Mosaico (ESP32-S31, CO5300 480×480 QSPI display, CST9220 touch) demo running in WebAssembly.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23171d28'/%3E%3Ccircle cx='8' cy='8' r='5' fill='none' stroke='%234aa8ff' stroke-width='1.4'/%3E%3Ccircle cx='8' cy='8' r='1.8' fill='%233ddc84'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="./dashboard.css">
+</head>
+<body>
+
+<header class="kiosk-header">
+  <h1>ESP-Mosaico <span class="sub">· ESP32-S31 · CO5300 480×480 · CST9220 touch · BMI270 + BMM150</span></h1>
+  <span class="spacer" style="flex:1"></span>
+  <span class="pill booting" id="status">loading</span>
+  <button class="mini" id="btn-reboot">↻ reboot</button>
+  <a class="link small" href="./run.html?fw=s31-mosaico">full workbench ↗</a>
+</header>
+
+<main class="kiosk">
+  <section class="card" style="padding:10px">
+    <div class="stage" style="min-height:0">
+      <canvas id="screen" width="480" height="480" aria-label="Mosaico display"></canvas>
+      <div id="placeholder" style="position:absolute;color:var(--dim);font-size:13px;text-align:center;padding:24px">
+        ESP-Mosaico demo boots from its mask ROM in this tab.<br>First boot downloads ~25 MB of firmware + 10 MB engine.
+      </div>
+    </div>
+    <div class="display-meta">
+      <span class="muted small" id="display-res">480 × 480 expected</span>
+      <span class="spacer" style="flex:1"></span>
+      <span class="muted small" id="perf">– M/s · –× · – s</span>
+    </div>
+    <div class="small muted" style="margin-top:6px">Click / drag on the display is touch; the manifest enables the scripted IMU motion (needle + ball move on their own).</div>
+  </section>
+
+  <section class="card console-card" style="padding:10px">
+    <div class="card-h" style="margin-bottom:6px">
+      <strong style="font-size:12.5px">UART / USB console</strong>
+      <span class="spacer"></span>
+      <button class="mini" id="btn-clear">clear</button>
+    </div>
+    <pre id="console" style="height:300px"></pre>
+    <form id="serial-form" style="display:flex;gap:8px;margin-top:8px">
+      <input type="text" id="serial-input" autocomplete="off" spellcheck="false" placeholder="type a serial line, Enter to send" style="flex:1">
+      <button type="submit">Send</button>
+    </form>
+    <details class="report" style="margin-top:10px">
+      <summary>board report</summary>
+      <pre id="board-report" style="margin-top:8px">(read after boot)</pre>
+    </details>
+  </section>
+</main>
+
+<footer>
+  Firmware <code>public/s31-mosaico-demo.bin</code> (examples/mosaico-demo, MIT; ESP-Mosaico BSP Apache-2.0) ·
+  manifest <code>wasm/fw/s31-mosaico.json</code> · served by <code>serve.py</code>
+</footer>
+
+<script type="module" src="./mosaico.js"></script>
+</body>
+</html>
