@@ -70,7 +70,7 @@ fn volts_to_raw(volts: f32) -> u32 {
 /// `tick` adds paced steps (TIMER_TARGET cycles each, capped per call) — the
 /// IDF continuous-DMA mode (`adc_ll_digi_set_convert_mode`, adc_ll.h:248-283)
 /// sets SCAN and leaves CONTINUE_MODE_EN=0 on both units, so the paced gate
-/// is the per-unit trigger mode, not that bit; THRES
+/// accepts SCAN mode OR CONTINUE_MODE_EN (the register-level style); THRES
 /// monitor registers are storage only and attenuation is not modelled (above).
 /// Wave 2 keeps the ADC threshold ETM events unmounted for the same reason:
 /// adc_reg.h gives the THRES0/1 HIGH/LOW/CTRL registers but describes the
@@ -192,10 +192,14 @@ impl SarAdcS31 {
             self.acc -= interval;
             n += 1;
             for unit in 0..2 {
-                // Paced steps follow per-unit TRIGGER_MODE=SCAN(1): the HAL's
-                // continuous-DMA mode sets SCAN with CONTINUE_MODE_EN=0
-                // (adc_ll.h:248-283), so bit25 must not gate conversion.
-                if (self.ctrl(unit) >> 2) & 3 == 1 { self.step(unit); }
+                // Paced steps follow either documented DIGI programming style:
+                // (a) HAL continuous-DMA mode: TRIGGER_MODE=SCAN(1) with
+                // CONTINUE_MODE_EN left 0 (adc_ll.h:248-283); (b) the older
+                // register-level style: CONTINUE_MODE_EN(25) up with
+                // TRIGGER_MODE=0 (e.g. wasm bridge ADC test). Requiring SCAN
+                // alone (e69c3203) silently stalled style (b).
+                let c = self.ctrl(unit);
+                if (c >> 2) & 3 == 1 || c & (1 << 25) != 0 { self.step(unit); }
             }
         }
         if self.acc >= interval { self.acc = 0; self.digi_overflow = true; }
