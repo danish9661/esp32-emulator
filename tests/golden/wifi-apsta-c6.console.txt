@@ -78,7 +78,6 @@ I (101) wifi_init: WiFi RX IRAM OP enabled
 I (101) wifi_init: WiFi SLP IRAM OP enabled
 I (161) phy_init: phy_version 343,b513b46,Nov 14 2025,16:34:12
 W (161) phy_init: failed to load RF calibration data (0x1102), falling back to full calibration
-I (161) phy: error: chgp_cal no done!!!
 error: pll_cal exceeds 2ms!!!
 error: pll_cal exceeds 2ms!!!
 error: pll_cal exceeds 2ms!!!
@@ -91,10 +90,10 @@ I (191) wifi:11ax coex: WDEVAX_PTI0(0x55777555), WDEVAX_PTI1(0x00003377).
 I (191) wifi:mode : sta (dc:1e:d5:6e:8c:dc) + softAP (dc:1e:d5:6e:8c:dd)
 I (191) wifi:enable tsf
 W (191) wifi:11ax/11ac mode can not work under phy bw 40M, the sta 2G phymode changed to 11N
-I (201) wifi:Total power save buffer number: 16
-I (201) wifi:Init max length of beacon: 752/752
-I (201) wifi:Init max length of beacon: 752/752
-I (201) esp_netif_lwip: DHCP server started on interface WIFI_AP_DEF with IP: 192.168.4.1
+I (191) wifi:Total power save buffer number: 16
+I (191) wifi:Init max length of beacon: 752/752
+I (191) wifi:Init max length of beacon: 752/752
+I (191) esp_netif_lwip: DHCP server started on interface WIFI_AP_DEF with IP: 192.168.4.1
 apsta: STARTED ssid="esp32sim-ap" channel=6 auth=WPA2 bssid=dc:1e:d5:6e:8c:dd
 I (531) wifi:new:<6,1>, old:<6,1>, ap:<6,1>, sta:<6,0>, prof:6, snd_ch_cfg:0x0
 I (531) wifi:(connect)dot11_authmode:0x3, pairwise_cipher:0x3, group_cipher:0x3

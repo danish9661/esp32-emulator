@@ -78,11 +78,10 @@ I (100) wifi_init: WiFi RX IRAM OP enabled
 I (100) wifi_init: WiFi SLP IRAM OP enabled
 I (150) phy_init: phy_version 343,b513b46,Nov 14 2025,16:34:12
 W (150) phy_init: failed to load RF calibration data (0x1102), falling back to full calibration
-I (150) phy: error: chgp_cal no done!!!
 error: pll_cal exceeds 2ms!!!
 error: pll_cal exceeds 2ms!!!
 error: pll_cal exceeds 2ms!!!
-I (190) phy_init: Saving new calibration data due to checksum failure or outdated calibration data, mode(2)
+I (180) phy_init: Saving new calibration data due to checksum failure or outdated calibration data, mode(2)
 W (190) wifi:ACK_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
 W (190) wifi:CTS_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
 W (190) wifi:(agc)0x600a7128:0xd2000000, min.avgNF:0xce->0xd2(dB), RCalCount:0x0, min.RRssi:0x0(-256.00)
@@ -99,6 +98,6 @@ I (300) wifi:(trc)phytype:OFDM, snr:50, maxRate:0, highestRateIdx:0
 I (300) wifi:ifidx:1, rssi:-40, nf:-90, phytype(0x1, OFDM), phymode(0x2, 11bg), max_rate:0, he:0, vht:0, ht:0
 I (300) wifi:station: 02:53:54:41:00:01 join, AID=1, bg, 20
 softap: JOINED mac=02:53:54:41:00:01 aid=1
-I (310) esp_netif_lwip: DHCP server assigned IP to a client, IP is: 192.168.4.2
+I (300) esp_netif_lwip: DHCP server assigned IP to a client, IP is: 192.168.4.2
 softap: LEASED ip=192.168.4.2 mac=02:53:54:41:00:01
 softap: STATUS stations=1

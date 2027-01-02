@@ -286,57 +286,56 @@ I (3071) RPC_WRAP: Coprocessor Boot-up
 [c6] I (3039) slave_rpc: RPC Req [0x118] is supported, index 20
 [c6] I (3040) phy_init: phy_version 343,b513b46,Nov 14 2025,16:34:12
 [c6] W (3040) phy_init: failed to load RF calibration data (0x1102), falling back to full calibration
-[c6] I (3042) phy: error: chgp_cal no done!!!
 [c6] error: pll_cal exceeds 2ms!!!
 [c6] error: pll_cal exceeds 2ms!!!
 [c6] error: pll_cal exceeds 2ms!!!
-[c6] I (3050) phy_init: Saving new calibration data due to checksum failure or outdated calibration data, mode(2)
-[c6] W (3054) wifi:ACK_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
-[c6] W (3054) wifi:CTS_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
-[c6] W (3054) wifi:(agc)0x600a7128:0xd2000000, min.avgNF:0xce->0xd2(dB), RCalCount:0x0, min.RRssi:0x0(-256.00)
-[c6] I (3054) wifi:11ax coex: WDEVAX_PTI0(0x55777555), WDEVAX_PTI1(0x00003377).
+[c6] I (3048) phy_init: Saving new calibration data due to checksum failure or outdated calibration data, mode(2)
+[c6] W (3051) wifi:ACK_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
+[c6] W (3052) wifi:CTS_TAB0   :0x   90a0b, QAM16:0x9 (24Mbps), QPSK:0xa (12Mbps), BPSK:0xb (6Mbps)
+[c6] W (3052) wifi:(agc)0x600a7128:0xd2000000, min.avgNF:0xce->0xd2(dB), RCalCount:0x0, min.RRssi:0x0(-256.00)
+[c6] I (3052) wifi:11ax coex: WDEVAX_PTI0(0x55777555), WDEVAX_PTI1(0x00003377).
 [c6] 
-[c6] I (3054) wifi:mode : sta (40:4c:ca:00:11:22)
-[c6] I (3054) wifi:enable tsf
-[c6] I (3055) slave_wifi_std: send WIFI_EVENT_STA_START
-[c6] I (3055) slave_rpc: Sending Wi-Fi event [2]
+[c6] I (3052) wifi:mode : sta (40:4c:ca:00:11:22)
+[c6] I (3052) wifi:enable tsf
+[c6] I (3053) slave_wifi_std: send WIFI_EVENT_STA_START
+[c6] I (3053) slave_rpc: Sending Wi-Fi event [2]
 I (3091) wifi station: wifi_init_sta finished.
-[c6] I (3055) slave_rpc: Sending Wi-Fi event [43]
+[c6] I (3053) slave_rpc: Sending Wi-Fi event [43]
 I (3091) RPC_WRAP: ESP Event: wifi station started
-[c6] I (3056) slave_wifi_std: sta started
-[c6] I (3056) slave_rpc: Sending Wi-Fi event [2]
-[c6] I (3056) slave_rpc: Resp_MSGId for req[0x101] is [0x201], uid 5
+[c6] I (3054) slave_wifi_std: sta started
+[c6] I (3054) slave_rpc: Sending Wi-Fi event [2]
+[c6] I (3054) slave_rpc: Resp_MSGId for req[0x101] is [0x201], uid 5
 I (3091) RPC_WRAP: ESP Event: wifi station started
-[c6] I (3056) slave_rpc: RPC Req [0x101] received
-[c6] I (3056) slave_rpc: RPC Req [0x101] is supported, index 10
-[c6] W (3056) slave_wifi_std: mac [40:4c:ca:00:11:22]
-[c6] W (3056) slave_wifi_std: resp mac [40:4c:ca:00:11:22]
+[c6] I (3054) slave_rpc: RPC Req [0x101] received
+[c6] I (3054) slave_rpc: RPC Req [0x101] is supported, index 10
+[c6] W (3054) slave_wifi_std: mac [40:4c:ca:00:11:22]
+[c6] W (3054) slave_wifi_std: resp mac [40:4c:ca:00:11:22]
 I (3091) H_API: esp_wifi_remote_connect
-[c6] I (3057) slave_rpc: Resp_MSGId for req[0x11a] is [0x21a], uid 6
-[c6] I (3057) slave_rpc: RPC Req [0x11a] received
-[c6] I (3057) slave_rpc: RPC Req [0x11a] is supported, index 22
-[c6] W (3057) slave_wifi_std: Attempting to connect to SSID: esp32sim
-[c6] I (3057) slave_wifi_std: Initiating WiFi connection
+[c6] I (3055) slave_rpc: Resp_MSGId for req[0x11a] is [0x21a], uid 6
+[c6] I (3055) slave_rpc: RPC Req [0x11a] received
+[c6] I (3055) slave_rpc: RPC Req [0x11a] is supported, index 22
+[c6] W (3055) slave_wifi_std: Attempting to connect to SSID: esp32sim
+[c6] I (3055) slave_wifi_std: Initiating WiFi connection
 [c6] I (3117) stats: 2-3 sec       Rx: 0.00 Tx: 0.00 kbps
-[c6] I (3691) wifi:new:<6,0>, old:<1,0>, ap:<255,255>, sta:<6,0>, prof:1, snd_ch_cfg:0x0
-[c6] I (3692) wifi:(connect)dot11_authmode:0x3, pairwise_cipher:0x3, group_cipher:0x3
-[c6] I (3692) wifi:state: init -> auth (0xb0)
-[c6] I (3692) slave_rpc: Sending Wi-Fi event [43]
-[c6] I (3692) wifi:state: auth -> assoc (0x0)
-[c6] I (3693) wifi:state: assoc -> run (0x10)
-[c6] I (3693) wifi:(trc)phytype:OFDM, snr:50, maxRate:108, highestRateIdx:0
-[c6] I (3693) wifi:ifidx:0, rssi:-40, nf:-90, phytype(0x1, OFDM), phymode(0x2, 11bg), max_rate:108, he:0, vht:0, ht:0
-[c6] I (3726) wifi:connected with esp32sim, aid = 1, channel 6, BW20, bssid = 02:53:49:4d:00:01
-[c6] I (3726) wifi:security: WPA2-PSK, phy:bg, rssi:-40, cipher(pairwise:0x3, group:0x3), pmf:0, 
-[c6] I (3728) wifi:pm start, type: 1, twt_start:0
+[c6] I (3689) wifi:new:<6,0>, old:<1,0>, ap:<255,255>, sta:<6,0>, prof:1, snd_ch_cfg:0x0
+[c6] I (3690) wifi:(connect)dot11_authmode:0x3, pairwise_cipher:0x3, group_cipher:0x3
+[c6] I (3690) wifi:state: init -> auth (0xb0)
+[c6] I (3690) slave_rpc: Sending Wi-Fi event [43]
+[c6] I (3690) wifi:state: auth -> assoc (0x0)
+[c6] I (3691) wifi:state: assoc -> run (0x10)
+[c6] I (3691) wifi:(trc)phytype:OFDM, snr:50, maxRate:108, highestRateIdx:0
+[c6] I (3691) wifi:ifidx:0, rssi:-40, nf:-90, phytype(0x1, OFDM), phymode(0x2, 11bg), max_rate:108, he:0, vht:0, ht:0
+[c6] I (3724) wifi:connected with esp32sim, aid = 1, channel 6, BW20, bssid = 02:53:49:4d:00:01
+[c6] I (3724) wifi:security: WPA2-PSK, phy:bg, rssi:-40, cipher(pairwise:0x3, group:0x3), pmf:0, 
+[c6] I (3726) wifi:pm start, type: 1, twt_start:0
 [c6] 
-[c6] I (3729) wifi:pm start, type:1, aid:0x1, trans-BSSID:02:53:49:4d:00:01, BSSID[5]:0x1, mbssid(max-indicator:0, index:0), he:0
-I (3771) stats: 1-2 sec Tx:0 Rx:0 Kbps
-[c6] I (3729) wifi:dp: 1, bi: 102400, li: 3, scale listen interval from 307200 us to 307200 us
-[c6] I (3729) wifi:set rx beacon pti, rx_bcn_pti: 10, bcn_timeout: 25000, mt_pti: 10, mt_time: 10000
-[c6] W (3729) slave_wifi_std: Sta mode connected
+[c6] I (3727) wifi:pm start, type:1, aid:0x1, trans-BSSID:02:53:49:4d:00:01, BSSID[5]:0x1, mbssid(max-indicator:0, index:0), he:0
+[c6] I (3727) wifi:dp: 1, bi: 102400, li: 3, scale listen interval from 307200 us to 307200 us
+[c6] I (3727) wifi:set rx beacon pti, rx_bcn_pti: 10, bcn_timeout: 25000, mt_pti: 10, mt_time: 10000
+[c6] W (3727) slave_wifi_std: Sta mode connected
 I (3771) RPC_WRAP: ESP Event: Station mode: Connected
 I (3771) esp_wifi_remote: esp_wifi_internal_reg_rxcb: sta: 0x4004d714
+I (3771) stats: 1-2 sec Tx:0 Rx:0 Kbps
 [c6] I (3810) wifi:AP's beacon interval = 102400 us, DTIM period = 1
 [c6] I (4117) stats: 3-4 sec       Rx: 0.00 Tx: 0.00 kbps
 I (4771) esp_netif_handlers: sta ip: 10.0.2.15, mask: 255.255.255.0, gw: 10.0.2.2
