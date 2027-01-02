@@ -1,6 +1,6 @@
 {
   "name": "esp32-emu",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "New engine with better support and speed \u2014 Wi-Fi, BLE on classic ESP32, S3, S31, C3, C5, C6, H2 and P4.",
   "type": "module",
   "main": "./wasm/worker.js",

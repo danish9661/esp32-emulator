@@ -37,13 +37,14 @@ name: Publish to npm & GitHub Packages
           - md
           - main
       mode:
-        description: 'instant = publish now, no tests; tested = full test suite first'
+        description: 'instant = publish now, no tests; tested = full test suite first; release-only = GitHub tag+release only, no npm/GPR publish'
         required: true
         default: 'instant'
         type: choice
         options:
           - instant
           - tested
+          - release-only
       version:
         description: 'Version x.y.z, must be > 2.0.x (e.g. 2.1.0)'
         required: true
@@ -109,7 +110,7 @@ jobs:
     # always() so a skipped test job (instant mode) does not block publish;
     # in tested mode a FAILED test still blocks (success() is false then).
     needs: test
-    if: always() && (github.event_name != 'workflow_dispatch' || inputs.version != '') && (needs.test.result == 'success' || needs.test.result == 'skipped')
+    if: always() && inputs.mode != 'release-only' && (github.event_name != 'workflow_dispatch' || inputs.version != '') && (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -149,7 +150,7 @@ jobs:
   publish-gpr:
     name: Publish to GitHub Packages
     needs: test
-    if: always() && (needs.test.result == 'success' || needs.test.result == 'skipped')
+    if: always() && inputs.mode != 'release-only' && (needs.test.result == 'success' || needs.test.result == 'skipped')
     # Enabled: publishing to GitHub Packages as @<owner>/esp32-emu. A
     # first scoped GPR publish can 403 (permission_denied: write_package)
     # until the namespace is linked to this repository — package.json
@@ -204,8 +205,10 @@ jobs:
 
   create-release:
     name: Create Git Tag & GitHub Release
-    if: github.event_name == 'workflow_dispatch' && needs.publish-npm.result == 'success'
-    needs: [publish-npm]
+    # always() stops needs-failure propagation: release-only runs with both
+    # publish jobs skipped; other modes still require npm success above.
+    if: always() && github.event_name == 'workflow_dispatch' && (inputs.mode == 'release-only' || needs.publish-npm.result == 'success')
+    needs: [publish-npm, publish-gpr]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
