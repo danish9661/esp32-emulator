@@ -1,7 +1,7 @@
 {
   "name": "esp32-emu",
-  "version": "0.4.0",
-  "description": "Open-source ESP32 emulator in Rust & WebAssembly — ESP32, S3, C3, C6, C5, C61, H2, P4 & S31 with Wi-Fi, BLE, Thread/Zigbee & live displays",
+  "version": "2.1.0",
+  "description": "New engine with better support and speed \u2014 Wi-Fi, BLE on classic ESP32, S3, S31, C3, C5, C6, H2 and P4.",
   "type": "module",
   "main": "./wasm/worker.js",
   "exports": {

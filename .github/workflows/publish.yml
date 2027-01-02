@@ -11,6 +11,13 @@
 # build:wasm:opt exactly as in the STM32 flow; the GPR rename targets
 # @<owner>/esp32-emu; and the release branch choice is this fork's
 # branches (md is HEAD, plus main) instead of master.
+# Two modes, picked at dispatch:
+# - mode=instant (default): publish immediately — metadata check only,
+#   no cargo test. The full suite still runs in ci.yml on push/PR.
+# - mode=tested: run the full test gate (cargo test --release --workspace
+#   + wasm build/sections) first, publish only if it passes.
+# `release: published` events always take the tested path (a human gate
+# already approved the release).
 #
 # Required repo secret: NPM_TOKEN (npmjs automation token).
 # GITHUB_TOKEN is provided automatically.
@@ -29,12 +36,21 @@ name: Publish to npm & GitHub Packages
         options:
           - md
           - main
-      version:
-        description: 'Version (x.y.z, e.g. 1.2.0)'
+      mode:
+        description: 'instant = publish now, no tests; tested = full test suite first'
         required: true
+        default: 'instant'
+        type: choice
+        options:
+          - instant
+          - tested
+      version:
+        description: 'Version x.y.z, major must be > 2 (e.g. 2.1.0)'
+        required: true
+        default: '2.1.0'
         type: string
       description:
-        description: 'Release notes'
+        description: 'Release notes (appended after the standard line below)'
         required: false
         default: ''
         type: string
@@ -44,9 +60,15 @@ permissions:
   packages: write
   id-token: write # for npm provenance
 
+# Release-notes body: the standard chip line, then any operator notes.
+env:
+  RELEASE_DESCRIPTION: 'New engine with better support and speed — Wi-Fi, BLE on classic ESP32, S3, S31, C3, C5, C6, H2 and P4.'
+
 jobs:
   test:
-    name: Run Test Suite
+    name: Run Test Suite (tested mode only)
+    # Skipped in instant mode (and on release events, which publish directly).
+    if: github.event_name == 'release' || inputs.mode == 'tested'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,8 +106,10 @@ jobs:
 
   publish-npm:
     name: Publish to npm Registry
+    # always() so a skipped test job (instant mode) does not block publish;
+    # in tested mode a FAILED test still blocks (success() is false then).
     needs: test
-    if: github.event_name != 'workflow_dispatch' || inputs.version != ''
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.version != '') && (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,7 +130,13 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+          major=${{ inputs.version }}
+          major=${major%%.*}
+          if [ "$major" -le 2 ]; then
+            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Set version
@@ -120,6 +150,7 @@ jobs:
   publish-gpr:
     name: Publish to GitHub Packages
     needs: test
+    if: always() && (needs.test.result == 'success' || needs.test.result == 'skipped')
     # Enabled: publishing to GitHub Packages as @<owner>/esp32-emu. A
     # first scoped GPR publish can 403 (permission_denied: write_package)
     # until the namespace is linked to this repository — package.json
@@ -146,7 +177,13 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+          major=${{ inputs.version }}
+          major=${major%%.*}
+          if [ "$major" -le 2 ]; then
+            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Set version
@@ -169,7 +206,7 @@ jobs:
 
   create-release:
     name: Create Git Tag & GitHub Release
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && needs.publish-npm.result == 'success'
     needs: [publish-npm]
     runs-on: ubuntu-latest
     steps:
@@ -180,7 +217,13 @@ jobs:
       - name: Validate version
         run: |
           if ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Version must match x.y.z (e.g. 1.2.0), got '${{ inputs.version }}'"
+            echo "::error::Version must match x.y.z (e.g. 2.1.0), got '${{ inputs.version }}'"
+            exit 1
+          fi
+          major=${{ inputs.version }}
+          major=${major%%.*}
+          if [ "$major" -le 2 ]; then
+            echo "::error::Version major must be > 2 (got ${{ inputs.version }}); use e.g. 2.1.0"
             exit 1
           fi
       - name: Create and push tag
@@ -200,7 +243,10 @@ jobs:
         with:
           tag_name: v${{ inputs.version }}
           name: v${{ inputs.version }}
-          body: ${{ inputs.description }}
+          body: |
+            ${{ env.RELEASE_DESCRIPTION }}
+
+            ${{ inputs.description }}
           generate_release_notes: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
