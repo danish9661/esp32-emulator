@@ -49,7 +49,9 @@
 //! (see `qtd` and `host_qtd_complete`); HCSPLT split transactions and HS bulk-OUT PING
 //! tokens wrap the scheduler's packets (see `hcsplt`, `Pid::Ping`/`Pid::SplitStart`).
 pub mod link;
+pub mod msc_peer;
 pub use link::{BusEvent, Completion, Handshake, InReply, LinkFault, LinkStats, Outcome, PortStatus, Request, Speed, UsbFunction, UsbLink, UsbTiming};
+pub use msc_peer::{DiskImage, MemoryDisk, MscPeer, BLOCK_SIZE as MSC_BLOCK_SIZE};
 use crate::device::{Device, WriteEffect};
 use crate::regram::RegRam;
 use emu_core::ClockDomain;
@@ -410,6 +412,16 @@ pub trait UsbHostPeer {
     fn token(&mut self, pid: Pid, addr: u8, ep: u8, data: &mut [u8]) -> (HostStatus, usize);
 }
 
+/// The byte stream behind a [`CdcGadgetPeer`]'s CDC data interface, replacing the built-in
+/// OUT→IN echo: `cdc_out` takes a bulk OUT packet's payload (the gadget has ACKed it),
+/// `cdc_in` supplies the next bulk IN packet's bytes (an empty Vec makes the gadget NAK).
+/// A TCP serial port (`--usb-device cdc-acm:tcp:HOST:PORT`) implements this; the default
+/// echo behaviour needs no implementation.
+pub trait CdcAcmData {
+    fn cdc_out(&mut self, data: &[u8]);
+    fn cdc_in(&mut self, max: usize) -> Vec<u8>;
+}
+
 /// A virtual USB CDC-ACM device function behind the DWC2 host port: the Rust port of the
 /// reference JS gadget (`openhw-usb-cdc-gadget/logic.ts`, emulator branch
 /// `agent/usb-virtual-device` a05db9a), token for token. Device/config/string descriptors
@@ -426,6 +438,8 @@ pub struct CdcGadgetPeer {
     ctrl_in: Vec<u8>, ctrl_in_pos: usize, ctrl_out_buf: Vec<u8>, ctrl_out_expect: usize,
     ctrl_out_is_line_coding: bool, ctrl_stall: bool, ctrl_active: bool,
     echo_buf: VecDeque<u8>, rx_count: u64, rx_tail: VecDeque<u8>,
+    /// When set, bulk data moves through this instead of the echo buffer (TCP serial).
+    data: Option<Box<dyn CdcAcmData>>,
     last_setup: [u8; 8],
     tokens: u64, stalls: u64, in_bytes: u64, out_bytes: u64, resets: u64,
 }
@@ -460,9 +474,17 @@ impl CdcGadgetPeer {
             line_coding: [0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08], dtr: false, rts: false,
             ctrl_in: Vec::new(), ctrl_in_pos: 0, ctrl_out_buf: Vec::new(), ctrl_out_expect: 0,
             ctrl_out_is_line_coding: false, ctrl_stall: false, ctrl_active: false,
-            echo_buf: VecDeque::new(), rx_count: 0, rx_tail: VecDeque::new(),
+            echo_buf: VecDeque::new(), rx_count: 0, rx_tail: VecDeque::new(), data: None,
             last_setup: [0; 8], tokens: 0, stalls: 0, in_bytes: 0, out_bytes: 0, resets: 0 }
     }
+
+    /// Install a byte-stream backend in place of the OUT→IN echo (TCP serial, ...); the
+    /// gadget is otherwise unchanged (descriptors, control requests, line coding).
+    pub fn with_data(mut self, data: Box<dyn CdcAcmData>) -> Self { self.data = Some(data); self }
+
+    /// Bulk endpoint max packet size for the enumerated speed: 64 at full speed, 512 at high
+    /// speed (USB 2.0 §5.8.3; EP0 stays 64 at both).
+    fn bulk_mps(&self) -> u16 { if self.speed == Speed::High { 512 } else { 64 } }
 
     pub fn vid(&self) -> u16 { self.vid }
     pub fn pid(&self) -> u16 { self.pid }
@@ -514,8 +536,9 @@ impl CdcGadgetPeer {
         ];
         ep(0x80 | Self::NOTIFY_EP, 3, 8, 16, &mut body);
         body.extend_from_slice(&[9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0]);
-        ep(Self::BULK_OUT_EP, 2, 64, 0, &mut body);
-        ep(0x80 | Self::BULK_IN_EP, 2, 64, 0, &mut body);
+        let bulk_mps = self.bulk_mps();
+        ep(Self::BULK_OUT_EP, 2, bulk_mps, 0, &mut body);
+        ep(0x80 | Self::BULK_IN_EP, 2, bulk_mps, 0, &mut body);
         let total = 9 + body.len();
         let mut out = vec![9, 2, (total & 0xff) as u8, (total >> 8) as u8, 2, 1, 0, 0x80, 50];
         out.extend_from_slice(&body);
@@ -655,7 +678,10 @@ impl CdcGadgetPeer {
 
     fn on_bulk_out(&mut self, ep: u8, data: &[u8]) -> (HostStatus, usize) {
         if ep != Self::BULK_OUT_EP || !self.configured { return (HostStatus::Stall, 0); }
-        self.echo_buf.extend(data.iter().copied());
+        match self.data.as_mut() {
+            Some(io) => io.cdc_out(data),
+            None => self.echo_buf.extend(data.iter().copied()),
+        }
         self.rx_count += data.len() as u64;
         self.rx_tail.extend(data.iter().copied());
         while self.rx_tail.len() > 32 { self.rx_tail.pop_front(); }
@@ -666,6 +692,14 @@ impl CdcGadgetPeer {
     fn on_bulk_in(&mut self, ep: u8, data: &mut [u8]) -> (HostStatus, usize) {
         if ep == Self::NOTIFY_EP { return (HostStatus::Nak, 0); }
         if ep != Self::BULK_IN_EP || !self.configured { return (HostStatus::Stall, 0); }
+        if let Some(io) = self.data.as_mut() {
+            let pkt = io.cdc_in(data.len());
+            if pkt.is_empty() { return (HostStatus::Nak, 0); }
+            let n = pkt.len().min(data.len());
+            data[..n].copy_from_slice(&pkt[..n]);
+            self.in_bytes += n as u64;
+            return (HostStatus::Ack, n);
+        }
         if self.echo_buf.is_empty() { return (HostStatus::Nak, 0); }
         let n = self.echo_buf.len().min(data.len());
         for slot in data[..n].iter_mut() { *slot = self.echo_buf.pop_front().unwrap(); }

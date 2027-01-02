@@ -483,18 +483,15 @@ impl SocBus {
         if self.inner.spi2.dma_tx_pending.is_some() && self.inner.spi_dma_tx(2) { self.irq_dirty = true; }
         if self.inner.spi3.dma_tx_pending.is_some() && self.inner.spi_dma_tx(3) { self.irq_dirty = true; }
         if let Some(transfer) = self.inner.spi2.take_transfer() {
-            let rx = if self.board.uses_spi_pins() {
-                let pins = self.spi_pins(2);
-                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
-            } else { self.board.spi_transfer(2, &transfer.tx, transfer.rx_len) };
+            // Pins routed unconditionally: a shared MOSI/MISO pad echoes the data phase.
+            let pins = self.spi_pins(2);
+            let rx = esp_soc::board::master_miso(&mut *self.board, 2, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
             self.inner.spi2.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
         if let Some(transfer) = self.inner.spi3.take_transfer() {
-            let rx = if self.board.uses_spi_pins() {
-                let pins = self.spi_pins(3);
-                self.board.spi_transfer_pins(3, pins, &transfer.tx, transfer.rx_len)
-            } else { self.board.spi_transfer(3, &transfer.tx, transfer.rx_len) };
+            let pins = self.spi_pins(3);
+            let rx = esp_soc::board::master_miso(&mut *self.board, 3, pins, &transfer.tx, transfer.data_len, transfer.rx_len);
             self.inner.spi3.finish_transfer(transfer, &rx);
             self.irq_dirty = true;
         }
@@ -1246,6 +1243,10 @@ impl esp_soc::SocBus for SocBus {
         self.inner.set_usb_host_peer(peer, speed);
         self.irq_dirty = true;
         Ok(())
+    }
+    /// The S31's one DWC2 is the high-speed instance (`Dwc2Config::esp32p4_hs`).
+    fn usb_host_ports(&self) -> &'static [esp_soc::UsbHostPortInfo] {
+        &[esp_soc::UsbHostPortInfo { index: 0, high_speed: true }]
     }
     /// The card goes in slot 0's socket (IOMUX pads, `SOC_SDMMC_USE_IOMUX`;
     /// `SdmmcS31::attach`). The bus runs untimed — the S31 SDMMC clock rate is

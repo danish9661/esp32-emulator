@@ -134,6 +134,15 @@ impl GpioState {
     }
 }
 
+/// One DWC2 host root port that accepts a plug-in `--usb-device` function. Every chip
+/// modelled today mounts exactly one such port (`index` 0); `high_speed` is the port's
+/// PHY/controller capability (the S3's DWC2 is full-speed, the P4/S31's is high-speed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbHostPortInfo {
+    pub index: u8,
+    pub high_speed: bool,
+}
+
 pub trait SocBus: Bus {
     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
@@ -368,6 +377,10 @@ pub trait SocBus: Bus {
     /// `attach_usb_host` (the guest core drives the tokens, the peer answers them). A chip
     /// whose bus mounts no DWC2 host port refuses it, leaving the port unchanged.
     fn set_usb_host_peer(&mut self, _peer: Box<dyn esp_periph::usb_otg::UsbHostPeer>, _speed: esp_periph::usb_otg::Speed) -> Result<(), String> { Err("this chip has no DWC2 host port".into()) }
+    /// The DWC2 host root ports `--usb-device` can plug into (`port=N`); empty on chips
+    /// whose USB is device-only. A chip mounts one port today; the slice leaves room for a
+    /// second controller without changing the attach call.
+    fn usb_host_ports(&self) -> &'static [UsbHostPortInfo] { &[] }
 }
 
 /// Attach and synchronize the shared host source bank without adding device-tick work.

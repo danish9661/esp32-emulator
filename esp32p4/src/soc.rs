@@ -442,6 +442,10 @@ impl esp_soc::SocBus for SocBus {
         self.set_usb_host_peer(peer, speed);
         Ok(())
     }
+    /// The P4's high-speed USB-OTG port (`DR_REG_USB2_BASE`, `Dwc2Config::esp32p4_hs`).
+    fn usb_host_ports(&self) -> &'static [esp_soc::UsbHostPortInfo] {
+        &[esp_soc::UsbHostPortInfo { index: 0, high_speed: true }]
+    }
 }
 
 #[cfg(test)]

@@ -462,6 +462,10 @@ impl esp_soc::SocBus for SocBus {
         self.set_usb_host_peer(peer, speed);
         Ok(())
     }
+    /// The S3's one DWC2 (USB0 at 0x6008_0000) has a full-speed PHY only (`Dwc2Config::esp32s3_fs`).
+    fn usb_host_ports(&self) -> &'static [esp_soc::UsbHostPortInfo] {
+        &[esp_soc::UsbHostPortInfo { index: 0, high_speed: false }]
+    }
 }
 
 #[cfg(test)]
