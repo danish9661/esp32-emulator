@@ -65,6 +65,9 @@ impl Script {
 pub struct HostIo {
     /// `--exit-on`: stop the run (as a script `stop` does) once UART0 or USB-Serial/JTAG prints this
     pub exit_on: Option<Vec<u8>>,
+    /// Verdict scripts (`--script` YAML): when set, drained console bytes (streams 0-2) also
+    /// accumulate here for the host runner to poll after each chunk. Capped; the host drains it.
+    pub capture: Option<Vec<u8>>,
     /// `--timeout`: stop the run at this wall-clock instant
     pub deadline: Option<std::time::Instant>,
     /// which of the two stopped the run
@@ -679,6 +682,12 @@ impl<S: Soc> Machine<S> {
             let _ = o.flush();
         };
         for (i, d) in streams.into_iter().enumerate() {
+            if i < 3 && !d.is_empty() {
+                if let Some(cap) = &mut self.host.capture {
+                    cap.extend_from_slice(&d);
+                    if cap.len() > 1 << 20 { let cut = cap.len() - (1 << 19); cap.drain(..cut); }
+                }
+            }
             let src = ["usb", "uart0", "uart1", "uart2"][i];
             if i < 2 {
                 if i == 1 && !d.is_empty() {
