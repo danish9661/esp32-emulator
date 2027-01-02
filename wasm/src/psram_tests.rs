@@ -62,7 +62,14 @@ pub extern "C" fn esp32sim_test_classic_psram() -> u32 {
             let e = unsafe { &mut *p };
             let MachineKind::Esp32(m) = &mut e.m else { panic!("classic factory") };
             let b = &mut m.bus;
-            assert!(b.fast_mem().is_none(), "classic publishes no raw fast-memory pointer");
+            // Classic gained a native fast_mem (cee40bbe, cfg(not wasm32)): on native hosts it
+            // publishes the compiled-code map; on wasm32 the method cfg-selects out and this
+            // identity check is trivially satisfied by the default None. The PSRAM-lifecycle
+            // assertions below (mapping, faults, resize) are the actual qualification.
+            #[cfg(not(target_arch = "wasm32"))]
+            assert!(b.fast_mem().is_some(), "classic publishes its fast-memory map on native hosts");
+            #[cfg(target_arch = "wasm32")]
+            assert!(b.fast_mem().is_none(), "classic publishes no raw fast-memory pointer on wasm32");
             assert_eq!(b.read32(LOW), Err(Fault::Unmapped), "fresh machine has no stale mappings");
             enable(b);
             if size == 0 {
@@ -105,6 +112,9 @@ pub extern "C" fn esp32sim_test_classic_psram() -> u32 {
                 assert_eq!(b.read32(LOW), Ok(0x12345678), "cache restore retains original bytes");
                 m.reboot();
                 let b = &mut m.bus;
+                #[cfg(not(target_arch = "wasm32"))]
+                assert!(b.fast_mem().is_some(), "reset republishes the map; PSRAM mappings below must still read cleared");
+                #[cfg(target_arch = "wasm32")]
                 assert!(b.fast_mem().is_none(), "reset cannot leave published PSRAM pointers");
                 for base in [0x3ff11200, 0x3ff13200] {
                     for slot in 0..128 { assert_eq!(b.read32(base + slot * 4), Ok(256), "reset clears every SRAM map"); }
@@ -146,6 +156,9 @@ pub unsafe extern "C" fn esp32sim_test_classic_reboot(e: *mut Emu) {
     assert!(m.stubs.is_empty());
     assert_eq!(m.stub_hits, 0, "no guest API interception");
     m.reboot();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(m.bus.fast_mem().is_some(), "reboot republishes the fast-memory map");
+    #[cfg(target_arch = "wasm32")]
     assert!(m.bus.fast_mem().is_none());
     assert_eq!(m.bus.read32(LOW), Err(Fault::Unmapped));
     e.out.clear();
